@@ -25,6 +25,7 @@
 
 use std::cmp::Ordering;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 
 const SECS_PER_DAY: i64 = 86_400;
 const NANOS_PER_SEC: i64 = 1_000_000_000;
@@ -956,6 +957,43 @@ impl Temporal {
             Self::DateTime(d) => Some(format_offset(d.offset)),
             _ => None,
         }
+    }
+
+    /// Feed `state` so that two equal values feed it alike.
+    ///
+    /// A date feeds what the datetime of its midnight in UTC feeds: one ISO
+    /// text (`2026-11-27`) reads as either and equals both, so the three
+    /// must be found in one place.
+    pub fn hash_for_equality<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Date(date) => {
+                state.write_u8(0);
+                state.write_i64(date.days.wrapping_mul(SECS_PER_DAY));
+                state.write_u32(0);
+            }
+            Self::DateTime(moment) => {
+                state.write_u8(0);
+                state.write_i64(moment.secs);
+                state.write_u32(moment.nanos);
+            }
+            Self::Duration(length) => {
+                state.write_u8(1);
+                length.hash(state);
+            }
+        }
+    }
+
+    /// The value an ISO text reads as: a date, else a datetime, else a
+    /// duration; `None` for any other text.
+    #[must_use]
+    pub fn parse_any(text: &str) -> Option<Self> {
+        if let Ok(date) = Date::parse(text) {
+            return Some(Self::Date(date));
+        }
+        if let Ok(moment) = DateTime::parse(text) {
+            return Some(Self::DateTime(moment));
+        }
+        Duration::parse(text).ok().map(Self::Duration)
     }
 
     /// Read `text` as a value of the same kind as `self`: how a stored ISO
