@@ -4259,7 +4259,7 @@ Semantics:
   honest `0`).
 - **Not the `count(*)` aggregation** - a counting subquery is a per-row scalar (a
   group key), not a fold over the result rows. `count(*)` / `count(expr)` keep
-  their [aggregation](#aggregations) meaning; the two can coexist in one query.
+  their [aggregation](#aggregation) meaning; the two can coexist in one query.
 
 ---
 

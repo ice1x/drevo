@@ -188,6 +188,6 @@ drevo bundles no Neo4j dependency by design: an adapter for an external system l
 package that depends on the core, never inside it. This keeps the database embeddable and
 WASM-safe, and lets the migration tool evolve (new source formats, new drivers) without
 touching the database. The same principle governs drevo's PostgreSQL CDC support
-(see the [Admin Guide](admin-guide.md#cdc-from-postgresql)) - a *decoder* compatible with an
+(see the [Admin Guide](admin-guide.md#cdc-from-postgresql-srcstreamingcdcrs)) - a *decoder* compatible with an
 external format is a core feature, but an *importer* that talks to a live external system is a
 separate tool.
