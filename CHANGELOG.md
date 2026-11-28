@@ -809,6 +809,13 @@ history and the in-repo issue tracker; format loosely follows
   shows them all again - an importer that re-created the missing ones as
   a workaround will then see those twice.
 
+- **Docs: three links pointed at headings that do not exist** (issue #882).
+  The link to the container quick start in `PHASE-HISTORY.md`, the link to
+  the aggregation section in the Cypher reference and the link from the
+  migration guide to the CDC section of the admin guide opened the top of
+  the page. `tests/docs_anchor_links_tests.rs` now checks every link between
+  the repository's markdown files against the headings of its target.
+
 ### Changed
 
 - **A prepared two-phase-commit transaction no longer pauses every write**
