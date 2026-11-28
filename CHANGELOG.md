@@ -407,6 +407,17 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Fixed
 
+- **Cypher: `DISTINCT` and grouping no longer slow down with the square of
+  the distinct keys** (issue #879). `RETURN DISTINCT`, `WITH DISTINCT`,
+  `UNION`, `count(DISTINCT x)`, `collect(DISTINCT x)` and grouping
+  (`RETURN x, count(*)`) compared every new key with every key seen before,
+  so 40 000 distinct values took 1.9 s and 400 000 about three minutes. A key
+  is now found through a hash table: 40 000 distinct values take 14 ms and
+  400 000 take 0.2 s (release build). The result is the same, rows and
+  groups still come out in the order of first appearance. The hash follows
+  the equality of values: `1` and `1.0` are one key, a node is a key by its
+  id, and a date equals the ISO text it is stored as.
+
 - **Cypher: `ORDER BY` after an aggregation sorts by the grouping expression
   and by the aggregate** (issue #863). `RETURN p.name, count(*) ORDER BY
   p.name` failed with `unbound variable p`, and `ORDER BY count(*)` with
