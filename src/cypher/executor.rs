@@ -601,6 +601,7 @@ pub type ExecResultT<T> = Result<T, ExecError>;
 /// node enumeration, pattern expansion, path searches) call [`tick`], which
 /// costs a counter bump and only reads the clock every [`TICK_STRIDE`] calls.
 /// With no deadline set, `tick` is a single thread-local read.
+mod distinct;
 mod explain;
 mod extract_procs;
 mod ingest_procs;
@@ -13069,17 +13070,18 @@ impl<'a> Executor<'a> {
         }
 
         // Group buckets, kept in input order so the result is
-        // deterministic before any explicit ORDER BY.
+        // deterministic before any explicit ORDER BY. The group of a key
+        // is found through a hash index, not by comparing with every group.
         let mut groups: Vec<(Vec<Value>, Vec<Bindings>)> = Vec::new();
+        let mut index = distinct::KeyIndex::new();
         for binding in &self.bindings {
             let mut key = Vec::with_capacity(group_indices.len());
             for &gi in &group_indices {
                 key.push(self.eval(&projections[gi], binding)?);
             }
-            if let Some(pos) = groups.iter().position(|(k, _)| k == &key) {
-                groups[pos].1.push(binding.clone());
-            } else {
-                groups.push((key, vec![binding.clone()]));
+            match index.find_or_add(&key, |number| groups[number].0.as_slice()) {
+                Some(pos) => groups[pos].1.push(binding.clone()),
+                None => groups.push((key, vec![binding.clone()])),
             }
         }
 
@@ -18437,25 +18439,33 @@ fn compare_values(a: &Value, b: &Value) -> std::cmp::Ordering {
     }
 }
 
+/// Keep the first of every group of equal rows, in the order they came.
 fn dedup_rows(rows: &mut Vec<Vec<Value>>) {
-    let mut seen: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
-    let mut out = Vec::with_capacity(rows.len());
+    let mut index = distinct::KeyIndex::new();
+    let mut out: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
     for row in rows.drain(..) {
-        if !seen.iter().any(|s| s == &row) {
-            seen.push(row.clone());
+        if index
+            .find_or_add(&row, |number| out[number].as_slice())
+            .is_none()
+        {
             out.push(row);
         }
     }
     *rows = out;
 }
 
+/// Keep the first of every group of equal values, in the order they came.
 fn dedup_values(values: &mut Vec<Value>) {
-    let mut seen: Vec<Value> = Vec::with_capacity(values.len());
-    let mut out = Vec::with_capacity(values.len());
-    for v in values.drain(..) {
-        if !seen.iter().any(|s| s == &v) {
-            seen.push(v.clone());
-            out.push(v);
+    let mut index = distinct::KeyIndex::new();
+    let mut out: Vec<Value> = Vec::with_capacity(values.len());
+    for value in values.drain(..) {
+        if index
+            .find_or_add(std::slice::from_ref(&value), |number| {
+                std::slice::from_ref(&out[number])
+            })
+            .is_none()
+        {
+            out.push(value);
         }
     }
     *values = out;
