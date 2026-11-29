@@ -13460,29 +13460,28 @@ impl<'a> Executor<'a> {
                 if values.is_empty() {
                     return Ok(Value::Integer(0));
                 }
-                let mut all_int = true;
-                let mut sum_f = 0.0f64;
+                // Integers add up exactly, in 64 bits; the first float turns
+                // the total into a float, as `+` does.
+                let mut total = Value::Integer(0);
                 for v in &values {
-                    match v {
-                        Value::Integer(i) => sum_f += *i as f64,
-                        Value::Float(f) => {
-                            sum_f += *f;
-                            all_int = false;
-                        }
-                        other => {
+                    total = match (total, v) {
+                        (Value::Integer(sum), Value::Integer(i)) => sum
+                            .checked_add(*i)
+                            .map(Value::Integer)
+                            .ok_or_else(|| fn_err("sum", "integer overflow", span))?,
+                        (Value::Integer(sum), Value::Float(f)) => Value::Float(sum as f64 + f),
+                        (Value::Float(sum), Value::Integer(i)) => Value::Float(sum + *i as f64),
+                        (Value::Float(sum), Value::Float(f)) => Value::Float(sum + f),
+                        (_, other) => {
                             return Err(ExecError::TypeMismatch {
                                 expected: "Integer or Float".into(),
                                 got: other.type_name().into(),
                                 span,
                             });
                         }
-                    }
+                    };
                 }
-                if all_int {
-                    Ok(Value::Integer(sum_f as i64))
-                } else {
-                    Ok(Value::Float(sum_f))
-                }
+                Ok(total)
             }
             "avg" => {
                 if values.is_empty() {
@@ -18627,7 +18626,10 @@ fn percentile_cont(sorted: &[f64], fraction: f64) -> f64 {
 fn eval_unary(op: UnaryOp, value: Value, span: Span) -> ExecResultT<Value> {
     match op {
         UnaryOp::Neg => match value {
-            Value::Integer(i) => Ok(Value::Integer(-i)),
+            Value::Integer(i) => i
+                .checked_neg()
+                .map(Value::Integer)
+                .ok_or_else(|| fn_err("-", "integer overflow", span)),
             Value::Float(f) => Ok(Value::Float(-f)),
             Value::Null => Ok(Value::Null),
             other => Err(ExecError::TypeMismatch {
@@ -18776,6 +18778,13 @@ fn concat_text(value: &Value) -> Option<String> {
 }
 
 fn arith_numbers(op: BinaryOp, lhs: Value, rhs: Value, span: Span) -> ExecResultT<Value> {
+    // Two integers: exact 64-bit arithmetic. A float holds 53 bits, so the
+    // float path below would lose the low digits of a large integer.
+    if let (Value::Integer(a), Value::Integer(b)) = (&lhs, &rhs) {
+        if op != BinaryOp::Pow {
+            return arith_integers(op, *a, *b, span);
+        }
+    }
     let a = lhs.as_number();
     let b = rhs.as_number();
     let (Some(a), Some(b)) = (a, b) else {
@@ -18785,41 +18794,42 @@ fn arith_numbers(op: BinaryOp, lhs: Value, rhs: Value, span: Span) -> ExecResult
             span,
         });
     };
-    let both_int = matches!(lhs, Value::Integer(_)) && matches!(rhs, Value::Integer(_));
-    let result = match op {
+    Ok(Value::Float(match op {
         BinaryOp::Add => a + b,
         BinaryOp::Sub => a - b,
         BinaryOp::Mul => a * b,
-        BinaryOp::Div => {
-            if both_int {
-                // Cypher division on integers is integer division
-                // when both operands are integers - matches Neo4j.
-                if b == 0.0 {
-                    return Err(ExecError::TypeMismatch {
-                        expected: "non-zero divisor".into(),
-                        got: "zero".into(),
-                        span,
-                    });
-                }
-                return Ok(Value::Integer((a as i64) / (b as i64)));
-            } else {
-                a / b
-            }
-        }
+        BinaryOp::Div => a / b,
         BinaryOp::Mod => a.rem_euclid(b),
         BinaryOp::Pow => a.powf(b),
         _ => unreachable!(),
+    }))
+}
+
+/// `+`, `-`, `*`, `/`, `%` on two integers, exactly. A result that does not
+/// fit 64 bits and a zero divisor are errors: there is no integer to return.
+fn arith_integers(op: BinaryOp, a: i64, b: i64, span: Span) -> ExecResultT<Value> {
+    let (sign, result) = match op {
+        BinaryOp::Add => ("+", a.checked_add(b)),
+        BinaryOp::Sub => ("-", a.checked_sub(b)),
+        BinaryOp::Mul => ("*", a.checked_mul(b)),
+        BinaryOp::Div | BinaryOp::Mod if b == 0 => {
+            return Err(ExecError::TypeMismatch {
+                expected: "non-zero divisor".into(),
+                got: "zero".into(),
+                span,
+            });
+        }
+        // Integer division, as in Neo4j. The one quotient out of range is
+        // the smallest integer divided by -1.
+        BinaryOp::Div => ("/", a.checked_div(b)),
+        // The smallest integer `% -1` is 0, though the division behind it
+        // does not fit.
+        BinaryOp::Mod => ("%", Some(a.wrapping_rem_euclid(b))),
+        _ => unreachable!("the caller sends only + - * / %"),
     };
-    if both_int
-        && matches!(
-            op,
-            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Mod
-        )
-    {
-        Ok(Value::Integer(result as i64))
-    } else {
-        Ok(Value::Float(result))
-    }
+    result
+        .map(Value::Integer)
+        .ok_or_else(|| fn_err(sign, "integer overflow", span))
 }
 
 fn compare(op: BinaryOp, lhs: Value, rhs: Value, span: Span) -> ExecResultT<Value> {

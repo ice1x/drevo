@@ -3884,6 +3884,28 @@ nothing), and a malformed question or config key fail with an error naming it.
 
 ---
 
+## Arithmetic
+
+`+`, `-`, `*`, `/`, `%` and `^` work on numbers.
+
+- **Two integers** give an exact 64-bit integer: every digit is kept over the whole range
+  from `-9223372036854775808` to `9223372036854775807`. `/` is integer division (`7 / 2`
+  is `3`), and `sum()` over integers is exact as well.
+- **A float on either side** gives a float (`7 / 2.0` is `3.5`), and `^` always does
+  (`2 ^ 3` is `8.0`).
+- **A result that does not fit 64 bits is an error**, not a clamped number:
+  `9223372036854775807 + 1` fails with `integer overflow`, and so does a `sum()` that
+  outgrows the range.
+- **An integer zero divisor is an error** for both `/` and `%`. With a float the result
+  is `Infinity`, `-Infinity` or `NaN`.
+- `null` on either side gives `null`.
+
+```cypher
+RETURN 1764364800000000001 + 1 AS next_nanosecond, 7 / 2 AS whole, 7 / 2.0 AS exact, 7 % 3 AS rest
+```
+
+---
+
 ## Concatenation with `||`
 
 `a || b` joins two strings or two lists; it is `null` when either side is `null`. Unlike

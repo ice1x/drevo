@@ -2065,6 +2065,7 @@ impl Parser {
             }
             TokenKind::Integer(n) => {
                 let from_val = *n;
+                self.reject_two_to_the_63rd()?;
                 self.consume();
                 if matches!(self.peek_kind(), TokenKind::DotDot) {
                     self.consume();
@@ -2087,11 +2088,26 @@ impl Parser {
 
     fn try_parse_int_literal(&mut self) -> ParseResult<Option<i64>> {
         if let TokenKind::Integer(n) = *self.peek_kind() {
+            self.reject_two_to_the_63rd()?;
             self.consume();
             Ok(Some(n))
         } else {
             Ok(None)
         }
+    }
+
+    /// The lexer hands the literal 2^63 over as `Integer(i64::MIN)`: it is a
+    /// number only right behind a prefix minus (`-9223372036854775808`, the
+    /// smallest integer). Anywhere else it does not fit, and this is the
+    /// error for it.
+    fn reject_two_to_the_63rd(&self) -> ParseResult<()> {
+        if matches!(self.peek_kind(), TokenKind::Integer(i64::MIN)) {
+            return Err(ParseError::Malformed {
+                message: format!("invalid number `{}`", crate::cypher::lexer::TWO_TO_THE_63RD),
+                span: self.peek_span(),
+            });
+        }
+        Ok(())
     }
 
     /// `:expr[:expr…]` - a Neo4j 5 label expression (#572). The caller has
@@ -2336,6 +2352,7 @@ impl Parser {
         let tok_span = self.peek_span();
         let mut expr = match self.peek_kind().clone() {
             TokenKind::Integer(n) => {
+                self.reject_two_to_the_63rd()?;
                 self.consume();
                 Expression::Integer(n, tok_span)
             }
@@ -2366,6 +2383,18 @@ impl Parser {
             TokenKind::Star => {
                 self.consume();
                 Expression::Star(tok_span)
+            }
+            TokenKind::Minus
+                if matches!(self.peek_at(1), TokenKind::Integer(i64::MIN))
+                    && !matches!(self.peek_at(2), TokenKind::Caret) =>
+            {
+                // `-9223372036854775808`: the smallest integer, written as a
+                // minus sign and a magnitude that is no integer by itself.
+                // (Before `^` the minus applies to the power, and the
+                // magnitude alone is refused as everywhere else.)
+                self.consume();
+                self.consume();
+                Expression::Integer(i64::MIN, tok_span)
             }
             TokenKind::Minus => {
                 self.consume();
