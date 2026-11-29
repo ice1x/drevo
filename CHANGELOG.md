@@ -441,6 +441,13 @@ history and the in-repo issue tracker; format loosely follows
   folded away is refused with a message that says so, and an aggregate that
   is not an item of the projection is refused by name.
 
+- **Cypher: `null IN [1, 2]` is `null`, not `false`** (issue #888). A
+  `null` on the left of `IN` was compared with every item and found in
+  none, so the answer was `false` and its negation `true`. As in Neo4j it
+  is `null` now, unless the list is empty (`null IN []` stays `false`).
+  **`WHERE NOT n.p IN [...]` no longer returns the nodes whose `n.p` is
+  missing**; write `OR n.p IS NULL` to keep them. `WHERE n.p IN [...]`
+  returns what it did.
 - **Web UI: a hub stands at the centre of its neighbours instead of pulling
   them into one knot** (issue #856). A hub is a node with at least 20
   relationships and at least √(number of nodes) of them, such as a project's

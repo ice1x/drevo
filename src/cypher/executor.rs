@@ -13251,31 +13251,7 @@ impl<'a> Executor<'a> {
             Expression::In { expr, list, span } => {
                 let needle = self.eval_with_agg(expr, group_rows)?;
                 let haystack = self.eval_with_agg(list, group_rows)?;
-                match haystack {
-                    Value::List(items) => {
-                        let mut saw_null = false;
-                        for item in items {
-                            if matches!(item, Value::Null) {
-                                saw_null = true;
-                                continue;
-                            }
-                            if needle == item {
-                                return Ok(Value::Bool(true));
-                            }
-                        }
-                        if saw_null {
-                            Ok(Value::Null)
-                        } else {
-                            Ok(Value::Bool(false))
-                        }
-                    }
-                    Value::Null => Ok(Value::Null),
-                    other => Err(ExecError::TypeMismatch {
-                        expected: "List".into(),
-                        got: other.type_name().into(),
-                        span: *span,
-                    }),
-                }
+                eval_in(needle, haystack, *span)
             }
             Expression::Property { base, name, span } => {
                 let base_value = self.eval_with_agg(base, group_rows)?;
@@ -13709,31 +13685,7 @@ impl<'a> Executor<'a> {
             Expression::In { expr, list, span } => {
                 let needle = self.eval(expr, row)?;
                 let haystack = self.eval(list, row)?;
-                match haystack {
-                    Value::List(items) => {
-                        let mut saw_null = false;
-                        for item in items {
-                            if matches!(item, Value::Null) {
-                                saw_null = true;
-                                continue;
-                            }
-                            if needle == item {
-                                return Ok(Value::Bool(true));
-                            }
-                        }
-                        if saw_null {
-                            Ok(Value::Null)
-                        } else {
-                            Ok(Value::Bool(false))
-                        }
-                    }
-                    Value::Null => Ok(Value::Null),
-                    other => Err(ExecError::TypeMismatch {
-                        expected: "List".into(),
-                        got: other.type_name().into(),
-                        span: *span,
-                    }),
-                }
+                eval_in(needle, haystack, *span)
             }
             Expression::FunctionCall {
                 name, args, span, ..
@@ -16873,6 +16825,46 @@ fn base_properties(base: &Value) -> Option<&BTreeMap<String, Value>> {
 // make the whole expression `NULL`. Genuine misuse - a non-integer list index,
 // a non-string map key, or indexing/slicing a scalar - is a recoverable
 // [`ExecError::TypeMismatch`].
+
+/// `needle IN haystack` under three-valued logic.
+///
+/// `true` when an item equals the needle. Otherwise `null` when the answer
+/// is not known: the needle is `null` and the list has items, or the list
+/// holds a `null` (which might be the needle). Otherwise `false`; nothing is
+/// in an empty list, a `null` needle included. A `null` list gives `null`.
+fn eval_in(needle: Value, haystack: Value, span: Span) -> ExecResultT<Value> {
+    let items = match haystack {
+        Value::List(items) => items,
+        Value::Null => return Ok(Value::Null),
+        other => {
+            return Err(ExecError::TypeMismatch {
+                expected: "List".into(),
+                got: other.type_name().into(),
+                span,
+            })
+        }
+    };
+    if matches!(needle, Value::Null) {
+        return Ok(if items.is_empty() {
+            Value::Bool(false)
+        } else {
+            Value::Null
+        });
+    }
+    let mut saw_null = false;
+    for item in items {
+        if matches!(item, Value::Null) {
+            saw_null = true;
+        } else if needle == item {
+            return Ok(Value::Bool(true));
+        }
+    }
+    Ok(if saw_null {
+        Value::Null
+    } else {
+        Value::Bool(false)
+    })
+}
 
 /// Evaluate `base[index]` - a single list element or a map/entity field.
 fn eval_index(base: Value, index: Value, span: Span) -> ExecResultT<Value> {
