@@ -471,6 +471,13 @@ history and the in-repo issue tracker; format loosely follows
   island went from 8.8 to 6.1 node widths, and from 3.7 to 3.2 over the
   whole graph. A hub's own relationships now fan out from the middle of its
   neighbours, so they are longer than before.
+- **Cypher: `<`, `<=`, `>`, `>=` work on two lists and on NaN** (issue
+  #890). Both raised `type mismatch: expected comparable types`, though
+  `ORDER BY` sorts lists and NaN: a filter such as `WHERE x > 2` failed for
+  the whole statement when one `x` was NaN. As in Neo4j, two lists now
+  compare item by item (`[1, 2] < [1, 3]`, `[1] < [1, 2]`), and every
+  ordering test with NaN is `false`. An ordering test between two
+  different kinds of value (`1 < 'a'`) is an error as before.
 - **Web UI: a large graph is laid out as islands of related nodes** (issue
   #854). The overview of thousands of nodes came out as one even disc, its
   relationships running across it in every direction. A fresh layout now

@@ -18828,32 +18828,26 @@ fn compare(op: BinaryOp, lhs: Value, rhs: Value, span: Span) -> ExecResultT<Valu
     if matches!(lhs, Value::Null) || matches!(rhs, Value::Null) {
         return Ok(Value::Null);
     }
-    let ord_opt = match (&lhs, &rhs) {
-        (Value::Integer(a), Value::Integer(b)) => Some(a.cmp(b)),
-        (Value::Float(a), Value::Float(b)) => a.partial_cmp(b),
-        (Value::Integer(a), Value::Float(b)) => (*a as f64).partial_cmp(b),
-        (Value::Float(a), Value::Integer(b)) => a.partial_cmp(&(*b as f64)),
-        (Value::String(a), Value::String(b)) => Some(a.cmp(b)),
-        (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b)),
-        (Value::Node(a), Value::Node(b)) => Some(a.id.cmp(&b.id)),
-        (Value::Relationship(a), Value::Relationship(b)) => Some(a.id.cmp(&b.id)),
-        // Two temporal values, or one and a text that is read as one.
-        _ => temporal_fns::compare(&lhs, &rhs),
-    };
     if op == BinaryOp::Eq {
         return Ok(Value::Bool(lhs == rhs));
     }
     if op == BinaryOp::Ne {
         return Ok(Value::Bool(lhs != rhs));
     }
-    let Some(ord) = ord_opt else {
-        return Err(ExecError::TypeMismatch {
-            expected: "comparable types".into(),
-            got: format!("{} vs {}", lhs.type_name(), rhs.type_name()),
-            span,
-        });
-    };
     use std::cmp::Ordering::*;
+    let ord = match order_of(&lhs, &rhs) {
+        Order::Is(ord) => ord,
+        Order::Unknown => return Ok(Value::Null),
+        // Neither less, nor greater, nor equal: every ordering test fails.
+        Order::Unordered => return Ok(Value::Bool(false)),
+        Order::Incomparable => {
+            return Err(ExecError::TypeMismatch {
+                expected: "comparable types".into(),
+                got: format!("{} vs {}", lhs.type_name(), rhs.type_name()),
+                span,
+            });
+        }
+    };
     let result = match op {
         BinaryOp::Lt => ord == Less,
         BinaryOp::Le => ord != Greater,
@@ -18862,6 +18856,53 @@ fn compare(op: BinaryOp, lhs: Value, rhs: Value, span: Span) -> ExecResultT<Valu
         _ => unreachable!(),
     };
     Ok(Value::Bool(result))
+}
+
+/// How two values stand to each other under `<`, `<=`, `>`, `>=`.
+enum Order {
+    /// One is less than, equal to or greater than the other.
+    Is(std::cmp::Ordering),
+    /// A `null` is involved: the test is `null`.
+    Unknown,
+    /// A NaN is involved: every test is `false`.
+    Unordered,
+    /// Two kinds of value that have no order between them: an error.
+    Incomparable,
+}
+
+/// The order of two values for the ordering operators.
+///
+/// Numbers compare by value (an integer with a float too), strings and
+/// booleans by their own order, nodes and relationships by id, temporal
+/// values as [`temporal_fns::compare`] reads them. Two lists compare item
+/// by item, as `ORDER BY` sorts them: the first pair that differs decides,
+/// and a list that is the start of the other comes first. Inside a list a
+/// `null`, a NaN or a pair of two kinds decides the same way it would by
+/// itself, unless an earlier pair has decided already.
+fn order_of(lhs: &Value, rhs: &Value) -> Order {
+    let numbers = |a: f64, b: f64| a.partial_cmp(&b).map_or(Order::Unordered, Order::Is);
+    match (lhs, rhs) {
+        (Value::Null, _) | (_, Value::Null) => Order::Unknown,
+        (Value::Integer(a), Value::Integer(b)) => Order::Is(a.cmp(b)),
+        (Value::Float(a), Value::Float(b)) => numbers(*a, *b),
+        (Value::Integer(a), Value::Float(b)) => numbers(*a as f64, *b),
+        (Value::Float(a), Value::Integer(b)) => numbers(*a, *b as f64),
+        (Value::String(a), Value::String(b)) => Order::Is(a.cmp(b)),
+        (Value::Bool(a), Value::Bool(b)) => Order::Is(a.cmp(b)),
+        (Value::Node(a), Value::Node(b)) => Order::Is(a.id.cmp(&b.id)),
+        (Value::Relationship(a), Value::Relationship(b)) => Order::Is(a.id.cmp(&b.id)),
+        (Value::List(a), Value::List(b)) => {
+            for (x, y) in a.iter().zip(b.iter()) {
+                match order_of(x, y) {
+                    Order::Is(std::cmp::Ordering::Equal) => {}
+                    decided => return decided,
+                }
+            }
+            Order::Is(a.len().cmp(&b.len()))
+        }
+        // Two temporal values, or one and a text that is read as one.
+        _ => temporal_fns::compare(lhs, rhs).map_or(Order::Incomparable, Order::Is),
+    }
 }
 
 fn boolean(op: BinaryOp, lhs: Value, rhs: Value, span: Span) -> ExecResultT<Value> {
