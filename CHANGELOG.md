@@ -407,6 +407,19 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Fixed
 
+- **Cypher: one `MATCH` no longer binds the same relationship twice**
+  (issue #886). A pattern with two or more relationships could bind one
+  relationship to two of its places, so
+  `MATCH (a)-[:WROTE]->(p)<-[:WROTE]-(b)` paired every author with
+  themselves and `MATCH (a)-[:KNOWS]-(b)-[:KNOWS]-(c)` returned `a` as its
+  own friend of a friend. As in Neo4j, a relationship is now bound at most
+  once in the result of one `MATCH`, whatever the direction: across fixed
+  hops, variable-length hops and all the comma-separated patterns of the
+  clause. Nodes may still repeat, and a second `MATCH`, `EXISTS { }`,
+  `COUNT { }`, a pattern predicate and a pattern comprehension are each a
+  match of their own. **Statements with two or more relationships in one
+  `MATCH` may return fewer rows than before**: the rows that are gone used
+  one relationship twice. `MERGE` is unchanged.
 - **Cypher: `DISTINCT` and grouping no longer slow down with the square of
   the distinct keys** (issue #879). `RETURN DISTINCT`, `WITH DISTINCT`,
   `UNION`, `count(DISTINCT x)`, `collect(DISTINCT x)` and grouping
