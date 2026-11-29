@@ -76,7 +76,9 @@
 //! * `[*0..M]` - includes the zero-hop "source = target" case.
 //!
 //! **Cypher trail uniqueness** is enforced: within a single path no
-//! relationship is traversed twice (nodes may repeat). If the
+//! relationship is traversed twice (nodes may repeat), and the same holds
+//! for the whole `MATCH` clause: its fixed hops, variable-length hops and
+//! comma-separated patterns never bind one relationship twice. If the
 //! relationship pattern has a variable (`[r*1..3]`), `r` is bound to
 //! a [`Value::List`](crate::cypher::executor::Value::List) of the
 //! traversed relationships in source order.
@@ -1248,6 +1250,57 @@ fn extend_path_multi(
                 relationships: all_rels,
             })),
         );
+    }
+}
+
+// ===== Relationships bound in one MATCH ======================================
+//
+// Cypher lets one relationship be bound at most once in the result of one
+// `MATCH`, whatever the direction it is traversed in; nodes may repeat. The
+// rule spans every relationship of the clause: fixed hops, variable-length
+// hops and all its comma-separated patterns. The matcher keeps the ids bound
+// so far under this reserved binding key, next to the path accumulator. The
+// key is present only while a match with two or more relationship patterns
+// runs: without it the helpers below do nothing, so the usual one-hop
+// `MATCH` pays nothing.
+
+const USED_RELS_KEY: &str = "  rels";
+
+/// Start recording the relationships `row` binds: none so far.
+fn track_used_rels(row: &mut Bindings) {
+    row.insert(USED_RELS_KEY.to_string(), Value::List(Vec::new()));
+}
+
+/// The ids of the relationships `row` has bound in the running match; empty
+/// when nothing is recorded.
+fn used_rels(row: &Bindings) -> Vec<u64> {
+    match row.get(USED_RELS_KEY) {
+        Some(Value::List(ids)) => ids
+            .iter()
+            .filter_map(|id| match id {
+                Value::Integer(id) => Some(*id as u64),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether the running match has bound relationship `id` in `row` already.
+fn rel_is_used(row: &Bindings, id: u64) -> bool {
+    match row.get(USED_RELS_KEY) {
+        Some(Value::List(ids)) => ids
+            .iter()
+            .any(|used| matches!(used, Value::Integer(used) if *used as u64 == id)),
+        _ => false,
+    }
+}
+
+/// Record that `row` binds the relationships `ids`. A no-op when nothing is
+/// recorded for the row.
+fn mark_rels_used(row: &mut Bindings, ids: impl IntoIterator<Item = u64>) {
+    if let Some(Value::List(used)) = row.get_mut(USED_RELS_KEY) {
+        used.extend(ids.into_iter().map(|id| Value::Integer(id as i64)));
     }
 }
 
@@ -4763,6 +4816,13 @@ impl<'a> Executor<'a> {
             // The MATCH may contain multiple comma-separated patterns;
             // each one further multiplies the current binding row.
             let mut current = vec![existing.clone()];
+            // One relationship is bound at most once in the whole clause, so
+            // with two or more relationship patterns each row records the
+            // ones it has bound (see `USED_RELS_KEY`).
+            let unique_rels = m.patterns.iter().map(|p| p.path.tail.len()).sum::<usize>() > 1;
+            if unique_rels {
+                current.iter_mut().for_each(track_used_rels);
+            }
             for pattern in &m.patterns {
                 let mut next = Vec::new();
                 for row in current.drain(..) {
@@ -4771,6 +4831,13 @@ impl<'a> Executor<'a> {
                     }
                 }
                 current = next;
+            }
+            if unique_rels {
+                // The record ends with the clause: WHERE, a later MATCH and
+                // the projection never see it.
+                for row in current.iter_mut() {
+                    row.remove(USED_RELS_KEY);
+                }
             }
 
             // WHERE is applied *per input row* - for OPTIONAL MATCH
@@ -5252,6 +5319,28 @@ impl<'a> Executor<'a> {
             rows = next;
         }
         Ok(rows.into_iter().map(|(bindings, _)| bindings).collect())
+    }
+
+    /// [`match_path`](Self::match_path) for a pattern that is a match of its
+    /// own: a pattern predicate, a pattern comprehension, `EXISTS { }`,
+    /// `COUNT { }`. Its relationships differ from each other, and it may bind
+    /// a relationship the enclosing `MATCH` has bound.
+    fn match_own_path(&self, path: &PathPattern, row: &Bindings) -> ExecResultT<Vec<Bindings>> {
+        let unique_rels = path.tail.len() > 1;
+        if !unique_rels && !row.contains_key(USED_RELS_KEY) {
+            return self.match_path(path, row, false);
+        }
+        let mut own = row.clone();
+        if unique_rels {
+            track_used_rels(&mut own);
+        } else {
+            own.remove(USED_RELS_KEY);
+        }
+        let mut rows = self.match_path(path, &own, false)?;
+        for found in rows.iter_mut() {
+            found.remove(USED_RELS_KEY);
+        }
+        Ok(rows)
     }
 
     fn match_head(
@@ -5772,6 +5861,10 @@ impl<'a> Executor<'a> {
         };
         for edge in edges {
             deadline::tick()?;
+            // Bound earlier in this match: not a candidate again.
+            if rel_is_used(existing, edge.id) {
+                continue;
+            }
             if !edge_matches_pattern(&edge, rel_pattern, existing, self)? {
                 continue;
             }
@@ -5839,6 +5932,7 @@ impl<'a> Executor<'a> {
             if build_path {
                 extend_path(&mut bindings, self.seen_edge(&edge), target.clone());
             }
+            mark_rels_used(&mut bindings, [edge.id]);
             out.push((bindings, target));
         }
         Ok(out)
@@ -5884,11 +5978,13 @@ impl<'a> Executor<'a> {
             used_ids: Vec<u64>,
         }
 
+        // The trail starts with the relationships the match has bound before
+        // this hop, so it never walks over one of them.
         let mut frontier: Vec<VarlenState> = vec![VarlenState {
             node: src.clone(),
             used_edges: Vec::new(),
             used_nodes: Vec::new(),
-            used_ids: Vec::new(),
+            used_ids: used_rels(existing),
         }];
         let mut results: Vec<(Bindings, Arc<NodeValue>)> = Vec::new();
 
@@ -5945,6 +6041,7 @@ impl<'a> Executor<'a> {
                         // to `src` by `match_head` / earlier segments.
                         extend_path_multi(&mut bindings, &state.used_edges, &state.used_nodes);
                     }
+                    mark_rels_used(&mut bindings, state.used_edges.iter().map(|e| e.id));
                     results.push((bindings, state.node.clone()));
                 }
             }
@@ -13833,7 +13930,7 @@ impl<'a> Executor<'a> {
             }
         }
         let mut out = Vec::new();
-        for binding in self.match_path(pattern, row, false)? {
+        for binding in self.match_own_path(pattern, row)? {
             if let Some(pred) = predicate {
                 match self.eval(pred, &binding)? {
                     Value::Bool(true) => {}
@@ -13870,7 +13967,7 @@ impl<'a> Executor<'a> {
                 return Ok(Value::Null);
             }
         }
-        let exists = !self.match_path(pattern, row, false)?.is_empty();
+        let exists = !self.match_own_path(pattern, row)?.is_empty();
         Ok(Value::Bool(exists))
     }
 
@@ -13902,7 +13999,7 @@ impl<'a> Executor<'a> {
                 return Ok(Value::Null);
             }
         }
-        for binding in self.match_path(pattern, row, false)? {
+        for binding in self.match_own_path(pattern, row)? {
             match predicate {
                 None => return Ok(Value::Bool(true)),
                 Some(pred) => match self.eval(pred, &binding)? {
@@ -13950,7 +14047,7 @@ impl<'a> Executor<'a> {
             }
         }
         let mut count: i64 = 0;
-        for binding in self.match_path(pattern, row, false)? {
+        for binding in self.match_own_path(pattern, row)? {
             match predicate {
                 None => count += 1,
                 Some(pred) => match self.eval(pred, &binding)? {
