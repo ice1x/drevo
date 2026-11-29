@@ -1228,6 +1228,11 @@ impl<'src> Lexer<'src> {
                     text: text.to_string(),
                     span: Span::new(start, self.cursor, line, column),
                 })
+        } else if text == TWO_TO_THE_63RD {
+            // One above the largest integer, so no number by itself; behind a
+            // minus sign it is the smallest one. No other literal lexes to
+            // `i64::MIN`, and the parser takes this token only there.
+            Ok(TokenKind::Integer(i64::MIN))
         } else {
             text.parse::<i64>()
                 .map(TokenKind::Integer)
@@ -1238,6 +1243,11 @@ impl<'src> Lexer<'src> {
         }
     }
 }
+
+/// The digits of 2^63: the magnitude of the smallest 64-bit integer. The
+/// lexer hands it to the parser as `Integer(i64::MIN)`; see
+/// [`crate::cypher::parser`] for the one place that accepts it.
+pub(crate) const TWO_TO_THE_63RD: &str = "9223372036854775808";
 
 fn is_identifier_start(c: char) -> bool {
     c == '_' || c.is_alphabetic()
