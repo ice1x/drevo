@@ -1193,6 +1193,9 @@ Task `00162` adds `isNaN(n)`, the boolean predicate that tells the IEEE-754 NaN
 value apart from every other number. It is the **only** way to test for NaN in
 Cypher: per IEEE-754, `NaN = NaN` is *false*, so an equality comparison can
 never catch it.
+An ordering test with NaN (`<`, `<=`, `>`, `>=`) is `false` as well, whatever
+stands on the other side: a NaN in a column never passes a range filter and
+never fails the statement.
 
 | Argument | Result |
 |----------|--------|
@@ -3943,6 +3946,19 @@ key, or indexing/slicing a scalar - is an `ExecError::TypeMismatch`.
 
 ```cypher
 RETURN [10, 20, 30][1] AS second, [10, 20, 30][-1] AS last, range(1, 5)[1..3] AS middle
+```
+
+---
+
+## Comparing lists
+
+Two lists compare with `<`, `<=`, `>`, `>=` item by item, the way `ORDER BY` sorts them:
+the first pair of items that differs decides, and a list that is the start of another comes
+first (`[1] < [1, 2]`). Inside a list a `null` item makes the test `null`, and two items of
+different kinds make it an error, unless an earlier pair has decided already.
+
+```cypher
+RETURN [1, 2] < [1, 3] AS by_item, [1] < [1, 2] AS shorter_first, ['a', 'b'] >= ['a'] AS longer_last
 ```
 
 ---
