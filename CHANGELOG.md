@@ -418,6 +418,17 @@ history and the in-repo issue tracker; format loosely follows
   the equality of values: `1` and `1.0` are one key, a node is a key by its
   id, and a date equals the ISO text it is stored as.
 
+- **Cypher: integer arithmetic is exact over the whole 64-bit range**
+  (issue #887). `+`, `-`, `*`, `/`, `%` on two integers and `sum()` over
+  integers were computed in a 64-bit float, so above 2^53 the low digits
+  were wrong (`1764364800000000001 + 1` gave `1764364800000000000`, and
+  `% 1000` of it gave `0`): nanosecond timestamps and 64-bit identifiers
+  were affected. They are computed in integers now. **A result that does
+  not fit 64 bits is an error** (`integer overflow`) where it used to be
+  silently clamped to the largest integer, and `5 % 0` is an error like
+  `5 / 0` where it used to be `0`. The smallest integer can be written,
+  `-9223372036854775808`, and dividing it by `-1` is an error instead of a
+  panic. Floats and small integers behave as before.
 - **Cypher: `ORDER BY` after an aggregation sorts by the grouping expression
   and by the aggregate** (issue #863). `RETURN p.name, count(*) ORDER BY
   p.name` failed with `unbound variable p`, and `ORDER BY count(*)` with
