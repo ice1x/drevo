@@ -851,6 +851,15 @@ history and the in-repo issue tracker; format loosely follows
   the page. `tests/docs_anchor_links_tests.rs` now checks every link between
   the repository's markdown files against the headings of its target.
 
+- **Cypher: comparisons chain** (issue #889). `a < b <= c` was read as
+  `(a < b) <= c`: a range test such as `WHERE 20 < p.age <= 30` failed with
+  `type mismatch: expected comparable types, got Boolean vs Integer`, and a
+  chain of `=` gave a wrong answer without failing (`1 = 1 = 1` was
+  `false`). As in Neo4j a chain is now the conjunction of its neighbouring
+  pairs: `a < b <= c` is `a < b AND b <= c`, with `=` and `<>` chaining the
+  same way. **`a = b = c` changes its answer**: it used to compare the
+  boolean `a = b` with `c`; write `(a = b) = c` for that.
+
 ### Changed
 
 - **A prepared two-phase-commit transaction no longer pauses every write**

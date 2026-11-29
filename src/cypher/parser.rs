@@ -2292,6 +2292,15 @@ impl Parser {
         // Postfix forms with high precedence (`.`, `[`, `(`) are handled
         // inside parse_prefix's call chain. This loop handles binary infix
         // and the trailing `IS NULL` / `IN` / `STARTS WITH` predicates.
+        //
+        // A chain of comparisons is the conjunction of its neighbouring
+        // pairs: `a < b <= c` is `a < b AND b <= c`, with `=` and `<>`
+        // chaining the same way. `chain_tail` is the right operand of the
+        // comparison just parsed, while `lhs` is that comparison (or the
+        // chain so far): the next comparison operator compares the tail, not
+        // the boolean. Any other operator ends the chain, and a bracketed
+        // comparison is an operand like any other: `(a < b) = true`.
+        let mut chain_tail: Option<Expression> = None;
         while let Some((op, lbp, rbp)) = self.peek_infix_op() {
             if lbp < min_bp {
                 break;
@@ -2315,6 +2324,7 @@ impl Parser {
                         negated,
                         span: op_span,
                     };
+                    chain_tail = None;
                     continue;
                 }
                 InfixOp::InPrefix => {
@@ -2325,6 +2335,7 @@ impl Parser {
                         list: Box::new(list),
                         span: op_span,
                     };
+                    chain_tail = None;
                     continue;
                 }
                 _ => {
@@ -2337,12 +2348,39 @@ impl Parser {
                 InfixOp::Binary(b) => b,
                 _ => unreachable!("non-binary handled above"),
             };
-            lhs = Expression::Binary {
+            let chains = matches!(
                 op,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-                span: op_span,
+                BinaryOp::Eq
+                    | BinaryOp::Ne
+                    | BinaryOp::Lt
+                    | BinaryOp::Le
+                    | BinaryOp::Gt
+                    | BinaryOp::Ge
+            );
+            let previous = chain_tail.take();
+            // The operand a following comparison would be compared with.
+            let tail = chains.then(|| rhs.clone());
+            lhs = match previous {
+                // `… b op c` after `a op b`: the chain so far AND `b op c`.
+                Some(previous) if chains => Expression::Binary {
+                    op: BinaryOp::And,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(Expression::Binary {
+                        op,
+                        lhs: Box::new(previous),
+                        rhs: Box::new(rhs),
+                        span: op_span,
+                    }),
+                    span: op_span,
+                },
+                _ => Expression::Binary {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                    span: op_span,
+                },
             };
+            chain_tail = tail;
         }
 
         Ok(lhs)

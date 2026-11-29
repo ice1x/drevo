@@ -722,26 +722,56 @@ fn parses_float_and_string_literals() {
 }
 
 #[test]
-fn parses_comparison_chain_left_associative() {
-    // a = b = c parses as (a = b) = c (Cypher does not have chained
-    // comparisons; comparisons are left-associative and yield booleans).
-    let q = parse("RETURN 1 = 1 = TRUE").unwrap();
+fn parses_a_comparison_chain_as_a_conjunction() {
+    // Comparisons chain (#889): a = b = c is (a = b) AND (b = c), the middle
+    // operand compared with both neighbours. It is not (a = b) = c.
+    let q = parse("RETURN 1 = 2 = TRUE").unwrap();
     let expr = projection_expr(&q);
-    match expr {
+    let Expression::Binary {
+        op: BinaryOp::And,
+        lhs,
+        rhs,
+        ..
+    } = expr
+    else {
+        panic!("expected AND, got {expr:?}");
+    };
+    let pair = |side: &Expression| match side {
+        Expression::Binary {
+            op: BinaryOp::Eq,
+            lhs,
+            rhs,
+            ..
+        } => (format!("{lhs:?}"), format!("{rhs:?}")),
+        other => panic!("expected `=`, got {other:?}"),
+    };
+    let (first_left, first_right) = pair(lhs);
+    let (second_left, second_right) = pair(rhs);
+    assert!(first_left.starts_with("Integer(1,"), "{first_left}");
+    assert!(first_right.starts_with("Integer(2,"), "{first_right}");
+    assert!(second_left.starts_with("Integer(2,"), "{second_left}");
+    assert!(second_right.starts_with("True("), "{second_right}");
+}
+
+#[test]
+fn a_bracketed_comparison_is_an_operand_not_a_link_of_a_chain() {
+    // (a = b) = c keeps the old reading: the boolean compared with c.
+    let q = parse("RETURN (1 = 1) = TRUE").unwrap();
+    match projection_expr(&q) {
         Expression::Binary {
             op: BinaryOp::Eq,
             lhs,
             ..
         } => {
-            assert!(matches!(
+            assert!(!matches!(
                 lhs.as_ref(),
                 Expression::Binary {
-                    op: BinaryOp::Eq,
+                    op: BinaryOp::And,
                     ..
                 }
             ));
         }
-        _ => panic!(),
+        other => panic!("expected `=`, got {other:?}"),
     }
 }
 

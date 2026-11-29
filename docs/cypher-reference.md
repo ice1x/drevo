@@ -463,6 +463,17 @@ ORDER BY priority DESC
 LIMIT 10
 ```
 
+Comparisons chain: `a < b <= c` means `a < b AND b <= c`, so a range test reads the way it
+is written. `=` and `<>` chain the same way (`a < b = c <> d` is
+`a < b AND b = c AND c <> d`), and nothing is implied between operands that are not
+neighbours. A bracketed comparison is an ordinary operand: `(a < b) = true`.
+
+```cypher
+MATCH (t:Task)
+WHERE 2 <= t.priority < 5
+RETURN t.title AS task, t.priority AS priority
+```
+
 **Boolean operators:** `AND`, `OR`, `XOR`, `NOT`, with three-valued truth tables.
 
 **String predicates:** `STARTS WITH`, `ENDS WITH`, `CONTAINS` (all case-sensitive).
