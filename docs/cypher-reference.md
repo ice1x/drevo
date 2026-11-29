@@ -101,10 +101,28 @@ OPTIONAL MATCH (issue)-[:ASSIGNED_TO]->(dev:Developer)
 RETURN issue.title AS issue, dev.title AS assignee
 ```
 
+### One relationship, once per MATCH
+
+Within one `MATCH` a relationship is bound at most once, whatever the direction it is
+traversed in. So a co-author query never pairs an author with themselves, and a
+friend-of-a-friend query never walks back over the relationship it came by:
+
+```cypher
+MATCH (a:Person)-[:WROTE]->(paper)<-[:WROTE]-(b:Person)
+RETURN a.title AS author, b.title AS co_author
+```
+
+The rule covers every relationship of the clause: fixed hops, variable-length hops and all
+its comma-separated patterns. Nodes may repeat (a triangle walked all the way round ends at
+its start). A second `MATCH` is a match of its own and may bind a relationship the first one
+bound; so is the pattern of `EXISTS { }`, `COUNT { }`, a pattern predicate and a pattern
+comprehension. `OPTIONAL MATCH` follows the same rule as `MATCH`.
+
 ### Variable-length paths
 
 `[:TYPE*MIN..MAX]` expands a relationship between 1 and many hops using breadth-first search
-with **trail uniqueness** (no edge is traversed twice in a single path). The bounds are
+with **trail uniqueness** (no edge is traversed twice, see
+[One relationship, once per MATCH](#one-relationship-once-per-match)). The bounds are
 optional: `[*]`, `[*2]`, `[*1..3]`, `[*..4]`, `[*2..]` are all valid. Unbounded upper limits
 are capped for safety.
 
