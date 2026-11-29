@@ -505,6 +505,12 @@ WHERE b.severity IN ['high', 'critical'] AND b.assignee IS NOT NULL
 RETURN b.title AS bug, b.severity AS severity
 ```
 
+`IN` follows three-valued logic. `x IN list` is `true` when an item equals `x`; otherwise it
+is `null` when the answer is not known - `x` is `null` and the list has items, or the list
+holds a `null` - and `false` otherwise. Nothing is in an empty list: `null IN []` is
+`false`. So a node whose property is missing passes neither `WHERE n.p IN [...]` nor
+`WHERE NOT n.p IN [...]`; add `OR n.p IS NULL` to keep it.
+
 **Label predicates:** `n:Label` is a boolean expression, so it combines with `AND` / `OR` /
 `NOT` and can be returned like any other value. `n:A:B` requires every listed label; on a
 relationship, `r:TYPE` tests its type. A `null` operand yields `null`.
