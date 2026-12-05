@@ -2540,6 +2540,8 @@ fn validate_expr_supported(expr: &Expression) -> ExecResultT<()> {
                     validate_expr_supported(arg)?;
                 }
                 Ok(())
+            } else if is_aggregation_name(name) {
+                Err(misplaced_aggregate(name, *span))
             } else {
                 Err(ExecError::Unsupported {
                     feature: format!("function call `{}`", name.join(".")),
@@ -2753,6 +2755,20 @@ fn synthesise_null_row(existing: &Bindings, new_variables: &[String]) -> Binding
         }
     }
     row
+}
+
+/// The error for an aggregate function asked for the value of one row: in
+/// `WHERE`, in `SET`, in `UNWIND`, inside a list comprehension. The function
+/// exists, so the error names the rule and the way out, not "not supported".
+fn misplaced_aggregate(name: &[String], span: Span) -> ExecError {
+    ExecError::InvalidFunctionCall {
+        name: name.join("."),
+        message: "an aggregate function may stand only in RETURN, in WITH and in the ORDER BY \
+                  after them; to filter on its value or use it further, aggregate in WITH \
+                  first, as in `WITH key, count(x) AS c WHERE c > 0`"
+            .to_string(),
+        span,
+    }
 }
 
 fn is_aggregation_name(name: &[String]) -> bool {
@@ -14363,6 +14379,9 @@ impl<'a> Executor<'a> {
             }
             return call_scalar(&lower, values, span);
         }
+        if is_aggregation_name(name) {
+            return Err(misplaced_aggregate(name, span));
+        }
         Err(ExecError::Unsupported {
             feature: format!("function call `{}`", name.join(".")),
             span,
@@ -20358,13 +20377,20 @@ mod tests {
     fn aggregation_in_a_comprehension_body_is_rejected() {
         let db = drevo();
         // The body runs once per element; Neo4j refuses an aggregation there.
-        assert!(matches!(
-            err(
-                "UNWIND [1, 2] AS x RETURN [y IN [1, 2] | count(y)] AS c",
-                &db
+        // The error says where an aggregate may stand (#898), not that
+        // `count` is not supported.
+        let e = err(
+            "UNWIND [1, 2] AS x RETURN [y IN [1, 2] | count(y)] AS c",
+            &db,
+        );
+        assert!(
+            matches!(
+                e,
+                ExecError::InvalidFunctionCall { ref name, ref message, .. }
+                    if name == "count" && message.contains("aggregate")
             ),
-            ExecError::Unsupported { .. }
-        ));
+            "got {e:?}"
+        );
     }
 
     #[test]

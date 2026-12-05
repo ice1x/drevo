@@ -724,6 +724,17 @@ RETURN b.component AS component,
 An aggregation cannot appear inside another aggregation (`count(size(collect(x)))`) or in the
 body of a comprehension, list predicate or `reduce`, which runs once per element.
 
+An aggregation stands only in `RETURN`, in `WITH` and in the `ORDER BY` after them. In `WHERE`,
+`SET` or `UNWIND` it is an error that says so (`invalid call to count: an aggregate function may
+stand only in RETURN, in WITH ...`). To filter on a count, aggregate in `WITH` first:
+
+```cypher
+MATCH (p:Person)-[:ASSIGNED_TO]->(t:Task)
+WITH p, count(t) AS tasks
+WHERE tasks > 1
+RETURN p.title AS person, tasks
+```
+
 ### Statistical aggregations
 
 Four further aggregations fold a numeric group to a statistic, exactly like

@@ -441,6 +441,16 @@ history and the in-repo issue tracker; format loosely follows
   the equality of values: `1` and `1.0` are one key, a node is a key by its
   id, and a date equals the ISO text it is stored as.
 
+- **Cypher: an aggregate in `WHERE`, `SET` or `UNWIND` says where
+  aggregates may stand** (issue #898). `MATCH (l:Language) WHERE count(l) >
+  0 RETURN l` failed with ``function call `count` is not supported``,
+  which reads as if `count` did not exist. The error now names the rule
+  and the way out: an aggregate function may stand only in `RETURN`, in
+  `WITH` and in the `ORDER BY` after them; aggregate in `WITH` first, then
+  filter. Counting per group after an `OPTIONAL MATCH` (`RETURN l.name,
+  count(w)`), sorted by the count or by the group, is now pinned by
+  tests, through `POST /cypher` with `USE` too; sorting by the count is
+  what failed with this message before 0.0.93 (#863).
 - **Cypher: integer arithmetic is exact over the whole 64-bit range**
   (issue #887). `+`, `-`, `*`, `/`, `%` on two integers and `sum()` over
   integers were computed in a 64-bit float, so above 2^53 the low digits
