@@ -722,6 +722,33 @@ fn an_empty_rerank_model_dir_means_none() {
     assert_eq!(cfg.rerank_model_dir, None);
 }
 
+// ── DREVO_NER_MODEL_DIR (#902) ───────────────────────────────────────────
+
+#[test]
+fn the_ner_model_dir_is_unset_by_default() {
+    let cfg = Config::from_env(getter(HashMap::new())).unwrap();
+    assert_eq!(cfg.ner_model_dir, None);
+}
+
+#[test]
+fn the_ner_model_dir_is_read_from_the_environment() {
+    let cfg = Config::from_env(getter(HashMap::from([(
+        "DREVO_NER_MODEL_DIR",
+        " /models/gliner_multi-v2.1 ",
+    )])))
+    .unwrap();
+    assert_eq!(
+        cfg.ner_model_dir.as_deref(),
+        Some(std::path::Path::new("/models/gliner_multi-v2.1"))
+    );
+}
+
+#[test]
+fn an_empty_ner_model_dir_means_none() {
+    let cfg = Config::from_env(getter(HashMap::from([("DREVO_NER_MODEL_DIR", "  ")]))).unwrap();
+    assert_eq!(cfg.ner_model_dir, None);
+}
+
 // ── DREVO_EMBEDDINGS_LOCAL_DIR / _BACKEND / _PREFIX (#901) ─────────────────
 
 #[test]
