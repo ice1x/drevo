@@ -2103,7 +2103,7 @@ fn route_need(method: &axum::http::Method, path: &str) -> RouteNeed {
         } else {
             RouteNeed::WriteGraph
         }
-    } else if path == "/import/json" {
+    } else if path == "/import/json" || path == "/import/graphml" {
         RouteNeed::WriteGraph
     } else if (path == "/databases" && !read) || path.starts_with("/databases/") {
         RouteNeed::DatabaseManagement
