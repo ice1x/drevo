@@ -499,6 +499,12 @@ mod codes {
     /// the code the official Neo4j drivers raise for an unknown database so a
     /// `session(database="…")` against a missing name fails the same way here.
     pub const DATABASE_NOT_FOUND: &str = "Neo.ClientError.Database.DatabaseNotFound";
+    /// `CREATE DATABASE` for a name already taken.
+    #[cfg(feature = "http")]
+    pub const DATABASE_EXISTS: &str = "Neo.ClientError.Database.ExistingDatabaseFound";
+    /// A statement that names something it cannot: a database name that is
+    /// not one, or `USE` for another database than the request runs on.
+    pub const ARGUMENT_ERROR: &str = "Neo.ClientError.Statement.ArgumentError";
 }
 
 // -------------------------------------------------------------------------
@@ -608,6 +614,29 @@ enum DbResolver {
 
 struct PendingResult {
     rows: std::vec::IntoIter<Vec<CypherValue>>,
+}
+
+/// The catalog's answer to a database command.
+enum CatalogAnswer {
+    /// `SHOW DATABASES`: each database with its access.
+    Databases(Vec<(String, &'static str)>),
+    /// `CREATE DATABASE` / `ALTER DATABASE`: done.
+    #[cfg(feature = "http")]
+    Done,
+    /// `USE <name>`: the database, and the statement that followed the name.
+    Use {
+        name: String,
+        service: std::sync::Arc<crate::native_service::NativeService>,
+        statement: Option<String>,
+    },
+}
+
+/// What a `RUN` does with a database command.
+enum CatalogStep {
+    /// Answer with these messages.
+    Reply(Vec<ServerMessage>),
+    /// Go on and run `statement` on `database`.
+    Statement { database: String, statement: String },
 }
 
 impl<'a> Session<'a> {
@@ -1501,6 +1530,25 @@ impl<'a> Session<'a> {
             }
             return self.handle_security_command(parsed, &cypher_params, in_tx);
         }
+        // The database commands (`SHOW DATABASES`, `CREATE DATABASE`, `ALTER
+        // DATABASE`, `USE`) are answered from the catalog, as over HTTP
+        // (#897); `USE <name> <statement>` goes on as that statement on that
+        // database.
+        let mut query = query;
+        let mut run_db = extract_db(&extra).map(str::to_string);
+        if let Some(command) = crate::cypher::admin::parse(&query) {
+            match self.catalog_command(command, in_tx, access, run_db.as_deref()) {
+                CatalogStep::Reply(messages) => return messages,
+                CatalogStep::Statement {
+                    database,
+                    statement,
+                } => {
+                    run_db = Some(database);
+                    query = statement;
+                }
+            }
+        }
+        let run_db = run_db.as_deref();
         // Parse.
         let ast = match parser::parse(&query) {
             Ok(q) => q,
@@ -1561,7 +1609,7 @@ impl<'a> Session<'a> {
                     }
                 }
             } else {
-                let service = match self.resolve_service(extract_db(&extra)) {
+                let service = match self.resolve_service(run_db) {
                     Ok(service) => service,
                     Err(msg) => {
                         self.state = State::Failed;
@@ -1570,7 +1618,7 @@ impl<'a> Session<'a> {
                         }];
                     }
                 };
-                let database = self.database_name(extract_db(&extra));
+                let database = self.database_name(run_db);
                 let deadline = autocommit_deadline
                     .map(|limit| Deadline::client(limit, service.statement_timeout()));
                 crate::transactions::scope(caller, &query, || {
@@ -1595,12 +1643,7 @@ impl<'a> Session<'a> {
                 // A timeout or storage failure is the server's problem: log it
                 // for the Web UI's problem feed (#552).
                 #[cfg(feature = "http")]
-                crate::problems::note_exec_error(
-                    "bolt",
-                    extract_db(&extra).unwrap_or("default"),
-                    &query,
-                    &e,
-                );
+                crate::problems::note_exec_error("bolt", run_db.unwrap_or("default"), &query, &e);
                 // A transaction stopped by its own `tx_timeout` is rolled back.
                 if self
                     .native_tx
@@ -1625,9 +1668,19 @@ impl<'a> Session<'a> {
             }
         };
         // Build the SUCCESS{fields: [...]} reply and stash the rows.
-        let cols = result.columns.clone();
+        self.stream(result.columns, result.rows, in_tx)
+    }
+
+    /// The `SUCCESS {fields}` that opens a result of `columns` and `rows`;
+    /// the rows wait for `PULL`.
+    fn stream(
+        &mut self,
+        columns: Vec<String>,
+        rows: Vec<Vec<CypherValue>>,
+        in_tx: bool,
+    ) -> Vec<ServerMessage> {
         self.pending = Some(PendingResult {
-            rows: result.rows.into_iter(),
+            rows: rows.into_iter(),
         });
         self.state = if in_tx {
             State::TxStreaming
@@ -1637,9 +1690,195 @@ impl<'a> Session<'a> {
         let mut md: BTreeMap<String, Value> = BTreeMap::new();
         md.insert(
             "fields".to_string(),
-            Value::List(cols.into_iter().map(Value::String).collect()),
+            Value::List(columns.into_iter().map(Value::String).collect()),
         );
         vec![ServerMessage::Success { metadata: md }]
+    }
+
+    /// A `FAILURE` with `code` and `message`; the session fails until `RESET`.
+    fn fail(&mut self, code: &str, message: &str) -> Vec<ServerMessage> {
+        self.state = State::Failed;
+        vec![ServerMessage::Failure {
+            metadata: failure_metadata(code, message),
+        }]
+    }
+
+    /// What a database command comes to (#897): a reply, or - for `USE
+    /// <name> <statement>` - the statement to run and its database.
+    ///
+    /// `run_db` is the database the `RUN` names in its `db`. A command that
+    /// changes the catalog takes effect at once, so it runs in auto-commit
+    /// mode only; `USE` has to agree with the database the transaction was
+    /// opened on, or with `run_db`.
+    fn catalog_command(
+        &mut self,
+        command: crate::cypher::admin::AdminCommand,
+        in_tx: bool,
+        access: crate::cypher::executor::Access,
+        run_db: Option<&str>,
+    ) -> CatalogStep {
+        use crate::cypher::admin::AdminCommand;
+        if in_tx
+            && matches!(
+                command,
+                AdminCommand::CreateDatabase { .. } | AdminCommand::AlterDatabaseAccess { .. }
+            )
+        {
+            return CatalogStep::Reply(self.fail(
+                codes::FORBIDDEN_DUE_TO_TRANSACTION_TYPE,
+                "CREATE DATABASE and ALTER DATABASE take effect at once and cannot run inside \
+                 an explicit transaction; run them in auto-commit mode",
+            ));
+        }
+        let (name, service, statement) = match self.answer_catalog(command, access) {
+            Err((code, message)) => return CatalogStep::Reply(self.fail(code, &message)),
+            Ok(CatalogAnswer::Databases(listed)) => {
+                let rows = listed
+                    .into_iter()
+                    .map(|(name, access)| {
+                        vec![
+                            CypherValue::String(name),
+                            CypherValue::String(access.to_string()),
+                        ]
+                    })
+                    .collect();
+                let columns = vec!["name".to_string(), "access".to_string()];
+                return CatalogStep::Reply(self.stream(columns, rows, in_tx));
+            }
+            #[cfg(feature = "http")]
+            Ok(CatalogAnswer::Done) => {
+                return CatalogStep::Reply(self.stream(Vec::new(), Vec::new(), in_tx));
+            }
+            Ok(CatalogAnswer::Use {
+                name,
+                service,
+                statement,
+            }) => (name, service, statement),
+        };
+        // Where the statement runs is already settled by `BEGIN`, or by the
+        // `db` of this `RUN`: `USE` may only say the same.
+        let settled = if in_tx {
+            self.native_tx.as_ref().map(|tx| {
+                (
+                    "transaction",
+                    tx.database.clone(),
+                    std::sync::Arc::clone(&tx.service),
+                )
+            })
+        } else {
+            match run_db {
+                None => None,
+                Some(db) => match self.resolve_service(Some(db)) {
+                    Ok(service) => Some(("request", db.to_string(), service)),
+                    Err(message) => {
+                        return CatalogStep::Reply(self.fail(codes::DATABASE_NOT_FOUND, &message));
+                    }
+                },
+            }
+        };
+        if let Some((what, settled_name, settled_service)) = settled {
+            if !std::sync::Arc::ptr_eq(&settled_service, &service) {
+                let message = format!(
+                    "the {what} runs on database `{settled_name}` but its statement says USE {name}"
+                );
+                return CatalogStep::Reply(self.fail(codes::ARGUMENT_ERROR, &message));
+            }
+        }
+        match statement {
+            Some(statement) => CatalogStep::Statement {
+                database: name,
+                statement,
+            },
+            // A bare `USE` only checks that the database exists: each `RUN`
+            // names its own.
+            None => CatalogStep::Reply(self.stream(Vec::new(), Vec::new(), in_tx)),
+        }
+    }
+
+    /// The catalog's answer to a database command, or the code and message
+    /// it is refused with. A session over one database answers for that one.
+    fn answer_catalog(
+        &self,
+        command: crate::cypher::admin::AdminCommand,
+        access: crate::cypher::executor::Access,
+    ) -> Result<CatalogAnswer, (&'static str, String)> {
+        use crate::cypher::admin::AdminCommand;
+        match &self.resolver {
+            DbResolver::Single => {
+                let _ = access;
+                let home = self.home_database();
+                match command {
+                    AdminCommand::ShowDatabases => {
+                        let access = if self.service.is_read_only() {
+                            "read-only"
+                        } else {
+                            "read-write"
+                        };
+                        Ok(CatalogAnswer::Databases(vec![(home.to_string(), access)]))
+                    }
+                    AdminCommand::CreateDatabase { .. }
+                    | AdminCommand::AlterDatabaseAccess { .. } => Err((
+                        codes::UNSUPPORTED,
+                        "this server serves one database: it cannot create or alter databases"
+                            .to_string(),
+                    )),
+                    AdminCommand::Use { name, query } if name == home => Ok(CatalogAnswer::Use {
+                        name,
+                        service: std::sync::Arc::clone(&self.service),
+                        statement: query,
+                    }),
+                    AdminCommand::Use { name, .. } => Err((
+                        codes::DATABASE_NOT_FOUND,
+                        format!("database `{name}` does not exist"),
+                    )),
+                }
+            }
+            #[cfg(feature = "http")]
+            DbResolver::Registry(registry) => {
+                use crate::database_registry::{
+                    CatalogError, CatalogOutcome, RegistryError, READ_ACCESS_REFUSAL,
+                };
+                let context = self.security_context();
+                let read_access = access == crate::cypher::executor::Access::Read;
+                match registry.run_command(command, context.as_ref(), read_access) {
+                    Ok(CatalogOutcome::Databases(listed)) => Ok(CatalogAnswer::Databases(listed)),
+                    Ok(CatalogOutcome::Done) => Ok(CatalogAnswer::Done),
+                    Ok(CatalogOutcome::Use {
+                        name,
+                        service,
+                        query,
+                    }) => Ok(CatalogAnswer::Use {
+                        name,
+                        service,
+                        statement: query,
+                    }),
+                    Err(CatalogError::ReadAccess) => {
+                        Err((codes::ACCESS_MODE, READ_ACCESS_REFUSAL.to_string()))
+                    }
+                    Err(CatalogError::Forbidden(reason)) => {
+                        self.security.record_forbidden(
+                            &self.origin(),
+                            self.signed_in.as_ref().map(|u| u.name.as_str()),
+                            reason,
+                            None,
+                        );
+                        Err((codes::FORBIDDEN, reason.to_string()))
+                    }
+                    Err(CatalogError::Registry(e)) => {
+                        let code = match &e {
+                            RegistryError::InvalidName(_) => codes::ARGUMENT_ERROR,
+                            RegistryError::AlreadyExists(_) => codes::DATABASE_EXISTS,
+                            RegistryError::NotFound(_) => codes::DATABASE_NOT_FOUND,
+                            RegistryError::ReadOnly => codes::FORBIDDEN_ON_READ_ONLY_DATABASE,
+                            RegistryError::ProtectedDefault(_) | RegistryError::Storage { .. } => {
+                                codes::STORAGE
+                            }
+                        };
+                        Err((code, e.to_string()))
+                    }
+                }
+            }
+        }
     }
 
     /// A `FAILURE` when this session's explicit transaction ran past its

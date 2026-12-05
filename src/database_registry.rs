@@ -120,6 +120,64 @@ pub enum RegistryError {
     ReadOnly,
 }
 
+/// Why a READ session may not run a command that changes the catalog.
+pub const READ_ACCESS_REFUSAL: &str =
+    "a READ session or transaction may not create or alter databases; open it for writing to do so";
+
+/// What a catalog command (`SHOW DATABASES`, `CREATE DATABASE`,
+/// `ALTER DATABASE`, `USE`) comes to once the registry has answered it. Both
+/// `POST /cypher` and a Bolt `RUN` turn this into their own reply.
+pub enum CatalogOutcome {
+    /// `SHOW DATABASES`: each database the caller may see with its access
+    /// (`read-only` or `read-write`), by name.
+    Databases(Vec<(String, &'static str)>),
+    /// `CREATE DATABASE` / `ALTER DATABASE`: done, nothing to return.
+    Done,
+    /// `USE <name>`: the database exists; `query` is the statement to run on
+    /// it, or `None` for a bare `USE`.
+    Use {
+        /// The database named.
+        name: String,
+        /// Its service.
+        service: Arc<NativeService>,
+        /// The statement that followed the name.
+        query: Option<String>,
+    },
+}
+
+impl std::fmt::Debug for CatalogOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Databases(listed) => f.debug_tuple("Databases").field(listed).finish(),
+            Self::Done => f.write_str("Done"),
+            Self::Use { name, query, .. } => f
+                .debug_struct("Use")
+                .field("name", name)
+                .field("query", query)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+/// Why a catalog command was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatalogError {
+    /// The session is open for reading and the command changes the catalog
+    /// ([`READ_ACCESS_REFUSAL`]).
+    ReadAccess,
+    /// The signed-in user lacks the privilege; the reason, as it is reported
+    /// and recorded.
+    Forbidden(&'static str),
+    /// The registry refused it.
+    Registry(RegistryError),
+}
+
+impl From<RegistryError> for CatalogError {
+    fn from(err: RegistryError) -> Self {
+        Self::Registry(err)
+    }
+}
+
 /// Validate a database name.
 ///
 /// A legal name is 1-63 bytes, contains only ASCII `[A-Za-z0-9_-]`, and begins
@@ -356,6 +414,110 @@ impl DatabaseRegistry {
     #[must_use]
     pub fn is_read_only(&self, name: &str) -> bool {
         self.read().get(name).is_some_and(|s| s.is_read_only())
+    }
+
+    /// The access of the database named `name` as `SHOW DATABASES` reports
+    /// it: `read-only` or `read-write`.
+    #[must_use]
+    pub fn access_label(&self, name: &str) -> &'static str {
+        if self.is_read_only(name) {
+            "read-only"
+        } else {
+            "read-write"
+        }
+    }
+
+    /// Answer a catalog command for a caller with the privileges of
+    /// `context` (`None` checks nothing) in a session open for reading
+    /// (`read_access`) or for writing. The one place both `POST /cypher` and
+    /// Bolt take these commands to, so the two speak the same dialect.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use drevo::cypher::admin::AdminCommand;
+    /// use drevo::database_registry::{CatalogOutcome, DatabaseRegistry};
+    /// use drevo::native_service::NativeService;
+    ///
+    /// let registry = DatabaseRegistry::new(Arc::new(NativeService::in_memory()));
+    /// let create = AdminCommand::CreateDatabase { name: "notes".into(), if_not_exists: false };
+    /// assert!(matches!(registry.run_command(create, None, false), Ok(CatalogOutcome::Done)));
+    /// let Ok(CatalogOutcome::Databases(listed)) =
+    ///     registry.run_command(AdminCommand::ShowDatabases, None, true)
+    /// else {
+    ///     panic!("SHOW DATABASES lists");
+    /// };
+    /// assert_eq!(listed, [("drevo".to_string(), "read-write"), ("notes".to_string(), "read-write")]);
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// - [`CatalogError::ReadAccess`] for `CREATE DATABASE` or `ALTER
+    ///   DATABASE` in a session open for reading.
+    /// - [`CatalogError::Forbidden`] when `context` lacks `DATABASE
+    ///   MANAGEMENT` for them.
+    /// - [`CatalogError::Registry`] with what the registry said: an unknown
+    ///   name, a name already taken, an invalid name, a read-only server, a
+    ///   storage failure.
+    pub fn run_command(
+        &self,
+        command: crate::cypher::admin::AdminCommand,
+        context: Option<&drevo_auth::privileges::SecurityContext>,
+        read_access: bool,
+    ) -> Result<CatalogOutcome, CatalogError> {
+        use crate::cypher::admin::AdminCommand;
+        let manages = |reason: &'static str| {
+            if read_access {
+                return Err(CatalogError::ReadAccess);
+            }
+            if context
+                .is_some_and(|c| !c.has_dbms(drevo_auth::privileges::Action::DatabaseManagement))
+            {
+                return Err(CatalogError::Forbidden(reason));
+            }
+            Ok(())
+        };
+        match command {
+            // A database the caller may not access is not listed (#636).
+            AdminCommand::ShowDatabases => Ok(CatalogOutcome::Databases(
+                self.list()
+                    .into_iter()
+                    .filter(|name| context.is_none_or(|c| c.can_access(name)))
+                    .map(|name| {
+                        let access = self.access_label(&name);
+                        (name, access)
+                    })
+                    .collect(),
+            )),
+            AdminCommand::CreateDatabase {
+                name,
+                if_not_exists,
+            } => {
+                manages("CREATE DATABASE needs DATABASE MANAGEMENT")?;
+                match self.create(&name) {
+                    Ok(_) => Ok(CatalogOutcome::Done),
+                    // `IF NOT EXISTS` makes a name already taken no error.
+                    Err(RegistryError::AlreadyExists(_)) if if_not_exists => {
+                        Ok(CatalogOutcome::Done)
+                    }
+                    Err(e) => Err(e.into()),
+                }
+            }
+            AdminCommand::AlterDatabaseAccess { name, read_only } => {
+                manages("ALTER DATABASE needs DATABASE MANAGEMENT")?;
+                self.set_access(&name, read_only)?;
+                Ok(CatalogOutcome::Done)
+            }
+            AdminCommand::Use { name, query } => {
+                let service = self
+                    .get(&name)
+                    .ok_or_else(|| RegistryError::NotFound(name.clone()))?;
+                Ok(CatalogOutcome::Use {
+                    name,
+                    service,
+                    query,
+                })
+            }
+        }
     }
 
     /// Whether the whole server is read-only (`DREVO_READ_ONLY`).
@@ -986,5 +1148,118 @@ mod tests {
             !reg2.contains("scratch"),
             "a dropped durable database must not resurrect on reopen"
         );
+    }
+
+    fn command(text: &str) -> crate::cypher::admin::AdminCommand {
+        crate::cypher::admin::parse(text).expect("a catalog command")
+    }
+
+    #[test]
+    fn run_command_lists_creates_and_alters() {
+        let reg = default_registry();
+        assert!(matches!(
+            reg.run_command(command("CREATE DATABASE notes"), None, false),
+            Ok(CatalogOutcome::Done)
+        ));
+        assert!(matches!(
+            reg.run_command(
+                command("ALTER DATABASE notes SET ACCESS READ ONLY"),
+                None,
+                false
+            ),
+            Ok(CatalogOutcome::Done)
+        ));
+        let Ok(CatalogOutcome::Databases(listed)) =
+            reg.run_command(command("SHOW DATABASES"), None, false)
+        else {
+            panic!("SHOW DATABASES lists");
+        };
+        assert_eq!(
+            listed,
+            [
+                (DEFAULT_DB.to_string(), "read-write"),
+                ("notes".to_string(), "read-only")
+            ]
+        );
+    }
+
+    #[test]
+    fn run_command_refuses_a_change_in_a_read_session_and_changes_nothing() {
+        let reg = default_registry();
+        reg.create_in_memory("notes").expect("create");
+        for text in [
+            "CREATE DATABASE fresh",
+            "CREATE DATABASE notes IF NOT EXISTS",
+            "ALTER DATABASE notes SET ACCESS READ ONLY",
+        ] {
+            assert_eq!(
+                reg.run_command(command(text), None, true).err(),
+                Some(CatalogError::ReadAccess),
+                "{text}"
+            );
+        }
+        assert!(!reg.contains("fresh"));
+        assert!(!reg.is_read_only("notes"));
+        // Listing and `USE` change nothing, so a read session may run them.
+        assert!(reg
+            .run_command(command("SHOW DATABASES"), None, true)
+            .is_ok());
+        assert!(reg.run_command(command("USE notes"), None, true).is_ok());
+    }
+
+    #[test]
+    fn run_command_reports_what_the_registry_refused() {
+        let reg = default_registry();
+        reg.create_in_memory("notes").expect("create");
+        let refused = |text: &str| reg.run_command(command(text), None, false).err();
+        assert_eq!(
+            refused("CREATE DATABASE notes"),
+            Some(CatalogError::Registry(RegistryError::AlreadyExists(
+                "notes".into()
+            )))
+        );
+        assert!(refused("CREATE DATABASE notes IF NOT EXISTS").is_none());
+        assert_eq!(
+            refused("CREATE DATABASE -bad-"),
+            Some(CatalogError::Registry(RegistryError::InvalidName(
+                "-bad-".into()
+            )))
+        );
+        for text in [
+            "USE ghost RETURN 1",
+            "USE ghost",
+            "ALTER DATABASE ghost SET ACCESS READ ONLY",
+        ] {
+            assert_eq!(
+                refused(text),
+                Some(CatalogError::Registry(RegistryError::NotFound(
+                    "ghost".into()
+                ))),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_command_use_hands_back_the_database_and_its_statement() {
+        let reg = default_registry();
+        let notes = reg.create_in_memory("notes").expect("create");
+        let Ok(CatalogOutcome::Use {
+            name,
+            service,
+            query,
+        }) = reg.run_command(command("USE notes MATCH (n) RETURN n"), None, false)
+        else {
+            panic!("USE answers with the database");
+        };
+        assert_eq!(name, "notes");
+        assert!(Arc::ptr_eq(&service, &notes));
+        assert_eq!(query.as_deref(), Some("MATCH (n) RETURN n"));
+        let Ok(CatalogOutcome::Use { query, .. }) =
+            reg.run_command(command("USE notes"), None, false)
+        else {
+            panic!("a bare USE answers too");
+        };
+        assert_eq!(query, None);
     }
 }
