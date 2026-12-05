@@ -936,7 +936,7 @@ built in (see [Triggers](#triggers)); there is no support for user-defined, othe
 | `drevo.graph.expand(seeds[, config])` | `node, distance, via, truncated` | The seeds and every node within `hops` of them, each once at its shortest distance with the relationship that reached it, in a fixed order - see [Graph expansion](#graph-expansion) |
 | `drevo.rag.retrieve(query[, config])` | `node, seedScore, distance, pprScore, rank, via, truncated` | The nodes that answer a question, best first: hybrid-search seeds, then their neighbourhood ranked by Personalized PageRank, distance or walk order - see [Graph-RAG retrieval](#graph-rag-retrieval) |
 | `drevo.rag.context(query[, config])` | `text, tokens, format, nodeIds, relIds, truncated, mode, traceId` | The same nodes and the relationships between them written as LLM-ready text (markdown, triples or JSON) within a token budget - see [Graph-RAG retrieval](#graph-rag-retrieval) |
-| `drevo.entity.candidates(label[, config])`, `drevo.entity.merge(keepId, dropIds[, config])`, `drevo.entity.aliases(name)` | `a, b, nameScore, vectorScore, score, reasons`; `kept, merged, relationshipsMoved, propertiesMerged`; `entity, aliases` | Pairs of nodes that probably name the same thing, with the reasons; folding dropped nodes into a kept one that remembers their names; the nodes known under a name - see [Entity resolution](#entity-resolution) |
+| `drevo.entity.candidates(label[, config])`, `drevo.entity.merge(keepId, dropIds[, config])`, `drevo.entity.aliases(name)`, `drevo.entity.reject(a, b)` | `a, b, nameScore, vectorScore, score, reasons`; `kept, merged, relationshipsMoved, propertiesMerged`; `entity, aliases`; `a, b, created` | Pairs of nodes that probably name the same thing, with the reasons; folding dropped nodes into a kept one that remembers their names; the nodes known under a name; recording that two nodes are not the same thing, so the pair is not offered again - see [Entity resolution](#entity-resolution) |
 | `drevo.rag.traces(session, limit)` | `trace` | The newest context traces of a session (`null`: of every session) - see [Context traces](#context-traces) |
 | `drevo.rag.explain(traceId)` | `node, status, rank, distance, seedScore, pprScore, tokens, reason` | What one context was made of: the nodes written and the nodes left out, by rank |
 | `drevo.rag.replay(traceId)` | `text, tokens, changed` | A traced context re-run on the graph as it is now, and whether its text changed; records nothing |
@@ -3565,8 +3565,8 @@ RETURN job.id, job.failed, job.total
 Two spellings of one thing - «Пушкин» and «А. С. Пушкин», `ACME Corp.` and
 `Acme Corporation` - become two nodes, and the facts about the thing split
 between them. Entity resolution finds such pairs, lets a person or an agent
-review them, and folds each pair into one node that remembers the other
-spelling:
+review them, folds a pair that is one thing into one node that remembers the
+other spelling, and remembers a pair that is not, so it is offered once:
 
 ```text
 CALL drevo.entity.candidates(label[, config])
@@ -3576,6 +3576,8 @@ CALL drevo.entity.merge(keepId, dropIds[, config])
 YIELD kept, merged, relationshipsMoved, propertiesMerged
 
 CALL drevo.entity.aliases(name) YIELD entity, aliases
+
+CALL drevo.entity.reject(a, b) YIELD a, b, created
 ```
 
 Names are compared in a normalised form: lower case, Latin letters without
@@ -3596,7 +3598,7 @@ returns `'а с пушкин'` and `'emile zola'`.
 returns the pairs scoring at least `threshold`, best first (then by the ids
 of `a` and `b`; `a` is always the older node). Nodes whose types differ are
 never paired, so the street «Пушкина» (a `LOCATION`) is never offered as the
-poet «Пушкин»:
+poet «Пушкин». A pair that was [rejected](#rejected-pairs) is left out:
 
 ```cypher
 CALL drevo.memory.rememberEntity(null, 'Пушкин', 'PERSON', 'poet') YIELD node AS p1
@@ -3649,7 +3651,9 @@ the kept one, in one transaction:
   type, same other end, same direction and equal properties) is dropped
   instead. A relationship between the kept and a dropped node becomes a
   self-loop, kept once; a `POSSIBLY_SAME` between them is settled and
-  dropped;
+  dropped, and so is a `NOT_SAME_AS` when the merge was forced. A
+  `NOT_SAME_AS` of a dropped node with a third node moves to the kept node,
+  one per pair of nodes whichever way it points;
 - the kept node's properties are combined with the dropped nodes' by
   `strategy`: `'keepFirst'` (the kept node's value wins, missing ones are
   filled from the dropped nodes in order), `'newest'` (the value of the
@@ -3682,9 +3686,10 @@ node merged and one relationship (the `WROTE` fact) moved;
 `keepId` is a node or a node id; `dropIds` is a node, a node id or a list
 mixing both (repeats count once; an empty list changes nothing). The call
 runs once per input row, so both may come from an earlier clause. It fails,
-writing nothing, when an id is not a node, the kept node is among the
-dropped ones, or a dropped node's type differs from the kept node's - unless
-the config says `force: true` (the kept node keeps its type). It needs the
+writing nothing, when an id is not a node or the kept node is among the
+dropped ones. It also fails when a dropped node's type differs from the kept
+node's, or when two of the nodes are a [rejected pair](#rejected-pairs) -
+unless the config says `force: true` (the kept node keeps its type). It needs the
 privilege to delete the dropped nodes and to create relationships and
 `:Alias` nodes, and goes through the regular write path: triggers fire,
 change events are posted and auto-embedding applies. Two transactions
@@ -3693,11 +3698,46 @@ merging overlapping nodes conflict at commit; one of them fails.
 | Config key | Default | Meaning |
 |---|---|---|
 | `strategy` | `'keepFirst'` | `'keepFirst'`, `'newest'` or `'collect'` |
-| `force` | `false` | merge nodes of different types |
+| `force` | `false` | merge nodes of different types, and nodes of a rejected pair |
 | `nameProperty` | `'name'` | the property holding a node's name |
 | `typeProperty` | `'type'` | the property holding a node's type |
 
 There is no undo: `merged_ids` records what was folded in.
+
+#### Rejected pairs
+
+Two writers called Tolstoy score high as a pair and are two people. Without
+a record of that decision `drevo.entity.candidates` offers the pair at every
+call. `drevo.entity.reject(a, b)` records it:
+
+```cypher
+CALL drevo.memory.rememberEntity(null, 'Л. Н. Толстой', 'PERSON', 'novelist') YIELD node AS lev
+CALL drevo.memory.rememberEntity(null, 'А. К. Толстой', 'PERSON', 'poet') YIELD node AS aleksey
+CALL drevo.entity.reject(lev, aleksey) YIELD a, b, created
+RETURN a.name, b.name, created
+```
+
+returns «Л. Н. Толстой», «А. К. Толстой» and `true`. The decision is one
+`NOT_SAME_AS` relationship between the two nodes, written from the node with
+the lower id; `created` is `false` when the pair already has one, in either
+direction, and nothing is written then. `a` and `b` are each a node or a
+node id and come back as nodes in the order given. The call runs once per
+input row. The same node twice, an id that is not a node and a value that is
+neither fail with an error naming the argument.
+
+From then on:
+
+- `drevo.entity.candidates` leaves the pair out, whatever its score;
+- `drevo.entity.merge` refuses to fold the two together, also as two dropped
+  nodes of one call, unless the config says `force: true`;
+- when one of the two is merged into a third node, the rejection moves to
+  that node.
+
+The relationship is ordinary data: `MATCH (a)-[r:NOT_SAME_AS]-(b)` lists the
+decisions, a `NOT_SAME_AS` created with `CREATE` counts the same in either
+direction, and deleting it brings the pair back. Writing it needs the
+privilege to create relationships of that type, and a READ session may not
+call the procedure.
 
 #### Aliases
 
@@ -3719,7 +3759,8 @@ returns «Пушкин» with `['Pushkin']`. A `name` that is not a string is an
 error.
 
 The workflow is `candidates`, then a review by a person or an agent, then
-`merge`. `rememberEntity` can also resolve a new mention against known
+`merge` for a pair that is one thing and `reject` for a pair that is not.
+`rememberEntity` can also resolve a new mention against known
 entities as it writes - see `resolve` under
 [Long-term memory](#long-term-memory-entities-and-facts-over-time).
 #### Context traces
