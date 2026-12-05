@@ -262,6 +262,10 @@ const NOT_FORWARDED: &[(&str, &str)] = &[
         "names a directory inside the container: needs a mount as well",
     ),
     (
+        "DREVO_EMBEDDINGS_LOCAL_DIR",
+        "names a directory inside the container: needs a mount as well",
+    ),
+    (
         "DREVO_TLS_KEY",
         "names a file inside the container: needs a mount as well",
     ),

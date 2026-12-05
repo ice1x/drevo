@@ -35,6 +35,22 @@ history and the in-repo issue tracker; format loosely follows
   `featureProperties`; the same seed gives the same vectors. It runs on one
   CPU core in time linear in the relationships.
 
+- **A text embedder inside the server** (issue #901). A server built with
+  the new `embeddings-local` feature (the published image has it) loads a
+  sentence-embedding model from `DREVO_EMBEDDINGS_LOCAL_DIR` at startup and
+  runs it on CPU, so semantic search, auto-embed, reindex, the vector leg
+  of hybrid search, graph RAG and `POST /v1/embeddings` work with no
+  upstream and no API key. BERT models with CLS or mean pooling fit, such
+  as `intfloat/multilingual-e5-small` (384 dimensions; set
+  `DREVO_EMBEDDINGS_LOCAL_PREFIX='query: '`) or `cointegrated/rubert-tiny2`
+  (312). Nothing is downloaded. With both an upstream and a local model
+  configured, `DREVO_EMBEDDINGS_BACKEND` (`upstream` or `local`) must say
+  which serves, else the server does not start. `drevo.semantic.info`
+  gains a `backend` column, and `drevo.semantic.reindex` now hands the
+  embedder up to 32 texts per call. On an Apple M1 Max under load,
+  e5-small answered a query in 62 ms and embedded 43 passages a second;
+  rubert-tiny2 took 3.4 ms and 255 passages a second.
+
 - **Rerank of hybrid search by a cross-encoder** (issue #900).
   `drevo.search.hybrid`, `drevo.search.hybridRelationships` and the
   graph-RAG procedures take `rerank: true` (or `{top, property}`): the

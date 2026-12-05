@@ -321,3 +321,41 @@ fn ci_checks_rerank_local_on_its_own_toolchain() {
         "Cargo.toml must say which Rust rerank-local needs"
     );
 }
+
+/// The `embeddings-local` feature (#901) runs candle like `rerank-local`,
+/// so it needs Rust 1.94 too: the MSRV job leaves it out of the MSRV
+/// toolchain and checks it on 1.94, and CI lints it and runs its tests.
+#[test]
+fn ci_checks_embeddings_local_on_its_own_toolchain() {
+    let ci = read(".github/workflows/ci.yml");
+    assert!(
+        ci.contains("and .key != \"embeddings-local\""),
+        "the MSRV check must leave out embeddings-local, which needs Rust 1.94"
+    );
+    assert!(
+        ci.contains("cargo +1.94 check --features embeddings-local"),
+        "the MSRV job must check embeddings-local on Rust 1.94"
+    );
+    assert!(
+        ci.contains("cargo clippy --all-targets --features embeddings-local -- -D warnings"),
+        "CI must lint the embeddings-local feature"
+    );
+    assert!(
+        ci.contains("--features embeddings-local --lib --test embeddings_local_tests"),
+        "CI must run the embeddings-local tests"
+    );
+    let cargo = read("Cargo.toml");
+    let feature = cargo
+        .lines()
+        .position(|l| l.starts_with("embeddings-local ="))
+        .expect("the embeddings-local feature");
+    let comment: Vec<&str> = cargo.lines().take(feature).collect();
+    assert!(
+        comment
+            .iter()
+            .rev()
+            .take(4)
+            .any(|l| l.contains("needs Rust 1.94")),
+        "Cargo.toml must say which Rust embeddings-local needs"
+    );
+}

@@ -612,6 +612,26 @@ fn the_image_compiles_in_the_reranker_but_ships_no_model() {
 }
 
 #[test]
+fn the_image_compiles_in_the_local_embedder_but_ships_no_model() {
+    // Issue #901: the published image builds `embeddings-local`, so a
+    // server embeds with no upstream once DREVO_EMBEDDINGS_LOCAL_DIR names a
+    // mounted model directory; no model file is copied into the image.
+    let content = read_dockerfile();
+    let arg_line = content
+        .lines()
+        .find(|l| l.trim_start().starts_with("ARG CARGO_FEATURES"))
+        .expect("Dockerfile must declare `ARG CARGO_FEATURES`");
+    assert!(
+        arg_line.contains("embeddings-local"),
+        "the deploy image must compile in embeddings-local: {arg_line}"
+    );
+    assert!(
+        !content.contains(".safetensors") && !content.contains("huggingface"),
+        "the image must not ship or fetch a model"
+    );
+}
+
+#[test]
 fn the_builder_rust_can_compile_the_candle_features() {
     // Issue #900: candle-core 0.11.1 builds on x86_64 only from Rust 1.94
     // (AVX-512 intrinsics, a safe `__cpuid_count`); the amd64 image is the

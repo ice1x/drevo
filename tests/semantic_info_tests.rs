@@ -56,8 +56,8 @@ fn spawn_stub(rt: &Runtime) -> SocketAddr {
 fn info_row(db: &NativeService) -> Vec<Value> {
     let q = parse(
         "CALL drevo.semantic.info() \
-         YIELD embedder_present, model, dimension, upstream \
-         RETURN embedder_present, model, dimension, upstream",
+         YIELD embedder_present, model, dimension, upstream, backend \
+         RETURN embedder_present, model, dimension, upstream, backend",
     )
     .expect("parse");
     let rows = db.execute(&q, HashMap::new()).expect("exec").rows;
@@ -83,6 +83,7 @@ fn info_reports_model_dimension_upstream_when_configured() {
     assert_eq!(row[1], Value::String("text-embedding-3-small".to_string())); // model
     assert_eq!(row[2], Value::Integer(3)); // dimension (probed from the stub)
     assert_eq!(row[3], Value::String(upstream)); // upstream URL
+    assert_eq!(row[4], Value::String("upstream".to_string())); // backend (#901)
 
     // The API key must never appear anywhere in the introspection output.
     let rendered = format!("{row:?}");
@@ -100,6 +101,7 @@ fn info_reports_absent_when_no_embedder() {
     assert_eq!(row[1], Value::Null); // model
     assert_eq!(row[2], Value::Null); // dimension
     assert_eq!(row[3], Value::Null); // upstream
+    assert_eq!(row[4], Value::Null); // backend (#901)
 }
 
 #[test]

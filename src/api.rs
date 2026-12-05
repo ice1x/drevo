@@ -105,6 +105,12 @@ impl From<EmbeddingsError> for ApiError {
             EmbeddingsError::InvalidUpstream(_) => Self::Unavailable(err.to_string()),
             // The configured upstream failed or misbehaved - a bad gateway.
             EmbeddingsError::Upstream(_) => Self::BadGateway(err.to_string()),
+            // The local model failed: a fault of this server.
+            EmbeddingsError::Local(_) => Self::Coded {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                code: "Drevo.Embeddings.LocalModelFailed",
+                message: err.to_string(),
+            },
         }
     }
 }
