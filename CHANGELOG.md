@@ -428,6 +428,18 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Fixed
 
+- **HTTP: the database the Web UI selects is the one a call runs on** (issue
+  #905). The Web UI sends the database of its picker in the header
+  `X-Drevo-Database`, and no route read it: a statement typed in the Cypher
+  console, the graph on the canvas and a GraphML backup all used the default
+  database, a write included. `POST /cypher`, the exports and imports,
+  `/search/fts`, `/facets`, `/paths/shortest` and the REST graph routes now
+  run on the database the header names, or `?db=<name>` where a header cannot
+  be set (the GraphML download). A name that is no database is a 404; a header
+  that disagrees with the body's `database`, a `USE` or `?db=` is a 400. The
+  route privileges are checked on the selected database. Routes of the server
+  itself ignore the header.
+
 - **HTTP: `POST /cypher` runs on the database its body names** (issue #896).
   A body such as `{"database": "languages", "query": "CREATE ..."}` was
   accepted and the statement ran on the default database: the field was
