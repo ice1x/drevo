@@ -1466,6 +1466,9 @@ pub struct NativeQueryContext<'a> {
     /// `drevo.semantic.query` / `drevo.semantic.queryRel` run without a KV
     /// secondary store.
     pub embedder: Option<QueryEmbedder<'a>>,
+    /// The reranker of hybrid-search candidates (#900), used when a search's
+    /// config asks for `rerank`.
+    pub reranker: Option<&'a std::sync::Arc<dyn crate::rerank::Reranker>>,
     /// The native semantic control plane - lets `drevo.semantic.register` /
     /// `.registerRel` / `.status` manage the native registry without a KV
     /// secondary (issue #447).
@@ -3698,6 +3701,8 @@ struct Executor<'a> {
     /// Only the `http`-gated semantic procedures read it.
     #[cfg_attr(not(feature = "http"), allow(dead_code))]
     native_embedder: Option<QueryEmbedder<'a>>,
+    /// The reranker of hybrid-search candidates (#900), when installed.
+    native_reranker: Option<&'a std::sync::Arc<dyn crate::rerank::Reranker>>,
     /// The native semantic control plane (register/status/reindex), when running
     /// over the durable-native serving layer (issue #447). Lets the
     /// `drevo.semantic.register` / `.registerRel` / `.status` procedures manage
@@ -3773,6 +3778,7 @@ impl<'a> Executor<'a> {
             native_values: ctx.values,
             native_tx_written: ctx.tx_written,
             native_embedder: ctx.embedder,
+            native_reranker: ctx.reranker,
             native_semantic: ctx.semantic,
             in_transaction: ctx.in_transaction,
             native_tx: ctx.tx,
@@ -11994,7 +12000,7 @@ impl<'a> Executor<'a> {
     }
 
     /// `CALL drevo.search.hybrid(query, label, embeddingProperty, k[, config])
-    /// YIELD node, score, ftsRank, vectorRank, mode` (issue #780) and its
+    /// YIELD node, score, ftsRank, vectorRank, mode, rerankScore` (issue #780) and its
     /// relationship twin `drevo.search.hybridRelationships(query, type, …)
     /// YIELD rel, …`: the BM25 ranking of `fts.search` and the cosine ranking
     /// of `drevo.semantic.query`, each `candidates` deep, fused with
@@ -12077,6 +12083,7 @@ impl<'a> Executor<'a> {
                     rank(f.fts_rank),
                     rank(f.vector_rank),
                     Value::String(mode.as_str().to_string()),
+                    f.rerank_score.map_or(Value::Null, Value::Float),
                 ]
             })
             .collect())
@@ -12179,17 +12186,126 @@ impl<'a> Executor<'a> {
             _ => Vec::new(),
         };
 
-        let fused = rrf_fuse(
+        let mut fused = rrf_fuse(
             &[(Leg::Fts, &fts_ids[..]), (Leg::Vector, &vector_ids[..])],
             config.rrf_k,
             config.weights,
         );
+        if let Some(rerank) = &config.rerank {
+            fused = self.hybrid_rerank(
+                name,
+                items,
+                query,
+                (target, property),
+                fused,
+                &found,
+                rerank,
+                k,
+                span,
+            )?;
+        }
         let hits = fused
             .into_iter()
             .filter_map(|f| Some((found.remove(&f.id)?, f)))
             .take(k)
             .collect();
         Ok((hits, mode))
+    }
+
+    /// The fused candidates of a hybrid search reordered by the server's
+    /// reranker (#900): the question and the text of each of the top
+    /// `rerank.top(k)` candidates are scored, and
+    /// [`crate::rerank::rerank_fused`] reorders them. The text is the
+    /// `rerank.property` of the item when named, else the text property of
+    /// the semantic target whose vectors the search ranks (`target`,
+    /// `property`), else - for a node - its title and body. A candidate
+    /// without text is not sent.
+    #[allow(clippy::too_many_arguments)]
+    fn hybrid_rerank(
+        &self,
+        name: &str,
+        items: HybridItems,
+        query: &str,
+        (target, property): (Option<&str>, &str),
+        fused: Vec<crate::cypher::hybrid::Fused<u64>>,
+        found: &HashMap<u64, Value>,
+        rerank: &crate::cypher::hybrid::RerankConfig,
+        k: usize,
+        span: Span,
+    ) -> ExecResultT<Vec<crate::cypher::hybrid::Fused<u64>>> {
+        let refuse = |message: String| ExecError::InvalidProcedureCall {
+            name: name.to_string(),
+            message,
+            span,
+        };
+        let Some(reranker) = self.native_reranker else {
+            return Err(refuse(format!(
+                "rerank needs a reranker model, and this server has no reranker: {}; or leave \
+                 rerank out",
+                crate::rerank::RERANK_SETUP
+            )));
+        };
+        let text_property = rerank
+            .property
+            .clone()
+            .or_else(|| self.semantic_text_property(items, target?, property));
+        let top = rerank.top(k).min(fused.len());
+        let texts: Vec<Option<String>> = fused[..top]
+            .iter()
+            .map(|f| {
+                let properties = match found.get(&f.id)? {
+                    Value::Node(n) => &n.properties,
+                    Value::Relationship(r) => &r.properties,
+                    _ => return None,
+                };
+                rerank_text(properties, text_property.as_deref(), items)
+            })
+            .collect();
+        let sent: Vec<&str> = texts.iter().flatten().map(String::as_str).collect();
+        let scores = if sent.is_empty() {
+            Vec::new()
+        } else {
+            let scores = reranker
+                .rerank(query, &sent)
+                .map_err(|e| refuse(e.to_string()))?;
+            if scores.len() != sent.len() {
+                return Err(refuse(
+                    crate::rerank::RerankError(format!(
+                        "it returned {} scores for {} texts",
+                        scores.len(),
+                        sent.len()
+                    ))
+                    .to_string(),
+                ));
+            }
+            scores
+        };
+        deadline::check()?;
+        let mut scores = scores.into_iter();
+        let per_candidate: Vec<Option<f32>> = texts
+            .iter()
+            .map(|text| text.as_ref().and_then(|_| scores.next()))
+            .collect();
+        Ok(crate::rerank::rerank_fused(fused, &per_candidate))
+    }
+
+    /// The text property of the semantic target registered for `target`
+    /// (a label, or a relationship type) with vectors in `property`.
+    fn semantic_text_property(
+        &self,
+        items: HybridItems,
+        target: &str,
+        property: &str,
+    ) -> Option<String> {
+        let svc = self.native_semantic?;
+        let targets = match items {
+            HybridItems::Nodes => svc.semantic_status(),
+            HybridItems::Relationships => svc.semantic_status_rel(),
+        };
+        targets
+            .into_iter()
+            .find(|t| t.label == target && t.embedding_property == property)
+            .map(|t| t.text_property)
     }
 
     /// The BM25 leg of a hybrid search: the ids of the best `depth` matches
@@ -14974,6 +15090,28 @@ fn log_hybrid_embedder_failure(error: &ExecError) {
 /// The fused hits of a hybrid search: each item with its fused ranks.
 type HybridHits = Vec<(Value, crate::cypher::hybrid::Fused<u64>)>;
 
+/// The text of a hybrid-search candidate a reranker reads: its `property`
+/// when one is named, else - for a node - its title and body, one per line.
+/// `None` when that text is missing or empty.
+fn rerank_text(
+    properties: &BTreeMap<String, Value>,
+    property: Option<&str>,
+    items: HybridItems,
+) -> Option<String> {
+    let text = |key: &str| match properties.get(key) {
+        Some(Value::String(s)) if !s.is_empty() => Some(s.as_str()),
+        _ => None,
+    };
+    match (property, items) {
+        (Some(key), _) => text(key).map(str::to_string),
+        (None, HybridItems::Nodes) => {
+            let parts: Vec<&str> = ["title", "body"].into_iter().filter_map(text).collect();
+            (!parts.is_empty()).then(|| parts.join("\n"))
+        }
+        (None, HybridItems::Relationships) => None,
+    }
+}
+
 /// What a hybrid search ranks: nodes of a label or relationships of a type.
 #[derive(Clone, Copy)]
 enum HybridItems {
@@ -15995,8 +16133,22 @@ fn procedure_columns(name: &str) -> Option<&'static [&'static str]> {
         // Relationship full-text search (issue #227-B): BM25-ranked edges.
         "fts.searchRelationships" => Some(&["rel", "score"]),
         // Hybrid search (issue #780): BM25 + vector fused with RRF.
-        HYBRID => Some(&["node", "score", "ftsRank", "vectorRank", "mode"]),
-        HYBRID_RELS => Some(&["rel", "score", "ftsRank", "vectorRank", "mode"]),
+        HYBRID => Some(&[
+            "node",
+            "score",
+            "ftsRank",
+            "vectorRank",
+            "mode",
+            "rerankScore",
+        ]),
+        HYBRID_RELS => Some(&[
+            "rel",
+            "score",
+            "ftsRank",
+            "vectorRank",
+            "mode",
+            "rerankScore",
+        ]),
         // Seed → k-hop expansion.
         EXPAND => Some(&["node", "distance", "via", "truncated"]),
         // Graph-RAG retrieval: ranked rows, or the context text.

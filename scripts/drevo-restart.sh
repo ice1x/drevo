@@ -49,7 +49,8 @@
 #
 # Not passed on, because the variable alone is not enough - use
 # docker-compose.yml or your own `docker run` for these:
-#   DREVO_ENCRYPTION_KEY_FILE, DREVO_TLS_CERT, DREVO_TLS_KEY, DREVO_BACKUP_DIR
+#   DREVO_ENCRYPTION_KEY_FILE, DREVO_TLS_CERT, DREVO_TLS_KEY, DREVO_BACKUP_DIR,
+#   DREVO_RERANK_MODEL_DIR
 #                                                     name a path inside the container: need a mount
 #   DREVO_GRPC_PORT, DREVO_FLIGHT_PORT                need a published port
 set -euo pipefail

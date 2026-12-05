@@ -377,6 +377,10 @@ jobs:
       # Issue #584 - the Arrow Flight endpoint lives behind `arrow-flight`.
       - name: Run Arrow Flight feature tests (nextest)
         run: cargo nextest run --no-fail-fast --features arrow-flight -E 'binary(arrow_flight_tests) | binary(server_config_tests)'
+      # Issue #900 - the local cross-encoder reranker lives behind
+      # `rerank-local`; its tests write a tiny model, nothing is downloaded.
+      - name: Run rerank-local feature tests (nextest)
+        run: cargo nextest run --no-fail-fast --features rerank-local --lib --test rerank_local_tests -E 'binary(rerank_local_tests) | (kind(lib) & test(rerank::local))'
       # Logging in to gRPC and Arrow Flight (issue #634): needs the users
       # (`auth`) and both services.
       - name: Run gRPC / Arrow Flight login tests (nextest)
@@ -456,6 +460,8 @@ jobs:
       # Issue #634 - the gRPC / Flight login paths and their tests.
       - run: cargo clippy --all-targets --features auth,grpc,arrow-flight -- -D warnings
       - run: cargo clippy --all-targets --features auth,grpc,arrow-flight,bolt-tls -- -D warnings
+      # Issue #900 - the local cross-encoder reranker and its example.
+      - run: cargo clippy --all-targets --features rerank-local -- -D warnings
       # Issue #582 - drevo-core's binary WAL paths and their tests.
       - run: cargo clippy -p drevo-core --all-targets --features wal-cbor,wal-msgpack,wal-zstd,encryption -- -D warnings
       # The server's encryption at rest and its tests and bench.
@@ -601,7 +607,16 @@ jobs:
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
           targets: wasm32-unknown-unknown
-      - run: cargo check --all-features
+      # Every feature but `rerank-local`, which needs Rust 1.88 (#900) and
+      # is checked on that toolchain below.
+      - name: cargo check (every feature the MSRV builds)
+        run: |
+          features=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "drevo") | .features | to_entries
+                     | map(select(.key != "rerank-local" and .key != "default"
+                                  and .value != ["dep:" + .key]))
+                     | map(.key) | join(",")')
+          cargo check --features "$features"
       - run: cargo check --no-default-features --features wasm --target wasm32-unknown-unknown
         env:
           # No other job compiles the wasm cfg, so its dead-code warnings
@@ -612,6 +627,11 @@ jobs:
       - run: cargo check -p drevo-auth --no-default-features --target wasm32-unknown-unknown
         env:
           RUSTFLAGS: -D warnings
+      # `rerank-local` (#900): candle 0.11 pulls zip 9, which needs Rust 1.88.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.88"
+      - run: cargo +1.88 check --features rerank-local
 
   # Phase 9 task 00058 - coverage-guided fuzz smoke run for the FTS
   # tokenizer. cargo-fuzz needs nightly Rust + libFuzzer; the job is

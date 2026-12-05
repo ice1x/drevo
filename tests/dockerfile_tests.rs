@@ -590,3 +590,23 @@ fn dockerfile_copies_every_cargo_manifest_target_dir() {
         );
     }
 }
+
+#[test]
+fn the_image_compiles_in_the_reranker_but_ships_no_model() {
+    // Issue #900: the published image builds `rerank-local`, so a server
+    // reranks once DREVO_RERANK_MODEL_DIR names a mounted model directory;
+    // no model file is copied into the image.
+    let content = read_dockerfile();
+    let arg_line = content
+        .lines()
+        .find(|l| l.trim_start().starts_with("ARG CARGO_FEATURES"))
+        .expect("Dockerfile must declare `ARG CARGO_FEATURES`");
+    assert!(
+        arg_line.contains("rerank-local"),
+        "the deploy image must compile in rerank-local: {arg_line}"
+    );
+    assert!(
+        !content.contains(".safetensors") && !content.contains("huggingface"),
+        "the image must not ship or fetch a model"
+    );
+}

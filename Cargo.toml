@@ -155,6 +155,15 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "cha
 # only pin - so it is listed in the cargo-machete `ignored` set below, exactly
 # as `getrandom` is. Gated on `embeddings-proxy` so default builds never see it.
 idna_adapter = { version = "=1.2.0", optional = true }
+# Issue #900 - the local cross-encoder reranker (feature `rerank-local`):
+# candle runs the model on CPU, tokenizers reads its tokenizer.json. This
+# feature alone needs Rust 1.88 (candle 0.11 pulls zip 9); the rest of the
+# crate keeps its rust-version. candle 0.9.1 builds on 1.85 but reranks
+# about 2.8x slower, measured in #900.
+candle-core = { version = "0.11.1", optional = true }
+candle-nn = { version = "0.11.1", optional = true }
+candle-transformers = { version = "0.11.1", optional = true }
+tokenizers = { version = "0.22", default-features = false, features = ["onig"], optional = true }
 
 [build-dependencies]
 cbindgen = { version = "0.27", optional = true }
@@ -195,6 +204,11 @@ oidc = ["auth", "http", "drevo-auth/oidc", "dep:reqwest", "dep:idna_adapter"]
 # upstream (OpenAI/Ollama/…). Opt-in so the default binary stays lean; implies
 # `http` because the proxy is only reachable through the HTTP endpoint.
 embeddings-proxy = ["http", "dep:reqwest", "dep:idna_adapter"]
+
+# Issue #900 - rerank of hybrid-search candidates by a local cross-encoder
+# on CPU; needs Rust 1.88. The model files are read from DREVO_RERANK_MODEL_DIR at startup;
+# the server never downloads anything. Without the variable, rerank is off.
+rerank-local = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers"]
 
 # Issues #581 / #582 - optional binary encodings next to JSON (which stays
 # the default and is always available): HTTP request/response bodies and the
@@ -287,6 +301,10 @@ required-features = ["http"]
 # it has no direct `use` site, so cargo-machete would otherwise flag it.
 [package.metadata.cargo-machete]
 ignored = ["getrandom", "idna_adapter"]
+
+[[example]]
+name = "rerank_latency"
+required-features = ["rerank-local"]
 
 [[bench]]
 name = "pagerank_bench"
