@@ -13,8 +13,9 @@ use super::{
 };
 use crate::cypher::entity_resolution::blocking::{candidate_pairs, Item};
 use crate::cypher::entity_resolution::config::{
-    drop_ids, keep_id, node_id, CandidatesConfig, MergeConfig, Resolve,
+    drop_ids, keep_id, node_id, CandidatesConfig, FitConfig, MergeConfig, Resolve, Scorer,
 };
+use crate::cypher::entity_resolution::learn::{self, Example, Model, FEATURES, FEATURE_COUNT};
 use crate::cypher::entity_resolution::merge::{
     self, MergeEdge, MergeNode, NOT_SAME_AS, POSSIBLY_SAME,
 };
@@ -30,6 +31,12 @@ pub(super) const MERGE: &str = "drevo.entity.merge";
 pub(super) const ALIASES: &str = "drevo.entity.aliases";
 /// `CALL drevo.entity.reject(a, b)`.
 pub(super) const REJECT: &str = "drevo.entity.reject";
+/// `CALL drevo.entity.fit(label[, config])`.
+pub(super) const FIT: &str = "drevo.entity.fit";
+
+/// The label of the node holding the pair model `drevo.entity.fit` fitted
+/// for a label; its `label` property names that label.
+const MODEL_LABEL: &str = "EntityModel";
 
 /// The label of the nodes recording an old spelling of a merged node.
 const ALIAS_LABEL: &str = "Alias";
@@ -91,6 +98,16 @@ fn int(n: usize) -> Value {
     Value::Integer(i64::try_from(n).unwrap_or(i64::MAX))
 }
 
+/// `values` as a Cypher list of floats.
+fn floats(values: &[f64]) -> Value {
+    Value::List(values.iter().copied().map(Value::Float).collect())
+}
+
+/// `n` with `one` or `many` after it.
+fn counted(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
 impl Executor<'_> {
     /// `CALL drevo.entity.candidates(label[, config]) YIELD a, b, nameScore,
     /// vectorScore, score, reasons` - once per input row.
@@ -124,6 +141,10 @@ impl Executor<'_> {
             )));
         };
         let config = CandidatesConfig::from_value(config).map_err(refuse)?;
+        let model = match config.scorer {
+            Scorer::Weights => None,
+            Scorer::Learned => Some(self.entity_model(label, c)?),
+        };
         let mut compared: Vec<(String, Compared)> = Vec::new();
         for node in self.engine().all_nodes()? {
             deadline::tick()?;
@@ -176,8 +197,18 @@ impl Executor<'_> {
                 (Some(x), Some(y)) => score::vector_score(x, y),
                 _ => None,
             };
-            let Some(total) = score::combine(name_score, vector_score, config.weights) else {
-                continue;
+            let (total, moved) = match &model {
+                None => {
+                    let Some(total) = score::combine(name_score, vector_score, config.weights)
+                    else {
+                        continue;
+                    };
+                    (total, None)
+                }
+                Some(model) => {
+                    let x = learn::features(&a.form, &b.form);
+                    (model.probability(&x), Some(model.contributions(&x)))
+                }
             };
             if !score::passes(total, config.threshold) {
                 continue;
@@ -192,10 +223,18 @@ impl Executor<'_> {
                 continue;
             }
             let shared = score::shared_tokens(&a.form, &b.form);
-            let reasons = score::reasons(name_score, vector_score, &shared)
-                .into_iter()
-                .map(Value::String)
-                .collect();
+            let reasons = match moved {
+                None => score::reasons(name_score, vector_score, &shared),
+                // What each feature added to the log-odds, then the words.
+                Some(moved) => moved
+                    .iter()
+                    .map(|(feature, by)| format!("{feature}:{by:+.2}"))
+                    .chain(shared.iter().map(|t| format!("shared_token:{t}")))
+                    .collect(),
+            }
+            .into_iter()
+            .map(Value::String)
+            .collect();
             found.push((
                 total,
                 a.node.id,
@@ -212,6 +251,217 @@ impl Executor<'_> {
         }
         found.sort_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)));
         Ok(found.into_iter().map(|(_, _, _, row)| row).collect())
+    }
+
+    /// The node holding the model fitted for `label`; the lowest id when
+    /// several do.
+    fn entity_model_node(&self, label: &str) -> ExecResultT<Option<Arc<NodeValue>>> {
+        let mut found: Option<Arc<NodeValue>> = None;
+        for node in self.engine().all_nodes()? {
+            deadline::tick()?;
+            if !node_labels_from_storage(&node)
+                .iter()
+                .any(|l| l == MODEL_LABEL)
+            {
+                continue;
+            }
+            let Some(nv) = self.seen_node(&node) else {
+                continue;
+            };
+            if matches!(nv.properties.get("label"), Some(Value::String(l)) if l == label)
+                && found.as_ref().is_none_or(|f| nv.id < f.id)
+            {
+                found = Some(nv);
+            }
+        }
+        Ok(found)
+    }
+
+    /// The model `drevo.entity.fit` stored for `label`, or an error saying
+    /// what to call.
+    fn entity_model(&self, label: &str, c: &CallClause) -> ExecResultT<Model> {
+        let refuse = |m: String| memory_refusal(CANDIDATES, m, c.span);
+        let Some(node) = self.entity_model_node(label)? else {
+            return Err(refuse(format!(
+                "no model is fitted for label '{label}'; call drevo.entity.fit('{label}') first"
+            )));
+        };
+        let stale = || {
+            refuse(format!(
+                "the model of label '{label}' has other features than this version reads; \
+                 call drevo.entity.fit('{label}') again"
+            ))
+        };
+        let same_features = matches!(
+            node.properties.get("features"),
+            Some(Value::List(names)) if names.len() == FEATURE_COUNT
+                && names
+                    .iter()
+                    .zip(FEATURES)
+                    .all(|(v, f)| matches!(v, Value::String(s) if s == f))
+        );
+        if !same_features {
+            return Err(stale());
+        }
+        let Some(Value::List(values)) = node.properties.get("coefficients") else {
+            return Err(stale());
+        };
+        let values: Option<Vec<f64>> = values.iter().map(Value::as_number).collect();
+        let Some(coefficients) = values.and_then(|v| <[f64; FEATURE_COUNT]>::try_from(v).ok())
+        else {
+            return Err(stale());
+        };
+        let Some(intercept) = node.properties.get("intercept").and_then(Value::as_number) else {
+            return Err(stale());
+        };
+        Ok(Model {
+            intercept,
+            coefficients,
+        })
+    }
+
+    /// The reviewed pairs of the nodes labelled `label`: each `:Alias` with
+    /// the node it names (the same thing) and each `NOT_SAME_AS` between two
+    /// such nodes, once per pair (not the same thing).
+    fn entity_examples(&self, label: &str, config: &FitConfig) -> ExecResultT<Vec<Example>> {
+        let form = |name: &str| {
+            if config.normalise {
+                normalise(name)
+            } else {
+                name.to_string()
+            }
+        };
+        let named = |nv: &NodeValue| match nv.properties.get(&config.name_property) {
+            Some(Value::String(name)) => Some(form(name)),
+            _ => None,
+        };
+        let mut examples = Vec::new();
+        let mut rejected: BTreeSet<(u64, u64)> = BTreeSet::new();
+        for node in self.engine().all_nodes()? {
+            deadline::tick()?;
+            if !node_labels_from_storage(&node).iter().any(|l| l == label) {
+                continue;
+            }
+            let Some(nv) = self.seen_node(&node) else {
+                continue;
+            };
+            let Some(own) = named(&nv) else {
+                continue;
+            };
+            for alias in self.entity_alias_names(nv.id)? {
+                examples.push((learn::features(&form(&alias), &own), true));
+            }
+            for edge in self.engine().edges_of(nv.id, ModelDirection::Outgoing)? {
+                if edge.kind != NOT_SAME_AS || edge.to_id == nv.id {
+                    continue;
+                }
+                let Some(other) = self.engine().get_node(edge.to_id)? else {
+                    continue;
+                };
+                if !node_labels_from_storage(&other).iter().any(|l| l == label) {
+                    continue;
+                }
+                let Some(ov) = self.seen_node(&other) else {
+                    continue;
+                };
+                let Some(theirs) = named(&ov) else {
+                    continue;
+                };
+                if !rejected.insert((nv.id.min(ov.id), nv.id.max(ov.id))) {
+                    continue;
+                }
+                // The older node first, as in the candidates.
+                let x = if nv.id < ov.id {
+                    learn::features(&own, &theirs)
+                } else {
+                    learn::features(&theirs, &own)
+                };
+                examples.push((x, false));
+            }
+        }
+        Ok(examples)
+    }
+
+    /// `CALL drevo.entity.fit(label[, config]) YIELD positives, negatives,
+    /// accuracy, features, coefficients, intercept` - once per input row.
+    pub(super) fn run_entity_fit(&mut self, c: &CallClause, columns: &[&str]) -> ExecResultT<()> {
+        self.run_per_row_mut(c, columns, &mut |exec, row| {
+            let label = exec.eval(&c.args[0], row)?;
+            let config = match c.args.get(1) {
+                Some(arg) => exec.eval(arg, row)?,
+                None => Value::Null,
+            };
+            exec.entity_fit(&label, &config, c)
+        })
+    }
+
+    /// Fit the pair model of `label` to its reviewed pairs and store it on
+    /// the label's `:EntityModel` node.
+    fn entity_fit(&mut self, label: &Value, config: &Value, c: &CallClause) -> ExecResultT<Rows> {
+        let refuse = |m: String| memory_refusal(FIT, m, c.span);
+        let Value::String(label) = label else {
+            return Err(refuse(format!(
+                "label must be a string, got {}",
+                describe(label)
+            )));
+        };
+        let config = FitConfig::from_value(config).map_err(refuse)?;
+        let examples = self.entity_examples(label, &config)?;
+        let positives = examples.iter().filter(|(_, same)| *same).count();
+        let negatives = examples.len() - positives;
+        let needed = usize::try_from(config.min_examples).unwrap_or(usize::MAX);
+        if positives < needed || negatives < needed {
+            return Err(refuse(format!(
+                "label '{label}' has {} known to be the same thing (an :Alias left by \
+                 drevo.entity.merge) and {negatives} known not to be (NOT_SAME_AS, written by \
+                 drevo.entity.reject); a fit needs at least {needed} of each (minExamples)",
+                counted(positives, "pair", "pairs"),
+            )));
+        }
+        let model = learn::fit(&examples, deadline::tick)?;
+        let accuracy = model.accuracy(&examples);
+        let features = Value::List(
+            FEATURES
+                .iter()
+                .map(|f| Value::String((*f).to_string()))
+                .collect(),
+        );
+        let coefficients = floats(&model.coefficients);
+        let properties: Vec<(&str, Value)> = vec![
+            ("label", Value::String(label.clone())),
+            ("features", features.clone()),
+            ("coefficients", coefficients.clone()),
+            ("intercept", Value::Float(model.intercept)),
+            ("positives", int(positives)),
+            ("negatives", int(negatives)),
+            ("accuracy", Value::Float(accuracy)),
+            ("fitted_at", Self::memory_now(c.span)?),
+        ];
+        match self.entity_model_node(label)? {
+            None => {
+                self.memory_create_node(&[MODEL_LABEL], properties, c.span)?;
+            }
+            Some(node) => {
+                let var = "__drevo_entity_model";
+                let mut row = Bindings::new();
+                let mut node = node;
+                for (key, value) in properties {
+                    self.write_node_property(&node, key, value, &mut row, var)?;
+                    self.stats.properties_set += 1;
+                    if let Some(Value::Node(updated)) = row.remove(var) {
+                        node = updated;
+                    }
+                }
+            }
+        }
+        Ok(vec![vec![
+            int(positives),
+            int(negatives),
+            Value::Float(accuracy),
+            features,
+            coefficients,
+            Value::Float(model.intercept),
+        ]])
     }
 
     /// `CALL drevo.entity.aliases(name) YIELD entity, aliases` - once per

@@ -17,6 +17,18 @@ history and the in-repo issue tracker; format loosely follows
   merged into a third node the rejection moves to that node, one per pair.
   Deleting the relationship brings the pair back.
 
+- **Entity resolution: a pair score learned from the graph's own review**
+  (issue #899). `CALL drevo.entity.fit(label[, config]) YIELD positives,
+  negatives, accuracy, features, coefficients, intercept` fits a logistic
+  regression to the pairs reviewers merged (`:Alias` nodes) and rejected
+  (`NOT_SAME_AS`), over five features of two names (the name score,
+  Jaro-Winkler, shared words in any order, the length ratio and differing
+  initials), and stores it on one `:EntityModel` node per label.
+  `drevo.entity.candidates` with `scorer: 'learned'` scores pairs with it,
+  with a default threshold of 0.5 and reasons naming what each feature
+  added. The fit is deterministic and needs `minExamples` (5) pairs of each
+  kind. The default scorer is unchanged.
+
 - **Cypher: small pieces of Neo4j 5** (issue #870). Functions `nullIf(a, b)`,
   `valueType(x)`, `char_length(s)` / `character_length(s)`,
   `btrim(s[, chars])` and `normalize(s[, form])`; the `||` operator, which
