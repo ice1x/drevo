@@ -38,7 +38,7 @@ const LINK_METRICS: &str = "'commonNeighbours', 'adamicAdar', 'resourceAllocatio
 
 /// Which way a relationship makes its end a neighbour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Way {
+pub(super) enum Way {
     /// The node it points to is a neighbour of the node it starts at.
     Outgoing,
     /// The node it starts at is a neighbour of the node it points to.
@@ -49,12 +49,12 @@ enum Way {
 
 /// The relationships counted and how.
 #[derive(Debug, Clone, PartialEq)]
-struct Projection {
+pub(super) struct Projection {
     /// The relationship types counted; `None` counts every type.
-    types: Option<Vec<String>>,
-    way: Way,
+    pub(super) types: Option<Vec<String>>,
+    pub(super) way: Way,
     /// The relationship property holding a weight; `None` weighs each `1`.
-    weight: Option<String>,
+    pub(super) weight: Option<String>,
 }
 
 /// The parsed config of `drevo.similarity.neighbours`.
@@ -80,7 +80,7 @@ struct LinkConfig {
 }
 
 /// The entries of a config map; none for `null`.
-fn entries(config: &Value) -> Result<Vec<(&str, &Value)>, String> {
+pub(super) fn entries(config: &Value) -> Result<Vec<(&str, &Value)>, String> {
     match config {
         Value::Null => Ok(Vec::new()),
         Value::Map(map) => Ok(map
@@ -92,7 +92,7 @@ fn entries(config: &Value) -> Result<Vec<(&str, &Value)>, String> {
     }
 }
 
-fn strings(key: &str, v: &Value) -> Result<Vec<String>, String> {
+pub(super) fn strings(key: &str, v: &Value) -> Result<Vec<String>, String> {
     let bad = || format!("{key} must be a list of strings, got {}", describe(v));
     match v {
         Value::List(items) => items
@@ -106,7 +106,7 @@ fn strings(key: &str, v: &Value) -> Result<Vec<String>, String> {
     }
 }
 
-fn positive(key: &str, v: &Value) -> Result<usize, String> {
+pub(super) fn positive(key: &str, v: &Value) -> Result<usize, String> {
     match v {
         Value::Integer(n) if *n >= 1 => Ok(usize::try_from(*n).unwrap_or(usize::MAX)),
         other => Err(format!(
@@ -116,13 +116,13 @@ fn positive(key: &str, v: &Value) -> Result<usize, String> {
     }
 }
 
-fn number(key: &str, v: &Value) -> Result<f64, String> {
+pub(super) fn number(key: &str, v: &Value) -> Result<f64, String> {
     v.as_number()
         .filter(|f| f.is_finite())
         .ok_or_else(|| format!("{key} must be a number, got {}", describe(v)))
 }
 
-fn way(v: &Value) -> Result<Way, String> {
+pub(super) fn way(v: &Value) -> Result<Way, String> {
     match v {
         Value::String(s) if s == "outgoing" => Ok(Way::Outgoing),
         Value::String(s) if s == "incoming" => Ok(Way::Incoming),
@@ -240,7 +240,7 @@ fn admitted(filter: Option<&[String]>, labels: &[String]) -> bool {
 impl Executor<'_> {
     /// Whether the node `id` exists and the signed-in user may see it,
     /// remembered in `seen`.
-    fn similarity_visible(
+    pub(super) fn similarity_visible(
         &self,
         id: u64,
         seen: &mut HashMap<u64, Option<Arc<NodeValue>>>,
@@ -258,7 +258,7 @@ impl Executor<'_> {
 
     /// The neighbours of every node under `projection`, as the signed-in
     /// user sees the graph.
-    fn similarity_neighbours(
+    pub(super) fn similarity_neighbours(
         &self,
         projection: &Projection,
         seen: &mut HashMap<u64, Option<Arc<NodeValue>>>,
@@ -307,7 +307,7 @@ impl Executor<'_> {
 
     /// The visible nodes that carry one of `labels` (every visible node for
     /// `None`).
-    fn similarity_nodes(
+    pub(super) fn similarity_nodes(
         &self,
         labels: Option<&[String]>,
         seen: &mut HashMap<u64, Option<Arc<NodeValue>>>,

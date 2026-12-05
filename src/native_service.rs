@@ -4105,7 +4105,7 @@ impl NativeService {
 
 /// Whether `query` calls a procedure that writes the graph: a
 /// `drevo.memory.*` writer, `drevo.entity.merge`, `drevo.entity.reject`,
-/// `drevo.entity.fit`, `drevo.rag.fitScope`,
+/// `drevo.entity.fit`, `drevo.rag.fitScope`, `drevo.embed.fastrp.write`,
 /// `drevo.rag.pruneTraces`,
 /// `drevo.community.summarize`, a `drevo.ingest.*` procedure that writes
 /// jobs, or a `drevo.rag.context` that records a trace
@@ -4128,6 +4128,7 @@ fn query_calls_writing_procedure(query: &Query, params: &HashMap<String, Value>)
             | "drevo.entity.reject"
             | "drevo.entity.fit"
             | "drevo.rag.fitScope"
+            | "drevo.embed.fastrp.write"
             | "drevo.rag.pruneTraces"
             | "drevo.extract.ingest"
             | "drevo.community.summarize" => true,
@@ -4760,6 +4761,20 @@ mod writing_procedure_tests {
         ] {
             assert!(writes(q), "{q}");
         }
+    }
+
+    #[test]
+    fn fastrp_write_writes_and_the_stream_does_not() {
+        assert!(writes(
+            "CALL drevo.embed.fastrp.write({writeProperty: 'v'})"
+        ));
+        assert!(writes(
+            "CALL drevo.embed.fastrp.write({writeProperty: 'v'}) YIELD nodesWritten \
+             RETURN nodesWritten"
+        ));
+        assert!(!writes(
+            "CALL drevo.embed.fastrp({dimension: 8}) YIELD node RETURN node"
+        ));
     }
 
     #[test]
