@@ -991,10 +991,30 @@ docker run --rm -v drevo_data:/data -v drevo_backups:/backups ice1x/drevo backup
 A GraphML or JSON export (`GET /export/graphml`, `GET /export/json`) remains the portable,
 logical copy of one database's graph.
 
-### Choosing a database over HTTP
+### Databases: listing, creating and choosing one
 
-`POST /cypher` runs a statement on the default database unless the request says otherwise, in
-one of two ways:
+One server holds the default database (`drevo`) and any number of named ones. Four commands work
+on them, over HTTP (`POST /cypher`) and over Bolt alike:
+
+| Command | What it does |
+|---|---|
+| `SHOW DATABASES` | Lists the databases with their access (`read-write` or `read-only`). |
+| `CREATE DATABASE <name> [IF NOT EXISTS]` | Creates a database. |
+| `ALTER DATABASE <name> SET ACCESS READ ONLY \| READ WRITE` | Switches its access (see [Read-only databases](#read-only-databases)). |
+| `USE <name> <statement>` | Runs the statement on that database. |
+
+`CREATE DATABASE` and `ALTER DATABASE` take effect at once: they run in auto-commit mode, not
+inside an explicit transaction, and not in a read session.
+
+**Over Bolt** a driver names the database of a session (`driver.session(database="languages")`),
+and every statement of the session runs there. `USE <name>` in a statement has to name the same
+database as the session or the open transaction; another one is refused with
+`Neo.ClientError.Statement.ArgumentError`. A database that does not exist is
+`Neo.ClientError.Database.DatabaseNotFound`, a name already taken
+`Neo.ClientError.Database.ExistingDatabaseFound`.
+
+**Over HTTP** `POST /cypher` runs a statement on the default database unless the request says
+otherwise, in one of two ways:
 
 - `database` in the body (`db` for short):
 

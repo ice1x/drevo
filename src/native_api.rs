@@ -1756,70 +1756,32 @@ fn handle_admin_cypher(
     params: serde_json::Map<String, serde_json::Value>,
     caller: &Caller<'_>,
 ) -> Result<CypherResponse, ApiError> {
-    use crate::cypher::admin::AdminCommand;
-    let context = caller.context;
+    use crate::database_registry::{CatalogError, CatalogOutcome, READ_ACCESS_REFUSAL};
     // Only `SHOW DATABASES` and `USE` (whose statement is checked as any
     // other) leave the server as it was (#825).
-    if caller.access == crate::cypher::executor::Access::Read
-        && matches!(
-            command,
-            AdminCommand::CreateDatabase { .. } | AdminCommand::AlterDatabaseAccess { .. }
-        )
+    let read_access = caller.access == crate::cypher::executor::Access::Read;
+    match state
+        .registry
+        .run_command(command, caller.context, read_access)
     {
-        return Err(access_mode(
-            "a READ session or transaction may not create or alter databases; open it for \
-             writing to do so",
-        ));
-    }
-    match command {
-        AdminCommand::ShowDatabases => Ok(show_databases_response(state, context)),
-        AdminCommand::CreateDatabase { .. }
-            if context.is_some_and(|c| {
-                !c.has_dbms(drevo_auth::privileges::Action::DatabaseManagement)
-            }) =>
-        {
-            let reason = "CREATE DATABASE needs DATABASE MANAGEMENT";
-            caller
-                .security
-                .record_forbidden(caller.origin, caller.user, reason, None);
-            Err(forbidden(reason.to_string()))
-        }
-        AdminCommand::CreateDatabase {
+        Ok(CatalogOutcome::Databases(listed)) => Ok(show_databases_response(listed)),
+        Ok(CatalogOutcome::Done) => Ok(empty_cypher_response()),
+        Ok(CatalogOutcome::Use {
             name,
-            if_not_exists,
-        } => match state.registry.create(&name) {
-            Ok(_) => Ok(empty_cypher_response()),
-            // `IF NOT EXISTS` makes a pre-existing name a no-op, not a 409.
-            Err(RegistryError::AlreadyExists(_)) if if_not_exists => Ok(empty_cypher_response()),
-            Err(e) => Err(e.into()),
+            service,
+            query,
+        }) => match query {
+            Some(inner) => run_blocking(|| run_cypher_on(&service, &name, &inner, params, caller)),
+            None => Ok(empty_cypher_response()),
         },
-        AdminCommand::AlterDatabaseAccess { .. }
-            if context.is_some_and(|c| {
-                !c.has_dbms(drevo_auth::privileges::Action::DatabaseManagement)
-            }) =>
-        {
-            let reason = "ALTER DATABASE needs DATABASE MANAGEMENT";
+        Err(CatalogError::ReadAccess) => Err(access_mode(READ_ACCESS_REFUSAL)),
+        Err(CatalogError::Forbidden(reason)) => {
             caller
                 .security
                 .record_forbidden(caller.origin, caller.user, reason, None);
             Err(forbidden(reason.to_string()))
         }
-        AdminCommand::AlterDatabaseAccess { name, read_only } => {
-            state.registry.set_access(&name, read_only)?;
-            Ok(empty_cypher_response())
-        }
-        AdminCommand::Use { name, query } => {
-            let service = state
-                .registry
-                .get(&name)
-                .ok_or_else(|| ApiError::NotFound(format!("database '{name}' not found")))?;
-            match query {
-                Some(inner) => {
-                    run_blocking(|| run_cypher_on(&service, &name, &inner, params, caller))
-                }
-                None => Ok(empty_cypher_response()),
-            }
-        }
+        Err(CatalogError::Registry(e)) => Err(e.into()),
     }
 }
 
@@ -2161,19 +2123,12 @@ async fn auth_me(
     }
 }
 
-/// A `SHOW DATABASES` result: one `name` column, one row per database.
-fn show_databases_response(
-    state: &NativeApiState,
-    context: Option<&drevo_auth::privileges::SecurityContext>,
-) -> CypherResponse {
-    // A database the signed-in user may not access is not listed (#636).
-    let rows = state
-        .registry
-        .list()
+/// A `SHOW DATABASES` result: the columns `name` and `access`, one row per
+/// database listed.
+fn show_databases_response(listed: Vec<(String, &'static str)>) -> CypherResponse {
+    let rows = listed
         .into_iter()
-        .filter(|name| context.is_none_or(|c| c.can_access(name)))
-        .map(|name| {
-            let access = access_of(&state.registry, &name);
+        .map(|(name, access)| {
             vec![
                 serde_json::Value::String(name),
                 serde_json::Value::String(access.to_string()),
@@ -2193,23 +2148,13 @@ fn database_list(registry: &DatabaseRegistry) -> DatabaseListResponse {
     let databases = registry.list();
     let access = databases
         .iter()
-        .map(|name| (name.clone(), access_of(registry, name)))
+        .map(|name| (name.clone(), registry.access_label(name)))
         .collect();
     DatabaseListResponse {
         databases,
         default: registry.default_name(),
         access,
         read_only_server: registry.server_read_only(),
-    }
-}
-
-/// A database's access as `SHOW DATABASES` reports it: `read-only` or
-/// `read-write`.
-fn access_of(registry: &DatabaseRegistry, name: &str) -> &'static str {
-    if registry.is_read_only(name) {
-        "read-only"
-    } else {
-        "read-write"
     }
 }
 
