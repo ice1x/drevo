@@ -407,6 +407,16 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Fixed
 
+- **HTTP: `POST /cypher` runs on the database its body names** (issue #896).
+  A body such as `{"database": "languages", "query": "CREATE ..."}` was
+  accepted and the statement ran on the default database: the field was
+  not known and unknown fields were dropped without a word. `database`
+  (`db` for short) now chooses the database, as a leading `USE <name>`
+  does; a database that does not exist is a `404`, and a body that names
+  one database while its statement says `USE` for another is a `400`.
+  **Behaviour change:** a body field the endpoint does not know (anything
+  but `query`, `database`, `db`, `params`, `timeout_ms`, `access`) is now a
+  `400` that names it, where it used to be ignored.
 - **Cypher: one `MATCH` no longer binds the same relationship twice**
   (issue #886). A pattern with two or more relationships could bind one
   relationship to two of its places, so

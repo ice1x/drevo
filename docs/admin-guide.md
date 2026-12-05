@@ -991,6 +991,25 @@ docker run --rm -v drevo_data:/data -v drevo_backups:/backups ice1x/drevo backup
 A GraphML or JSON export (`GET /export/graphml`, `GET /export/json`) remains the portable,
 logical copy of one database's graph.
 
+### Choosing a database over HTTP
+
+`POST /cypher` runs a statement on the default database unless the request says otherwise, in
+one of two ways:
+
+- `database` in the body (`db` for short):
+
+  ```sh
+  curl -s localhost:8080/cypher -H 'Content-Type: application/json' \
+    -d '{"database": "languages", "query": "MATCH (l:Language) RETURN count(l)"}'
+  ```
+
+- a leading `USE <name>` in the statement: `{"query": "USE languages MATCH (l:Language) RETURN count(l)"}`.
+
+A database that does not exist is a `404`. A body that names one database while its statement
+says `USE` for another is a `400`. The body takes `query`, `database` (`db`), `params`,
+`timeout_ms` and `access`; any other field is a `400` that names it, so a misspelt field never
+sends a statement to the wrong database.
+
 ### Read-only databases
 
 A read-only database answers queries, search and exports, and refuses every write and schema
