@@ -45,7 +45,7 @@ history and the in-repo issue tracker; format loosely follows
   `drevo.rag.evaluate` gains the strategy `'hybrid+rerank'` to measure the
   effect on a gold set. The model runs on CPU inside the server: a build
   with the new `rerank-local` feature (the published image has it; the
-  feature needs Rust 1.88) loads an XLM-RoBERTa cross-encoder such as
+  feature needs Rust 1.94) loads an XLM-RoBERTa cross-encoder such as
   `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1` from
   `DREVO_RERANK_MODEL_DIR` at startup and never downloads one. With nothing
   configured, searches are unchanged and `rerank: true` says what to set.

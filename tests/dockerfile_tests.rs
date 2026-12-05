@@ -610,3 +610,29 @@ fn the_image_compiles_in_the_reranker_but_ships_no_model() {
         "the image must not ship or fetch a model"
     );
 }
+
+#[test]
+fn the_builder_rust_can_compile_the_candle_features() {
+    // Issue #900: candle-core 0.11.1 builds on x86_64 only from Rust 1.94
+    // (AVX-512 intrinsics, a safe `__cpuid_count`); the amd64 image is the
+    // canonical one, so a builder older than that fails the release build.
+    let content = read_dockerfile();
+    let from = content
+        .lines()
+        .find(|l| l.starts_with("FROM rust:") && l.contains("AS builder"))
+        .expect("Dockerfile must build in a `FROM rust:<version>... AS builder` stage");
+    let version = from
+        .trim_start_matches("FROM rust:")
+        .split(['-', ' '])
+        .next()
+        .unwrap_or_default();
+    let minor: u32 = version
+        .split('.')
+        .nth(1)
+        .and_then(|m| m.parse().ok())
+        .unwrap_or_else(|| panic!("cannot read the builder's Rust version: {from}"));
+    assert!(
+        minor >= 94,
+        "rerank-local needs Rust 1.94 on amd64; the builder is {version}: {from}"
+    );
+}

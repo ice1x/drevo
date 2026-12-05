@@ -1,7 +1,8 @@
 # Stage 1: Builder - compile the server binary in a full Rust toolchain.
-# Pinned to 1.88: the workspace's `time` dependency raised its MSRV to 1.88,
-# so the previous rust:1.85 base failed the release build (task 00163).
-FROM rust:1.88-slim-bookworm AS builder
+# Pinned to 1.94: the `rerank-local` feature compiled in below needs it on
+# amd64 (candle-core 0.11.1 uses AVX-512 intrinsics, #900). Earlier pins:
+# 1.88 for the `time` dependency (task 00163), 1.85 before that.
+FROM rust:1.94-slim-bookworm AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         pkg-config \

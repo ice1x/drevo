@@ -290,20 +290,22 @@ fn cargo_toml_dev_profile_trims_debuginfo() {
     );
 }
 
-/// The `rerank-local` feature (#900) needs Rust 1.88 while the crate keeps
-/// its `rust-version`: the MSRV job checks every other feature on the MSRV
-/// toolchain and `rerank-local` on 1.88, and the feature is linted and
-/// tested on stable.
+/// The `rerank-local` feature (#900) needs Rust 1.94 while the crate keeps
+/// its `rust-version`: candle-core 0.11.1 uses AVX-512 intrinsics and a safe
+/// `__cpuid_count` on x86_64 (1.93 fails there, 1.94 builds; aarch64 builds
+/// on 1.88, so a check on an ARM machine alone misses it). The MSRV job
+/// checks every other feature on the MSRV toolchain and `rerank-local` on
+/// 1.94, and the feature is linted and tested on stable.
 #[test]
 fn ci_checks_rerank_local_on_its_own_toolchain() {
     let ci = read(".github/workflows/ci.yml");
     assert!(
         ci.contains("select(.key != \"rerank-local\""),
-        "the MSRV check must leave out rerank-local, which needs Rust 1.88"
+        "the MSRV check must leave out rerank-local, which needs Rust 1.94"
     );
     assert!(
-        ci.contains("cargo +1.88 check --features rerank-local"),
-        "the MSRV job must check rerank-local on Rust 1.88"
+        ci.contains("cargo +1.94 check --features rerank-local"),
+        "the MSRV job must check rerank-local on Rust 1.94"
     );
     assert!(
         ci.contains("cargo clippy --all-targets --features rerank-local -- -D warnings"),
@@ -315,7 +317,7 @@ fn ci_checks_rerank_local_on_its_own_toolchain() {
     );
     let cargo = read("Cargo.toml");
     assert!(
-        cargo.contains("needs Rust 1.88"),
+        cargo.contains("needs Rust 1.94"),
         "Cargo.toml must say which Rust rerank-local needs"
     );
 }
