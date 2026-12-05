@@ -630,12 +630,12 @@ jobs:
       # PROBE (temporary): which Rust builds candle-core 0.11.1 on x86_64.
       - name: probe candle-core toolchains
         run: |
-          for v in 1.89 1.90 1.91 1.92 1.93 1.94; do
+          for v in 1.89 1.91 1.93 1.94 1.96 1.98; do
             rustup toolchain install "$v" --profile minimal >/dev/null 2>&1
-            if cargo +"$v" check -q -p candle-core >/dev/null 2>&1; then
+            if cargo +"$v" check -q --features rerank-local > "probe-$v.log" 2>&1; then
               echo "PROBE $v ok"
             else
-              echo "PROBE $v fail"
+              echo "PROBE $v fail: $(grep -m1 -E '^error' "probe-$v.log")"
             fi
           done
 
