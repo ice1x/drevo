@@ -138,6 +138,17 @@ pub struct Config {
     /// blank) leaves rerank off. Read only by a server built with the
     /// `rerank-local` feature.
     pub rerank_model_dir: Option<PathBuf>,
+    /// `DREVO_EMBEDDINGS_LOCAL_DIR` - the directory of the sentence-embedding
+    /// model the built-in embedder loads at startup (#901, feature
+    /// `embeddings-local`); `None` (the default) keeps it off.
+    pub embeddings_local_dir: Option<PathBuf>,
+    /// `DREVO_EMBEDDINGS_LOCAL_PREFIX` - text put before every input of the
+    /// built-in embedder (`"query: "` for e5 models); kept as given, spaces
+    /// included. `None` when unset or empty.
+    pub embeddings_local_prefix: Option<String>,
+    /// `DREVO_EMBEDDINGS_BACKEND` - which embedder serves when both an
+    /// upstream and a local model are configured (`upstream` or `local`).
+    pub embeddings_backend: Option<crate::embeddings::BackendChoice>,
     /// How many recent commits each database remembers to classify a rejected
     /// explicit-transaction commit, from `DREVO_TX_CONFLICT_HISTORY` (issue
     /// #749; default [`drevo_core::conflict::DEFAULT_HISTORY`]).
@@ -332,6 +343,12 @@ pub enum ConfigError {
         "invalid DREVO_QUERY_TIMEOUT_MS value `{value}`: expected milliseconds (0 = no limit)"
     )]
     InvalidQueryTimeout {
+        /// The raw env-var value.
+        value: String,
+    },
+    /// `DREVO_EMBEDDINGS_BACKEND` names no known backend (#901).
+    #[error("invalid DREVO_EMBEDDINGS_BACKEND value `{value}`: expected `upstream` or `local`")]
+    InvalidEmbeddingsBackend {
         /// The raw env-var value.
         value: String,
     },
@@ -540,6 +557,23 @@ impl Config {
                 "native-durable" => EngineMode::NativeDurable,
                 _ => return Err(ConfigError::InvalidEngine { value: raw }),
             },
+        };
+
+        let embeddings_local_dir = getter("DREVO_EMBEDDINGS_LOCAL_DIR")
+            .map(|raw| raw.trim().to_string())
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from);
+        // Kept as given: an e5 prefix ends with a space.
+        let embeddings_local_prefix =
+            getter("DREVO_EMBEDDINGS_LOCAL_PREFIX").filter(|prefix| !prefix.is_empty());
+        let embeddings_backend = match getter("DREVO_EMBEDDINGS_BACKEND") {
+            Some(raw) if !raw.trim().is_empty() => {
+                match crate::embeddings::BackendChoice::parse(&raw) {
+                    Some(choice) => Some(choice),
+                    None => return Err(ConfigError::InvalidEmbeddingsBackend { value: raw }),
+                }
+            }
+            _ => None,
         };
 
         let rerank_model_dir = getter("DREVO_RERANK_MODEL_DIR")
@@ -838,6 +872,9 @@ impl Config {
             max_connections,
             http_max_in_flight,
             rerank_model_dir,
+            embeddings_local_dir,
+            embeddings_local_prefix,
+            embeddings_backend,
             tx_conflict_history,
             tx_isolation,
             max_tx_writes,
@@ -972,6 +1009,16 @@ pub enum RunError {
     /// Fail fast, so a misconfigured rerank is loud rather than off.
     #[error("cannot load the reranker from DREVO_RERANK_MODEL_DIR: {0}")]
     Rerank(String),
+    /// The embeddings backends are configured in a way that names no single
+    /// one (#901): both an upstream and a local model with no
+    /// `DREVO_EMBEDDINGS_BACKEND`, or a choice whose backend is missing.
+    #[error("embeddings backend: {0}")]
+    EmbeddingsBackend(String),
+    /// `DREVO_EMBEDDINGS_LOCAL_DIR` is set but the model cannot be loaded
+    /// (#901). Fail fast, so a misconfigured embedder is loud rather than
+    /// off.
+    #[error("cannot load the local embedder from DREVO_EMBEDDINGS_LOCAL_DIR: {0}")]
+    LocalEmbedder(String),
 }
 
 /// Open the server's users from `<data_dir>/security.json` and create the
@@ -1267,6 +1314,105 @@ fn configure_native_query_embedder(
     Ok(())
 }
 
+/// The local embedding model the server loaded (#901); nothing without the
+/// `embeddings-local` feature.
+#[cfg(feature = "embeddings-local")]
+type LocalModel = std::sync::Arc<crate::embeddings::local::LocalEmbedder>;
+/// Without the `embeddings-local` feature there is never a local model.
+#[cfg(not(feature = "embeddings-local"))]
+type LocalModel = std::convert::Infallible;
+
+/// Decide which embedder serves (#901) and, when it is the local model,
+/// load it from `DREVO_EMBEDDINGS_LOCAL_DIR` and install it as the query
+/// embedder. `upstream` says whether an upstream is configured (env or the
+/// stored Web-UI setting). `None` leaves the upstream path as it was.
+#[cfg(feature = "embeddings-local")]
+fn configure_local_embedder(
+    service: &crate::native_service::NativeService,
+    cfg: &Config,
+    upstream: bool,
+) -> Result<Option<LocalModel>, RunError> {
+    use crate::embeddings::{resolve_backend, BackendChoice, TextEmbedder};
+    let choice = resolve_backend(
+        cfg.embeddings_backend,
+        cfg.embeddings_local_dir.is_some(),
+        upstream,
+    )
+    .map_err(RunError::EmbeddingsBackend)?;
+    let (Some(BackendChoice::Local), Some(dir)) = (choice, &cfg.embeddings_local_dir) else {
+        return Ok(None);
+    };
+    let started = std::time::Instant::now();
+    let model =
+        crate::embeddings::local::LocalEmbedder::load(dir, cfg.embeddings_local_prefix.as_deref())
+            .map_err(|e| RunError::LocalEmbedder(e.to_string()))?;
+    let model = std::sync::Arc::new(model);
+    if service.set_embedder(model.clone()) {
+        tracing::info!(
+            model = %model.model().unwrap_or_default(),
+            dimension = model.dimension().unwrap_or(0),
+            load_ms = started.elapsed().as_millis() as u64,
+            "local embedder installed; it serves drevo.semantic.* and /v1/embeddings"
+        );
+    }
+    Ok(Some(model))
+}
+
+/// Without the `embeddings-local` feature only the upstream can serve: a
+/// set `DREVO_EMBEDDINGS_LOCAL_DIR` is reported and ignored, and
+/// `DREVO_EMBEDDINGS_BACKEND=local` is refused.
+#[cfg(not(feature = "embeddings-local"))]
+fn configure_local_embedder(
+    _service: &crate::native_service::NativeService,
+    cfg: &Config,
+    upstream: bool,
+) -> Result<Option<LocalModel>, RunError> {
+    use crate::embeddings::{resolve_backend, BackendChoice};
+    if cfg.embeddings_backend == Some(BackendChoice::Local) {
+        return Err(RunError::EmbeddingsBackend(
+            "DREVO_EMBEDDINGS_BACKEND is `local`, but this server was built without the \
+             `embeddings-local` feature"
+                .to_string(),
+        ));
+    }
+    if let Some(dir) = &cfg.embeddings_local_dir {
+        tracing::warn!(
+            dir = %dir.display(),
+            "DREVO_EMBEDDINGS_LOCAL_DIR is set, but this server was built without the \
+             `embeddings-local` feature; the local embedder stays off"
+        );
+    }
+    resolve_backend(cfg.embeddings_backend, false, upstream)
+        .map_err(RunError::EmbeddingsBackend)?;
+    Ok(None)
+}
+
+/// Serve `/v1/embeddings` from the local model when one was chosen (#901),
+/// else from the store-backed upstream proxy.
+#[cfg(feature = "embeddings-local")]
+fn serve_embeddings(
+    state: crate::native_api::NativeApiState,
+    local_model: Option<LocalModel>,
+    store: std::sync::Arc<crate::embeddings::EmbeddingsConfigStore>,
+) -> Result<crate::native_api::NativeApiState, RunError> {
+    match local_model {
+        Some(model) => {
+            Ok(state.with_embeddings_backend(crate::embeddings::EmbeddingBackend::Local(model)))
+        }
+        None => configure_native_embeddings(state, store),
+    }
+}
+
+/// Without the `embeddings-local` feature only the upstream proxy serves.
+#[cfg(not(feature = "embeddings-local"))]
+fn serve_embeddings(
+    state: crate::native_api::NativeApiState,
+    _local_model: Option<LocalModel>,
+    store: std::sync::Arc<crate::embeddings::EmbeddingsConfigStore>,
+) -> Result<crate::native_api::NativeApiState, RunError> {
+    configure_native_embeddings(state, store)
+}
+
 /// Install the reranker of hybrid-search candidates (#900) from
 /// `DREVO_RERANK_MODEL_DIR`, when it is set and the `rerank-local` feature is
 /// built. With the variable unset, rerank stays off.
@@ -1494,7 +1640,13 @@ async fn run_native_durable(
     // Opt-in server-side query embedder - the durable-engine counterpart of
     // `configure_query_embedder`; no-op unless the `embeddings-proxy` feature
     // is built.
-    configure_native_query_embedder(&service, embeddings_store.clone())?;
+    // Which embedder serves (#901): a local model chosen here replaces the
+    // upstream for queries, auto-embed and `/v1/embeddings`.
+    let local_model =
+        configure_local_embedder(&service, &cfg, embeddings_store.snapshot().is_some())?;
+    if local_model.is_none() {
+        configure_native_query_embedder(&service, embeddings_store.clone())?;
+    }
     // Opt-in reranker of hybrid-search candidates (#900).
     configure_reranker(&service, &cfg)?;
 
@@ -1793,7 +1945,7 @@ async fn run_native_durable(
     let state = state.with_embeddings_config_store(embeddings_store.clone());
     let state = state.with_text2cypher_config_store(text2cypher_store.clone());
     let state = state.with_extract_config_store(extract_store.clone());
-    let state = configure_native_embeddings(state, embeddings_store)?;
+    let state = serve_embeddings(state, local_model, embeddings_store)?;
     let shutdown_state = state.clone();
     let router = crate::native_api::build_native_router(state);
 
