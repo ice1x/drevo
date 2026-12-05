@@ -54,6 +54,9 @@ redb file, so it never contends for redb's single-process lock).
 | `DREVO_OIDC_ROLES_CLAIM` | `groups` | The claim listing the user's groups. |
 | `DREVO_OIDC_ROLE_MAP` | unset | Groups to roles: `admins=admin,devs=editor`. A group not listed gives no role. |
 | `DREVO_RERANK_MODEL_DIR` | unset (off) | A cross-encoder that reranks hybrid-search candidates when a search asks for `rerank: true`: a directory holding its `config.json`, `tokenizer.json` and `model.safetensors` (an XLM-RoBERTa sequence classifier, such as `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1`). Loaded once at startup, on CPU; a directory that does not load stops the server. The server never downloads a model: put the files there, for a container on a mounted volume. Needs the `rerank-local` feature (in the published image). See [Rerank](cypher-reference.md#rerank-900). |
+| `DREVO_EMBEDDINGS_LOCAL_DIR` | unset (off) | A sentence-embedding model run on CPU inside the server, in place of an embeddings upstream: a directory holding its `config.json`, `tokenizer.json`, `model.safetensors` and, when it has one, `1_Pooling/config.json` (a BERT model such as `intfloat/multilingual-e5-small` or `cointegrated/rubert-tiny2`). Loaded once at startup; a directory that does not load stops the server. The server never downloads a model: put the files there, for a container on a mounted volume. Needs the `embeddings-local` feature (in the published image). See [Local embedder](cypher-reference.md#local-embedder-901). |
+| `DREVO_EMBEDDINGS_LOCAL_PREFIX` | unset | Text put before every input of the local model, kept as given: `query: ` (with the space) for e5 models. |
+| `DREVO_EMBEDDINGS_BACKEND` | unset | `upstream` or `local`: which embedder serves when both an upstream and `DREVO_EMBEDDINGS_LOCAL_DIR` are configured. With both and no choice the server does not start. |
 | `DREVO_BOLT_PORT` | unset (off) | Serve Bolt on this port, same host as HTTP (Neo4j drivers, `cypher-shell`). |
 | `DREVO_TX_ISOLATION` | `snapshot` | When an explicit transaction may commit after others committed since it began. `snapshot`: unless one of those wrote a node or relationship it also wrote, or deleted an endpoint of a relationship it wrote. `serializable`: only if nothing at all was committed. A transaction can ask for its own with `drevo.isolation` in its metadata. See [Concurrency](cypher-reference.md#concurrency). |
 | `DREVO_MAX_TX_WRITES` | `1000000` | How many writes (node or relationship creates, updates and deletes) one explicit transaction may buffer before it commits. A transaction keeps them all in memory, so this bounds what one runaway `BEGIN` can hold. The statement that goes over fails with `Neo.ClientError.General.TransactionOutOfMemoryError` (HTTP 507), which drivers do not retry, and the transaction is rolled back. `SHOW TRANSACTIONS` shows each open transaction's `bufferedWrites`. Auto-commit statements are not limited. `0` means no limit. |
@@ -370,6 +373,27 @@ forwarded verbatim, and the upstream response - including base64 embeddings
 (`encoding_format: "base64"`) - is returned unchanged. So any OpenAI-compatible
 provider works without drevo needing to know its parameter set. (The outbound
 destination is still config-only - a forwarded field never changes it.)
+
+### Local embedder (`embeddings-local`, opt-in)
+
+Instead of an upstream, the server can embed text itself with a small model
+on CPU: no network, no API key. Put a model directory on a volume and point
+`DREVO_EMBEDDINGS_LOCAL_DIR` at it; for an e5 model also set
+`DREVO_EMBEDDINGS_LOCAL_PREFIX='query: '`.
+
+```
+docker run -v /srv/models/multilingual-e5-small:/models/e5:ro \
+  -e DREVO_EMBEDDINGS_LOCAL_DIR=/models/e5 \
+  -e DREVO_EMBEDDINGS_LOCAL_PREFIX='query: ' \
+  ice1x/drevo
+```
+
+The startup log names the model, its dimension and the load time;
+`CALL drevo.semantic.info()` then reports `backend = 'local'`, and
+`POST /v1/embeddings` answers from the model. Vectors made by another model
+(another dimension) are not replaced: register the target on a new embedding
+property and run `drevo.semantic.reindex`. With an upstream configured as well
+(env or Web UI), set `DREVO_EMBEDDINGS_BACKEND` to `upstream` or `local`.
 
 ### Text-to-Cypher (`drevo.cypher.fromText`, opt-in)
 

@@ -11130,7 +11130,9 @@ impl<'a> Executor<'a> {
     }
 
     /// `CALL drevo.semantic.info() YIELD embedder_present, model, dimension,
-    /// upstream` (#267) - capability introspection for the server-side embedder.
+    /// upstream, backend` (#267, #901) - capability introspection for the
+    /// server-side embedder. `backend` is `upstream` (the proxy) or `local`
+    /// (a model run inside the server).
     ///
     /// One row. `embedder_present` says whether an embedder is actually
     /// installed (not merely whether the procedures exist); `model` / `dimension`
@@ -11148,15 +11150,21 @@ impl<'a> Executor<'a> {
         #[cfg(feature = "http")]
         if let Some(embedder) = self.native_embedder {
             let dimension = embedder
-                .embed_query("dimension probe")
-                .ok()
-                .map(|v| Value::Integer(i64::try_from(v.len()).unwrap_or(i64::MAX)))
+                .dimension()
+                .or_else(|| {
+                    embedder
+                        .embed_query("dimension probe")
+                        .ok()
+                        .map(|v| v.len())
+                })
+                .map(|n| Value::Integer(i64::try_from(n).unwrap_or(i64::MAX)))
                 .unwrap_or(Value::Null);
             return Ok(vec![vec![
                 Value::Bool(true),
                 embedder.model().map_or(Value::Null, Value::String),
                 dimension,
                 embedder.upstream().map_or(Value::Null, Value::String),
+                Value::String(embedder.backend().to_string()),
             ]]);
         }
         // With no server-side embedder attached, introspection reports "absent"
@@ -11164,6 +11172,7 @@ impl<'a> Executor<'a> {
         // a client uses it precisely to learn that none is configured.
         Ok(vec![vec![
             Value::Bool(false),
+            Value::Null,
             Value::Null,
             Value::Null,
             Value::Null,
@@ -16094,7 +16103,13 @@ fn procedure_columns(name: &str) -> Option<&'static [&'static str]> {
             "target_kind",
         ]),
         // #267 embedder capability introspection.
-        "drevo.semantic.info" => Some(&["embedder_present", "model", "dimension", "upstream"]),
+        "drevo.semantic.info" => Some(&[
+            "embedder_present",
+            "model",
+            "dimension",
+            "upstream",
+            "backend",
+        ]),
         // #303 - build/version introspection so a Bolt client can assert a
         // minimum-compatible drevo. Read-only, no auth; stable YIELD contract.
         "drevo.info" => Some(&["version", "git_sha", "build_date", "protocol"]),

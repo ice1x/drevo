@@ -2856,26 +2856,67 @@ registered for `(label, embedding_property)`.
 
 ### Capability introspection (#267)
 
-`CALL drevo.semantic.info() YIELD embedder_present, model, dimension, upstream`
+`CALL drevo.semantic.info() YIELD embedder_present, model, dimension, upstream, backend`
 reports the server-side embedder's capability so a client can verify
 consistency before trusting - or mixing in its own - vectors:
 
 ```cypher
 CALL drevo.semantic.info()
-YIELD embedder_present, model, dimension, upstream
-RETURN embedder_present, model, dimension, upstream
+YIELD embedder_present, model, dimension, upstream, backend
+RETURN embedder_present, model, dimension, upstream, backend
 ```
 
 - `embedder_present` - whether an embedder is actually installed and configured
-  (not merely whether the procedures exist); `false` on a build without
-  `embeddings-proxy` or with `DREVO_EMBEDDINGS_UPSTREAM` unset.
-- `model` - the configured embedding model id.
-- `dimension` - the vector length (discovered by a one-off probe and cached), so
-  a client can validate its own vectors / index config before mixing a native
-  and a fallback embedder.
+  (not merely whether the procedures exist); `false` when neither an upstream
+  (`DREVO_EMBEDDINGS_UPSTREAM`, feature `embeddings-proxy`) nor a local model
+  (`DREVO_EMBEDDINGS_LOCAL_DIR`, feature `embeddings-local`) is configured.
+- `model` - the configured embedding model id; for a local model, the name of
+  its directory.
+- `dimension` - the vector length, so a client can validate its own vectors /
+  index config before mixing a native and a fallback embedder.
 - `upstream` - the configured endpoint URL. **Never** includes the API key.
+  `null` for a local model.
+- `backend` - `upstream` (the proxy) or `local` (a model run inside the
+  server, see [Local embedder](#local-embedder-901)).
 
 All fields but `embedder_present` are `null` when no embedder is configured.
+
+### Local embedder (#901)
+
+A server built with the `embeddings-local` feature (the published image is)
+can make vectors itself: it runs a small sentence-embedding model on CPU, with
+no network and no API key. Set `DREVO_EMBEDDINGS_LOCAL_DIR` to a directory
+holding the model's `config.json`, `tokenizer.json` and `model.safetensors`
+(a BERT model, plus the sentence-transformers file `1_Pooling/config.json`
+that picks CLS or mean pooling; mean without it). The server loads it once at
+startup and never downloads anything. Then every embedding consumer works
+offline: auto-embed on write, `drevo.semantic.query` and `.reindex`, the
+vector leg of `drevo.search.hybrid`, `drevo.rag.*` and `POST /v1/embeddings`.
+
+With a target registered in `'auto'` mode, a written ticket is embedded by
+the local model, and a question finds it with no upstream:
+
+```cypher
+CALL drevo.semantic.query('Ticket', 'embedding', 'sign-in fails after a release', 5)
+YIELD node, score
+RETURN node.title, score
+```
+
+- Models that fit: `intfloat/multilingual-e5-small` (384 dimensions, set
+  `DREVO_EMBEDDINGS_LOCAL_PREFIX='query: '`) as the general multilingual
+  choice, `cointegrated/rubert-tiny2` (312 dimensions, no prefix) where speed on
+  Russian and English text matters most.
+- Every vector has length 1. A text is cut to what the model reads, at most
+  512 tokens.
+- One forward pass runs at a time and uses every core; a reindex hands the
+  model up to 32 texts per pass.
+- `POST /v1/embeddings` answers from the local model in the OpenAI shape; the
+  request's `model` field cannot pick another model.
+- When both an upstream and a local model are configured, the server does not
+  start until `DREVO_EMBEDDINGS_BACKEND` says which one serves (`upstream` or
+  `local`).
+- A model with another dimension does not replace existing vectors: register
+  it on another embedding property and reindex.
 
 ### Relationships (#266)
 

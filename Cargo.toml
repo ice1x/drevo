@@ -211,6 +211,10 @@ embeddings-proxy = ["http", "dep:reqwest", "dep:idna_adapter"]
 # on CPU; needs Rust 1.94. The model files are read from DREVO_RERANK_MODEL_DIR at startup;
 # the server never downloads anything. Without the variable, rerank is off.
 rerank-local = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers"]
+# Issue #901 - a text embedder run on CPU inside the server, next to the
+# upstream proxy; needs Rust 1.94 like rerank-local. The model is read from
+# DREVO_EMBEDDINGS_LOCAL_DIR at startup; nothing is downloaded.
+embeddings-local = ["http", "dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers"]
 
 # Issues #581 / #582 - optional binary encodings next to JSON (which stays
 # the default and is always available): HTTP request/response bodies and the
@@ -307,6 +311,10 @@ ignored = ["getrandom", "idna_adapter"]
 [[example]]
 name = "rerank_latency"
 required-features = ["rerank-local"]
+
+[[example]]
+name = "embed_throughput"
+required-features = ["embeddings-local"]
 
 [[bench]]
 name = "pagerank_bench"

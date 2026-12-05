@@ -183,6 +183,61 @@ impl<'a> NodeTextFields<'a> {
     }
 }
 
+/// How many texts a reindex hands the embedder in one call (#901): a local
+/// model embeds a batch in one forward pass.
+#[cfg(feature = "http")]
+const REINDEX_BATCH: usize = 32;
+
+/// A node or edge a reindex will embed: its id, its properties and the text.
+#[cfg(feature = "http")]
+type Pending<T> = (T, crate::model::Properties, String);
+
+/// Embed the texts of `pending` in batches of [`REINDEX_BATCH`], pairing
+/// each item with its vector, or `None` when its text could not be embedded.
+/// A failed batch is retried one text at a time, so one bad text leaves
+/// only itself for a later pass.
+#[cfg(feature = "http")]
+fn embed_pending<T>(
+    embedder: &dyn crate::embeddings::TextEmbedder,
+    pending: Vec<Pending<T>>,
+    target: &str,
+) -> Vec<(Option<Vec<f32>>, Pending<T>)> {
+    let mut out = Vec::with_capacity(pending.len());
+    let mut rest = pending.into_iter();
+    loop {
+        let chunk: Vec<_> = rest.by_ref().take(REINDEX_BATCH).collect();
+        if chunk.is_empty() {
+            return out;
+        }
+        let texts: Vec<&str> = chunk.iter().map(|(_, _, text)| text.as_str()).collect();
+        let vectors = match embedder.embed_batch(&texts) {
+            Ok(vectors) if vectors.len() == chunk.len() => vectors.into_iter().map(Some).collect(),
+            batch => {
+                if let Err(error) = batch {
+                    tracing::warn!(target, %error, "reindex batch embed failed; retrying one by one");
+                }
+                texts
+                    .iter()
+                    .map(|text| match embedder.embed_query(text) {
+                        Ok(vector) => Some(vector),
+                        Err(error) => {
+                            tracing::warn!(target, %error, "native reindex embed failed (ignored)");
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            }
+        };
+        out.extend(vectors.into_iter().zip(chunk));
+    }
+}
+
+/// A vector as a JSON array property value.
+#[cfg(feature = "http")]
+fn vector_value(vector: Vec<f32>) -> serde_json::Value {
+    serde_json::Value::Array(vector.into_iter().map(|f| serde_json::json!(f)).collect())
+}
+
 /// The non-empty text a semantic target with `text_property` reads from a node:
 /// the string property of that name, else - for `title` / `body` - the node's
 /// own field. A synthesised placeholder title is not text and reads as `None`.
@@ -3516,8 +3571,8 @@ impl NativeService {
     ) -> Result<crate::report::SemanticReindexReport, DrevoError> {
         use crate::engine::GraphEngine;
         let mut report = crate::report::SemanticReindexReport::default();
-        let mut budget = batch_size;
         // One consistent snapshot to scan; writes below mutate the live graph.
+        let mut pending = Vec::new();
         for node in self.graph.snapshot().all_nodes() {
             // Match the primary kind plus any secondary `_labels` (same as KV).
             let matches_label = node.kind == label
@@ -3537,36 +3592,27 @@ impl NativeService {
                 report.skipped += 1;
                 continue;
             };
-            if budget == 0 {
+            if pending.len() >= batch_size || self.embedder.get().is_none() {
                 report.remaining += 1;
                 continue;
             }
-            let Some(embedder) = self.embedder.get() else {
+            pending.push((node.id, node.properties.clone(), text));
+        }
+        let Some(embedder) = self.embedder.get() else {
+            return Ok(report);
+        };
+        for (vector, (id, mut props, _)) in embed_pending(embedder.as_ref(), pending, label) {
+            let Some(vector) = vector else {
                 report.remaining += 1;
                 continue;
             };
-            match embedder.embed_query(&text) {
-                Ok(vector) => {
-                    let mut props = node.properties.clone();
-                    props.insert(
-                        embedding_property,
-                        serde_json::Value::Array(
-                            vector.into_iter().map(|f| serde_json::json!(f)).collect(),
-                        ),
-                    );
-                    let patch = crate::model::NodePatch {
-                        properties: Some(props),
-                        ..Default::default()
-                    };
-                    self.graph.update_node(node.id, patch)?;
-                    report.embedded += 1;
-                    budget -= 1;
-                }
-                Err(error) => {
-                    tracing::warn!(label, error = %error, "native reindex embed failed (ignored)");
-                    report.remaining += 1;
-                }
-            }
+            props.insert(embedding_property, vector_value(vector));
+            let patch = crate::model::NodePatch {
+                properties: Some(props),
+                ..Default::default()
+            };
+            self.graph.update_node(id, patch)?;
+            report.embedded += 1;
         }
         Ok(report)
     }
@@ -3588,7 +3634,7 @@ impl NativeService {
     ) -> Result<crate::report::SemanticReindexReport, DrevoError> {
         use crate::engine::GraphEngine;
         let mut report = crate::report::SemanticReindexReport::default();
-        let mut budget = batch_size;
+        let mut pending = Vec::new();
         for edge in self.graph.snapshot().all_edges() {
             if edge.kind != rel_type {
                 continue;
@@ -3605,36 +3651,27 @@ impl NativeService {
                 report.skipped += 1;
                 continue;
             };
-            if budget == 0 {
+            if pending.len() >= batch_size || self.embedder.get().is_none() {
                 report.remaining += 1;
                 continue;
             }
-            let Some(embedder) = self.embedder.get() else {
+            pending.push((edge.id, edge.properties.clone(), text));
+        }
+        let Some(embedder) = self.embedder.get() else {
+            return Ok(report);
+        };
+        for (vector, (id, mut props, _)) in embed_pending(embedder.as_ref(), pending, rel_type) {
+            let Some(vector) = vector else {
                 report.remaining += 1;
                 continue;
             };
-            match embedder.embed_query(&text) {
-                Ok(vector) => {
-                    let mut props = edge.properties.clone();
-                    props.insert(
-                        embedding_property,
-                        serde_json::Value::Array(
-                            vector.into_iter().map(|f| serde_json::json!(f)).collect(),
-                        ),
-                    );
-                    let patch = crate::model::EdgePatch {
-                        properties: Some(props),
-                        ..Default::default()
-                    };
-                    self.graph.update_edge(edge.id, patch)?;
-                    report.embedded += 1;
-                    budget -= 1;
-                }
-                Err(error) => {
-                    tracing::warn!(rel_type, error = %error, "native reindex (rel) embed failed (ignored)");
-                    report.remaining += 1;
-                }
-            }
+            props.insert(embedding_property, vector_value(vector));
+            let patch = crate::model::EdgePatch {
+                properties: Some(props),
+                ..Default::default()
+            };
+            self.graph.update_edge(id, patch)?;
+            report.embedded += 1;
         }
         Ok(report)
     }

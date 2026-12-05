@@ -721,3 +721,64 @@ fn an_empty_rerank_model_dir_means_none() {
     let cfg = Config::from_env(getter(HashMap::from([("DREVO_RERANK_MODEL_DIR", "  ")]))).unwrap();
     assert_eq!(cfg.rerank_model_dir, None);
 }
+
+// ── DREVO_EMBEDDINGS_LOCAL_DIR / _BACKEND / _PREFIX (#901) ─────────────────
+
+#[test]
+fn the_local_embedder_is_off_by_default() {
+    let cfg = Config::from_env(getter(HashMap::new())).unwrap();
+    assert_eq!(cfg.embeddings_local_dir, None);
+    assert_eq!(cfg.embeddings_local_prefix, None);
+    assert_eq!(cfg.embeddings_backend, None);
+}
+
+#[test]
+fn the_local_embedder_settings_are_read_from_the_environment() {
+    let cfg = Config::from_env(getter(HashMap::from([
+        (
+            "DREVO_EMBEDDINGS_LOCAL_DIR",
+            " /models/multilingual-e5-small ",
+        ),
+        ("DREVO_EMBEDDINGS_LOCAL_PREFIX", "query: "),
+        ("DREVO_EMBEDDINGS_BACKEND", "Local"),
+    ])))
+    .unwrap();
+    assert_eq!(
+        cfg.embeddings_local_dir.as_deref(),
+        Some(std::path::Path::new("/models/multilingual-e5-small"))
+    );
+    assert_eq!(cfg.embeddings_local_prefix.as_deref(), Some("query: "));
+    assert_eq!(
+        cfg.embeddings_backend,
+        Some(drevo::embeddings::BackendChoice::Local)
+    );
+}
+
+#[test]
+fn empty_local_embedder_settings_mean_none() {
+    let cfg = Config::from_env(getter(HashMap::from([
+        ("DREVO_EMBEDDINGS_LOCAL_DIR", "  "),
+        ("DREVO_EMBEDDINGS_LOCAL_PREFIX", ""),
+        ("DREVO_EMBEDDINGS_BACKEND", " "),
+    ])))
+    .unwrap();
+    assert_eq!(cfg.embeddings_local_dir, None);
+    assert_eq!(cfg.embeddings_local_prefix, None);
+    assert_eq!(cfg.embeddings_backend, None);
+}
+
+#[test]
+fn an_unknown_embeddings_backend_is_refused() {
+    let err = Config::from_env(getter(HashMap::from([(
+        "DREVO_EMBEDDINGS_BACKEND",
+        "ollama",
+    )])))
+    .expect_err("unknown backend");
+    assert!(matches!(err, ConfigError::InvalidEmbeddingsBackend { .. }));
+    let message = err.to_string();
+    assert!(message.contains("`ollama`"), "{message}");
+    assert!(
+        message.contains("upstream") && message.contains("local"),
+        "{message}"
+    );
+}

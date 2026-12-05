@@ -1,13 +1,12 @@
 //! OpenAI-compatible text-embedding endpoint (Phase 19, issues #217 + passthrough).
 //!
 //! drevo is a graph **+ vector store**: it persists `Value::Vector` nodes,
-//! builds an HNSW index, and searches them. It deliberately does not *host* an
-//! embedder - turning text into vectors is the caller's job. That makes a
-//! drevo deployment non-self-contained for RAG: you always need a second
-//! service just to embed text.
+//! builds an HNSW index, and searches them. Turning text into vectors is done
+//! by an embedder: an upstream service reached through the proxy, or a small
+//! model run on CPU inside the server (feature `embeddings-local`).
 //!
-//! This module closes that gap by exposing an OpenAI-shaped endpoint so a
-//! single drevo instance can serve graph, vector search, **and** embeddings:
+//! This module exposes an OpenAI-shaped endpoint so a single drevo instance
+//! can serve graph, vector search, **and** embeddings:
 //!
 //! ```text
 //! POST /v1/embeddings
@@ -49,6 +48,12 @@
 //!   Voyage, Ollama, vLLM, …) and passes the response back. This keeps drevo
 //!   dependency-free by default while making one instance the whole RAG backend
 //!   when enabled.
+//! - The local backend (feature `embeddings-local`) runs a sentence-embedding
+//!   model such as `intfloat/multilingual-e5-small` on CPU, loaded from
+//!   `DREVO_EMBEDDINGS_LOCAL_DIR` at startup; see `crate::embeddings::local`.
+//!   It needs no network and no key. When both it and an upstream are
+//!   configured, `DREVO_EMBEDDINGS_BACKEND` (`upstream` or `local`) says
+//!   which one serves ([`resolve_backend`](crate::embeddings::resolve_backend)).
 //!
 //! # Security - SSRF (OWASP A10)
 //!
@@ -61,6 +66,9 @@
 //! `base_url` key is harmless: it rides along to the operator's configured
 //! upstream, which ignores it; the connection target is unaffected. This is a
 //! configuration-boundary guarantee, locked by tests.
+
+#[cfg(feature = "embeddings-local")]
+pub mod local;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -137,6 +145,87 @@ pub enum EmbeddingsError {
     /// gateway (`502`).
     #[error("embeddings upstream error: {0}")]
     Upstream(String),
+    /// The local embedding model could not be loaded or failed on the input
+    /// (#901) - a server fault (`500`).
+    #[error("local embedding model error: {0}")]
+    Local(String),
+}
+
+/// Which embedder serves a server (#901): the upstream through the proxy, or
+/// the local model on CPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendChoice {
+    /// `DREVO_EMBEDDINGS_UPSTREAM` (or the stored Web-UI setting) through the
+    /// proxy.
+    Upstream,
+    /// The model in `DREVO_EMBEDDINGS_LOCAL_DIR`, run inside the server.
+    Local,
+}
+
+impl BackendChoice {
+    /// The value of `DREVO_EMBEDDINGS_BACKEND`: `upstream` or `local`.
+    ///
+    /// ```
+    /// use drevo::embeddings::BackendChoice;
+    /// assert_eq!(BackendChoice::parse(" Local "), Some(BackendChoice::Local));
+    /// assert_eq!(BackendChoice::parse("ollama"), None);
+    /// ```
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "upstream" => Some(Self::Upstream),
+            "local" => Some(Self::Local),
+            _ => None,
+        }
+    }
+
+    /// The backend's name, as reported by `drevo.semantic.info`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Upstream => "upstream",
+            Self::Local => "local",
+        }
+    }
+}
+
+/// Decide which embedder serves (#901), from the explicit
+/// `DREVO_EMBEDDINGS_BACKEND` (`choice`) and what is configured: a local
+/// model directory, an upstream. `Ok(None)` when neither is configured. With
+/// both configured the choice must be explicit: there is no silent
+/// preference.
+///
+/// # Errors
+///
+/// A message naming the setting to add or fix: both configured and no
+/// choice, or a choice whose backend is not configured.
+pub fn resolve_backend(
+    choice: Option<BackendChoice>,
+    local: bool,
+    upstream: bool,
+) -> Result<Option<BackendChoice>, String> {
+    match (choice, local, upstream) {
+        (None, false, false) => Ok(None),
+        (None, true, false) => Ok(Some(BackendChoice::Local)),
+        (None, false, true) => Ok(Some(BackendChoice::Upstream)),
+        (None, true, true) => Err(
+            "both an embeddings upstream and a local model (DREVO_EMBEDDINGS_LOCAL_DIR) are \
+             configured; set DREVO_EMBEDDINGS_BACKEND to `upstream` or `local` to say which \
+             one serves"
+                .to_string(),
+        ),
+        (Some(BackendChoice::Local), false, _) => Err(
+            "DREVO_EMBEDDINGS_BACKEND is `local`, but DREVO_EMBEDDINGS_LOCAL_DIR names no \
+             model directory"
+                .to_string(),
+        ),
+        (Some(BackendChoice::Upstream), _, false) => Err(
+            "DREVO_EMBEDDINGS_BACKEND is `upstream`, but no upstream is configured: set \
+             DREVO_EMBEDDINGS_UPSTREAM or configure one in the Web UI"
+                .to_string(),
+        ),
+        (Some(choice), _, _) => Ok(Some(choice)),
+    }
 }
 
 /// Server-side configuration for the embeddings upstream.
@@ -466,6 +555,9 @@ pub enum EmbeddingBackend {
     /// Forward requests to a configured OpenAI-compatible upstream.
     #[cfg(feature = "embeddings-proxy")]
     Proxy(ProxyBackend),
+    /// Embed with the model run inside the server (#901).
+    #[cfg(feature = "embeddings-local")]
+    Local(std::sync::Arc<local::LocalEmbedder>),
 }
 
 impl EmbeddingBackend {
@@ -481,8 +573,42 @@ impl EmbeddingBackend {
         match *self {
             #[cfg(feature = "embeddings-proxy")]
             Self::Proxy(ref p) => p.embed(req).await,
+            #[cfg(feature = "embeddings-local")]
+            Self::Local(ref model) => embed_locally(std::sync::Arc::clone(model), req).await,
         }
     }
+}
+
+/// Answer `req` with the model run inside the server (#901), in the shape of
+/// an OpenAI embeddings response. The request's `model` and other fields are
+/// ignored: the operator picked the model, a request cannot. The forward
+/// passes run on the blocking pool, off the async workers.
+#[cfg(feature = "embeddings-local")]
+async fn embed_locally(
+    model: std::sync::Arc<local::LocalEmbedder>,
+    req: &EmbeddingsRequest,
+) -> Result<Value, EmbeddingsError> {
+    let texts = req.input.texts();
+    let name = model.model().unwrap_or_default();
+    let vectors = tokio::task::spawn_blocking(move || {
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        model.embed_batch(&refs)
+    })
+    .await
+    .map_err(|e| EmbeddingsError::Local(e.to_string()))??;
+    let data: Vec<Value> = vectors
+        .into_iter()
+        .enumerate()
+        .map(|(index, embedding)| {
+            serde_json::json!({"object": "embedding", "index": index, "embedding": embedding})
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "object": "list",
+        "data": data,
+        "model": name,
+        "usage": {"prompt_tokens": 0, "total_tokens": 0},
+    }))
 }
 
 /// Proxy backend: forwards each request to a configured upstream and passes the
@@ -636,6 +762,27 @@ pub trait TextEmbedder: Send + Sync {
     /// Returns an [`EmbeddingsError`] when the upstream call fails or its
     /// response does not carry a usable numeric embedding.
     fn embed_query(&self, text: &str) -> Result<Vec<f32>, EmbeddingsError>;
+
+    /// Embed several texts, one vector each in order. A reindex sends its
+    /// texts in batches through this; the default embeds them one by one.
+    ///
+    /// # Errors
+    ///
+    /// The first [`EmbeddingsError`] of a text.
+    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbeddingsError> {
+        texts.iter().map(|text| self.embed_query(text)).collect()
+    }
+
+    /// Which kind of embedder this is, as `drevo.semantic.info` reports it:
+    /// `"upstream"` by default, `"local"` for a model run inside the server.
+    fn backend(&self) -> &'static str {
+        BackendChoice::Upstream.as_str()
+    }
+
+    /// The vector dimension, when known without embedding anything.
+    fn dimension(&self) -> Option<usize> {
+        None
+    }
 
     /// The configured model id this embedder serves, if known (#267 capability
     /// introspection). `None` by default; a concrete backend overrides it.
@@ -1090,5 +1237,79 @@ mod tests {
         assert_eq!(body["input"], json!(["hi"]));
         assert_eq!(body["input_type"], json!("document"));
         assert_eq!(body["dimensions"], json!(512));
+    }
+}
+
+#[cfg(test)]
+mod backend_choice_tests {
+    use super::*;
+
+    #[test]
+    fn the_backend_setting_is_upstream_or_local() {
+        assert_eq!(
+            BackendChoice::parse("upstream"),
+            Some(BackendChoice::Upstream)
+        );
+        assert_eq!(BackendChoice::parse("LOCAL"), Some(BackendChoice::Local));
+        assert_eq!(BackendChoice::parse(" local\n"), Some(BackendChoice::Local));
+        assert_eq!(BackendChoice::parse(""), None);
+        assert_eq!(BackendChoice::parse("ollama"), None);
+    }
+
+    #[test]
+    fn nothing_configured_means_no_embedder() {
+        assert_eq!(resolve_backend(None, false, false), Ok(None));
+    }
+
+    #[test]
+    fn one_configured_backend_serves_without_a_choice() {
+        assert_eq!(
+            resolve_backend(None, true, false),
+            Ok(Some(BackendChoice::Local))
+        );
+        assert_eq!(
+            resolve_backend(None, false, true),
+            Ok(Some(BackendChoice::Upstream))
+        );
+    }
+
+    #[test]
+    fn both_configured_need_an_explicit_choice() {
+        let message = resolve_backend(None, true, true).unwrap_err();
+        assert!(message.contains("DREVO_EMBEDDINGS_BACKEND"), "{message}");
+        assert_eq!(
+            resolve_backend(Some(BackendChoice::Local), true, true),
+            Ok(Some(BackendChoice::Local))
+        );
+        assert_eq!(
+            resolve_backend(Some(BackendChoice::Upstream), true, true),
+            Ok(Some(BackendChoice::Upstream))
+        );
+    }
+
+    #[test]
+    fn a_choice_needs_its_backend_configured() {
+        let local = resolve_backend(Some(BackendChoice::Local), false, true).unwrap_err();
+        assert!(local.contains("DREVO_EMBEDDINGS_LOCAL_DIR"), "{local}");
+        let upstream = resolve_backend(Some(BackendChoice::Upstream), true, false).unwrap_err();
+        assert!(upstream.contains("DREVO_EMBEDDINGS_UPSTREAM"), "{upstream}");
+    }
+
+    struct Fixed;
+
+    impl TextEmbedder for Fixed {
+        fn embed_query(&self, text: &str) -> Result<Vec<f32>, EmbeddingsError> {
+            Ok(vec![text.len() as f32])
+        }
+    }
+
+    #[test]
+    fn the_default_batch_embeds_each_text_and_reports_upstream() {
+        assert_eq!(
+            Fixed.embed_batch(&["a", "abc"]).unwrap(),
+            vec![vec![1.0], vec![3.0]]
+        );
+        assert_eq!(Fixed.backend(), "upstream");
+        assert_eq!(Fixed.dimension(), None);
     }
 }
