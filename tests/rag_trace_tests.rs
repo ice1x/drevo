@@ -389,6 +389,7 @@ fn the_config_holds_no_secrets() {
             "relTypes",
             "rrfK",
             "scope",
+            "scopeDecider",
             "source",
             "textProperties",
             "tokenBudget",

@@ -32,6 +32,9 @@ pub mod hybrid;
 /// Lexical analyser - turns a Cypher source string into a stream of
 /// [`lexer::Token`]s for the parser.
 pub mod lexer;
+/// A small logistic regression shared by the learned entity pair score and
+/// the learned scope decider of the graph-RAG pipeline.
+pub(crate) mod logistic;
 /// The config map of `drevo.pagerank` and `drevo.pagerank.personalized`.
 pub mod pagerank_config;
 /// Recursive-descent + Pratt parser that turns a `Cypher` source string

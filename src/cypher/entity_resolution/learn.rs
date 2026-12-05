@@ -21,13 +21,6 @@ pub(crate) const FEATURES: [&str; FEATURE_COUNT] = [
     "initials_conflict",
 ];
 
-/// Gradient steps of one fit.
-const STEPS: usize = 4000;
-/// The size of one step.
-const LEARNING_RATE: f64 = 0.5;
-/// How strongly large coefficients are discouraged.
-const L2: f64 = 0.001;
-
 /// The features of one pair, each in `[0, 1]`.
 pub(crate) type Features = [f64; FEATURE_COUNT];
 
@@ -124,58 +117,27 @@ impl Model {
 
 /// Fit a model to `examples` by gradient descent on the log-loss, with the
 /// two kinds of example weighing the same in total however many there are of
-/// each. `tick` runs before every step and stops the fit when it fails (a
-/// statement's time limit).
+/// each ([`crate::cypher::logistic::fit`]). `tick` runs before every step and
+/// stops the fit when it fails (a statement's time limit).
 ///
 /// # Errors
 ///
 /// What `tick` returned.
 pub(crate) fn fit<E>(
     examples: &[Example],
-    mut tick: impl FnMut() -> Result<(), E>,
+    tick: impl FnMut() -> Result<(), E>,
 ) -> Result<Model, E> {
-    let mut sorted: Vec<Example> = examples.to_vec();
-    sorted.sort_by(|a, b| {
-        a.1.cmp(&b.1).then_with(|| {
-            a.0.iter()
-                .zip(&b.0)
-                .map(|(x, y)| x.total_cmp(y))
-                .find(|o| o.is_ne())
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-    });
-    let positives = sorted.iter().filter(|(_, same)| *same).count();
-    let negatives = sorted.len() - positives;
-    // Each kind of example weighs one half in total.
-    let weight = |same: bool| {
-        let of_kind = if same { positives } else { negatives };
-        if of_kind == 0 {
-            0.0
-        } else {
-            0.5 / of_kind as f64
-        }
-    };
-    let mut model = Model {
-        intercept: 0.0,
-        coefficients: [0.0; FEATURE_COUNT],
-    };
-    for _ in 0..STEPS {
-        tick()?;
-        let mut slope_intercept = 0.0;
-        let mut slope = [0.0; FEATURE_COUNT];
-        for (x, same) in &sorted {
-            let error = (model.probability(x) - if *same { 1.0 } else { 0.0 }) * weight(*same);
-            slope_intercept += error;
-            for (s, v) in slope.iter_mut().zip(x) {
-                *s += error * v;
-            }
-        }
-        model.intercept -= LEARNING_RATE * slope_intercept;
-        for (w, s) in model.coefficients.iter_mut().zip(slope) {
-            *w -= LEARNING_RATE * (s + L2 * *w);
-        }
-    }
-    Ok(model)
+    let examples: Vec<crate::cypher::logistic::Example> = examples
+        .iter()
+        .map(|(x, same)| (x.to_vec(), *same))
+        .collect();
+    let fitted = crate::cypher::logistic::fit(&examples, FEATURE_COUNT, tick)?;
+    let mut coefficients = [0.0; FEATURE_COUNT];
+    coefficients.copy_from_slice(&fitted.coefficients);
+    Ok(Model {
+        intercept: fitted.intercept,
+        coefficients,
+    })
 }
 
 #[cfg(test)]
