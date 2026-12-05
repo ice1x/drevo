@@ -936,7 +936,7 @@ built in (see [Triggers](#triggers)); there is no support for user-defined, othe
 | `drevo.graph.expand(seeds[, config])` | `node, distance, via, truncated` | The seeds and every node within `hops` of them, each once at its shortest distance with the relationship that reached it, in a fixed order - see [Graph expansion](#graph-expansion) |
 | `drevo.rag.retrieve(query[, config])` | `node, seedScore, distance, pprScore, rank, via, truncated` | The nodes that answer a question, best first: hybrid-search seeds, then their neighbourhood ranked by Personalized PageRank, distance or walk order - see [Graph-RAG retrieval](#graph-rag-retrieval) |
 | `drevo.rag.context(query[, config])` | `text, tokens, format, nodeIds, relIds, truncated, mode, traceId` | The same nodes and the relationships between them written as LLM-ready text (markdown, triples or JSON) within a token budget - see [Graph-RAG retrieval](#graph-rag-retrieval) |
-| `drevo.entity.candidates(label[, config])`, `drevo.entity.merge(keepId, dropIds[, config])`, `drevo.entity.aliases(name)`, `drevo.entity.reject(a, b)` | `a, b, nameScore, vectorScore, score, reasons`; `kept, merged, relationshipsMoved, propertiesMerged`; `entity, aliases`; `a, b, created` | Pairs of nodes that probably name the same thing, with the reasons; folding dropped nodes into a kept one that remembers their names; the nodes known under a name; recording that two nodes are not the same thing, so the pair is not offered again - see [Entity resolution](#entity-resolution) |
+| `drevo.entity.candidates(label[, config])`, `drevo.entity.merge(keepId, dropIds[, config])`, `drevo.entity.aliases(name)`, `drevo.entity.reject(a, b)`, `drevo.entity.fit(label[, config])` | `a, b, nameScore, vectorScore, score, reasons`; `kept, merged, relationshipsMoved, propertiesMerged`; `entity, aliases`; `a, b, created`; `positives, negatives, accuracy, features, coefficients, intercept` | Pairs of nodes that probably name the same thing, with the reasons; folding dropped nodes into a kept one that remembers their names; the nodes known under a name; recording that two nodes are not the same thing, so the pair is not offered again; fitting a pair score to the merged and rejected pairs - see [Entity resolution](#entity-resolution) |
 | `drevo.rag.traces(session, limit)` | `trace` | The newest context traces of a session (`null`: of every session) - see [Context traces](#context-traces) |
 | `drevo.rag.explain(traceId)` | `node, status, rank, distance, seedScore, pprScore, tokens, reason` | What one context was made of: the nodes written and the nodes left out, by rank |
 | `drevo.rag.replay(traceId)` | `text, tokens, changed` | A traced context re-run on the graph as it is now, and whether its text changed; records nothing |
@@ -3578,6 +3578,9 @@ YIELD kept, merged, relationshipsMoved, propertiesMerged
 CALL drevo.entity.aliases(name) YIELD entity, aliases
 
 CALL drevo.entity.reject(a, b) YIELD a, b, created
+
+CALL drevo.entity.fit(label[, config])
+YIELD positives, negatives, accuracy, features, coefficients, intercept
 ```
 
 Names are compared in a normalised form: lower case, Latin letters without
@@ -3632,8 +3635,9 @@ characters, so a reviewer sees why a pair was offered.
 | `nameProperty` | `'name'` | the property holding a node's name; nodes without a string there are skipped |
 | `typeProperty` | `'type'` | pairs whose values here differ are never candidates (two missing values are equal) |
 | `embeddingProperty` | `null` | the property holding a node's embedding; `null` compares names only |
-| `threshold` | `0.9` | the `score` a pair needs, inclusive |
-| `nameWeight` / `vectorWeight` | `0.5` / `0.5` | how much each score counts; not both `0` |
+| `scorer` | `'weights'` | how `score` is computed: `'weights'` - the weighted mean above; `'learned'` - the probability of the model `drevo.entity.fit` stored for the label, see [A learned pair score](#a-learned-pair-score) |
+| `threshold` | `0.9`, `0.5` with `scorer: 'learned'` | the `score` a pair needs, inclusive |
+| `nameWeight` / `vectorWeight` | `0.5` / `0.5` | how much each score counts; not both `0`; only with `scorer: 'weights'` |
 | `blocking` | `'prefix3'` | which pairs are compared at all: `'prefix3'` - names whose first three characters agree once initials are left out; `'token'` - names sharing a word of three or more characters; `'none'` - every pair |
 | `maxPairs` | `100000` | the most pairs compared; more fails with an error suggesting blocking |
 | `normalise` | `true` | `false` compares the names as they are written |
@@ -3739,6 +3743,77 @@ direction, and deleting it brings the pair back. Writing it needs the
 privilege to create relationships of that type, and a READ session may not
 call the procedure.
 
+#### A learned pair score
+
+The weights and the threshold of `drevo.entity.candidates` are the same for
+every graph. In one graph the same person is often written "first name,
+surname" and "surname, first name", which the letter-by-letter score finds
+unlike; in another, relatives share a surname and differ by one initial,
+which it finds alike. `drevo.entity.fit(label[, config])` learns which kind
+of difference matters in this graph from the pairs already reviewed there:
+
+- the same thing: every `:Alias` that `drevo.entity.merge` left, paired
+  with the node it names;
+- not the same thing: every `NOT_SAME_AS` between two nodes of the label,
+  once per pair.
+
+It fits a logistic regression over five features of the two compared
+names, each between 0 and 1, and stores it on an
+`(:EntityModel {label, features, coefficients, intercept, positives,
+negatives, accuracy, fitted_at})` node, one per label; a second fit updates
+that node.
+
+| Feature | What it measures |
+|---|---|
+| `name_score` | the `nameScore` of the candidates, which allows for initials |
+| `jaro_winkler` | the Jaro-Winkler similarity of the names as written |
+| `shared_tokens` | the share of the shorter name's words of three or more characters the other name has too, in any order |
+| `length_ratio` | the shorter name's length over the longer one's |
+| `initials_conflict` | `1` when both names have initials and they differ («а с пушкин», «в л пушкин»), else `0` |
+
+```text
+CALL drevo.entity.fit('Entity')
+YIELD positives, negatives, accuracy, features, coefficients, intercept
+RETURN positives, negatives, accuracy, coefficients
+```
+
+returns the number of examples of each kind, the share of them the model
+puts on the right side of one half, and what each feature adds to the
+log-odds of a pair (in the order of `features`). The fit is deterministic:
+the same reviewed pairs give the same numbers, in any order. The two kinds
+weigh the same however many there are of each.
+
+Then ask for candidates with `scorer: 'learned'`:
+
+```text
+CALL drevo.entity.candidates('Entity', {blocking: 'token', scorer: 'learned'})
+YIELD a, b, nameScore, score, reasons
+RETURN a.name, b.name, score, reasons
+```
+
+`score` is the model's probability that the pair is the same thing, and the
+default `threshold` is `0.5`. `reasons` lists every feature with what it
+added to the log-odds as `feature:move` with a sign and two decimals, the
+largest move first, then the shared words. `nameScore` is still the name score; `vectorScore`
+is still the cosine when `embeddingProperty` is set, but the model does not
+read it. Rejected pairs stay out. Without a stored model the call fails with
+a message naming `drevo.entity.fit`; a model of other features (fitted by an
+earlier version) has to be fitted again. The default `scorer: 'weights'`
+does not read the model.
+
+The model only knows the kinds of pairs the graph's reviewers have seen:
+fit it again after a round of review. With fewer than `minExamples` pairs
+of either kind the fit fails, naming how many of each it found, and stores
+nothing.
+
+| Config key | Default | Meaning |
+|---|---|---|
+| `nameProperty` | `'name'` | the property holding a node's name |
+| `normalise` | `true` | `false` compares the names as they are written |
+| `minExamples` | `5` | the pairs of each kind a fit needs |
+
+Fitting writes the `:EntityModel` node, so a READ session may not call it.
+
 #### Aliases
 
 `drevo.entity.aliases(name)` returns the nodes known under `name`, compared
@@ -3759,8 +3834,9 @@ returns «Пушкин» with `['Pushkin']`. A `name` that is not a string is an
 error.
 
 The workflow is `candidates`, then a review by a person or an agent, then
-`merge` for a pair that is one thing and `reject` for a pair that is not.
-`rememberEntity` can also resolve a new mention against known
+`merge` for a pair that is one thing and `reject` for a pair that is not;
+after a round of review `fit` turns those decisions into the graph's own
+pair score. `rememberEntity` can also resolve a new mention against known
 entities as it writes - see `resolve` under
 [Long-term memory](#long-term-memory-entities-and-facts-over-time).
 #### Context traces

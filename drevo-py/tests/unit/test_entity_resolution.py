@@ -1,7 +1,8 @@
 """Unit tests for entity resolution from Python: `drevo.entity.candidates`,
-`drevo.entity.merge`, `drevo.entity.aliases`, `drevo.entity.reject`, the
-`resolve` option of `drevo.memory.rememberEntity` and
-`drevo.entity.normalise`, through the Cypher API.
+`drevo.entity.merge`, `drevo.entity.aliases`, `drevo.entity.reject`,
+`drevo.entity.fit` with the learned scorer, the `resolve` option of
+`drevo.memory.rememberEntity` and `drevo.entity.normalise`, through the
+Cypher API.
 
 The fixture is a CBT journal's people: a therapist written down once in full
 and once with initials, and a client named by faker.
@@ -133,6 +134,59 @@ def test_merge_of_a_rejected_pair_needs_force(
     [row] = drevo_db.execute(_MERGE, {**merge, "config": {"force": True}}).rows
     assert row["merged"] == 1
     assert drevo_db.execute("MATCH ()-[r:NOT_SAME_AS]->() RETURN count(r) AS n").rows == [{"n": 0}]
+
+
+_FIT = (
+    "CALL drevo.entity.fit('Entity', $config) "
+    "YIELD positives, negatives, accuracy, features, coefficients, intercept "
+    "RETURN positives, negatives, accuracy, features, coefficients, intercept"
+)
+
+
+def _reviewed_clients(db: drevo.Drevo, fake: Faker, pairs: int) -> None:
+    """`pairs` clients each recorded once as "first last" and once as "last
+    first" and merged, and `pairs` relatives told apart by their initials."""
+    for _ in range(pairs):
+        first, last = fake.unique.first_name(), fake.unique.last_name()
+        _remember(db, f"{first} {last}")
+        _remember(db, f"{last} {first}")
+        db.execute(
+            _MERGE, {"keep": f"{first} {last}", "drops": [f"{last} {first}"], "config": None}
+        )
+        family = fake.unique.last_name()
+        _remember(db, f"A. B. {family}")
+        _remember(db, f"C. D. {family}")
+        db.execute(_REJECT, {"a": f"A. B. {family}", "b": f"C. D. {family}"})
+
+
+def test_fit_learns_from_merged_and_rejected_pairs(drevo_db: drevo.Drevo, fake: Faker) -> None:
+    _reviewed_clients(drevo_db, fake, 5)
+    [row] = drevo_db.execute(_FIT, {"config": None}).rows
+    assert (row["positives"], row["negatives"]) == (5, 5)
+    assert row["accuracy"] == 1.0
+    assert row["features"][-1] == "initials_conflict"
+    assert len(row["coefficients"]) == len(row["features"])
+    assert all(isinstance(c, float) for c in row["coefficients"])
+    # The same reviewed pairs give the same model.
+    assert drevo_db.execute(_FIT, {"config": None}).rows == [row]
+
+
+def test_the_learned_scorer_offers_swapped_names(drevo_db: drevo.Drevo, fake: Faker) -> None:
+    _reviewed_clients(drevo_db, fake, 5)
+    drevo_db.execute(_FIT, {"config": None})
+    first, last = fake.unique.first_name(), fake.unique.last_name()
+    _remember(drevo_db, f"{first} {last}")
+    _remember(drevo_db, f"{last} {first}")
+    wanted = frozenset((f"{first} {last}", f"{last} {first}"))
+    learned = drevo_db.execute(
+        _CANDIDATES, {"config": {"blocking": "token", "scorer": "learned"}}
+    ).rows
+    assert wanted in {frozenset((r["a"], r["b"])) for r in learned}, learned
+
+
+def test_the_learned_scorer_without_a_model_names_fit(drevo_db: drevo.Drevo) -> None:
+    with pytest.raises(drevo.CypherError, match=r"call drevo\.entity\.fit\('Entity'\) first"):
+        drevo_db.execute(_CANDIDATES, {"config": {"scorer": "learned"}})
 
 
 def test_remember_with_resolve_alias_reuses_the_kept_node(

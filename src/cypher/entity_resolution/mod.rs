@@ -8,6 +8,8 @@
 //!   embeddings, and the reasons a reviewer reads.
 //! - [`merge`] plans folding dropped nodes into a kept one: relationships
 //!   re-attached without duplicates, properties combined, aliases recorded.
+//! - [`learn`] fits a pair score to the pairs a reviewer merged and
+//!   rejected: a logistic regression over a few features of two names.
 //! - [`config`] parses the config maps of `drevo.entity.candidates`,
 //!   `drevo.entity.merge` and the resolution keys of
 //!   `drevo.memory.rememberEntity`.
@@ -17,6 +19,7 @@
 
 pub(crate) mod blocking;
 pub(crate) mod config;
+pub(crate) mod learn;
 pub(crate) mod merge;
 pub(crate) mod normalise;
 pub(crate) mod score;

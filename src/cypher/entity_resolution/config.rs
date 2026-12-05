@@ -13,7 +13,10 @@ use crate::cypher::provenance::describe;
 
 /// The keys a `drevo.entity.candidates` config accepts, as listed in errors.
 pub(crate) const CANDIDATES_KEYS: &str = "nameProperty, typeProperty, embeddingProperty, \
-     threshold, nameWeight, vectorWeight, blocking, maxPairs, normalise";
+     threshold, nameWeight, vectorWeight, blocking, maxPairs, normalise, scorer";
+
+/// The keys a `drevo.entity.fit` config accepts, as listed in errors.
+pub(crate) const FIT_KEYS: &str = "nameProperty, normalise, minExamples";
 
 /// The keys a `drevo.entity.merge` config accepts, as listed in errors.
 pub(crate) const MERGE_KEYS: &str = "strategy, force, nameProperty, typeProperty";
@@ -26,6 +29,22 @@ pub(crate) const DEFAULT_THRESHOLD: f64 = 0.9;
 
 /// The most pairs compared by default.
 pub(crate) const DEFAULT_MAX_PAIRS: u64 = 100_000;
+
+/// The probability a pair needs by default under the learned scorer.
+pub(crate) const DEFAULT_LEARNED_THRESHOLD: f64 = 0.5;
+
+/// The examples of each kind a fit needs by default.
+pub(crate) const DEFAULT_MIN_EXAMPLES: u64 = 5;
+
+/// How `drevo.entity.candidates` scores a pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Scorer {
+    /// The weighted mean of the name and vector scores.
+    #[default]
+    Weights,
+    /// The probability of the model `drevo.entity.fit` stored for the label.
+    Learned,
+}
 
 /// The parsed `drevo.entity.candidates` config.
 #[derive(Debug, Clone, PartialEq)]
@@ -47,6 +66,8 @@ pub(crate) struct CandidatesConfig {
     pub(crate) max_pairs: u64,
     /// Whether names are compared in normalised form.
     pub(crate) normalise: bool,
+    /// How a pair is scored.
+    pub(crate) scorer: Scorer,
 }
 
 impl Default for CandidatesConfig {
@@ -60,6 +81,7 @@ impl Default for CandidatesConfig {
             blocking: Blocking::Prefix3,
             max_pairs: DEFAULT_MAX_PAIRS,
             normalise: true,
+            scorer: Scorer::Weights,
         }
     }
 }
@@ -70,17 +92,38 @@ impl CandidatesConfig {
     /// # Errors
     ///
     /// A message naming the offending key when the value is not a map, a key
-    /// is unknown, a value has the wrong type or range, or both weights are 0.
+    /// is unknown, a value has the wrong type or range, both weights are 0,
+    /// or a weight is given to the learned scorer.
     pub(crate) fn from_value(value: &Value) -> Result<Self, String> {
         let mut config = Self::default();
+        let mut threshold = None;
+        let mut weighted = false;
         for (key, v) in entries(value)? {
             match key {
                 "nameProperty" => config.name_property = string(key, v)?,
                 "typeProperty" => config.type_property = string(key, v)?,
                 "embeddingProperty" => config.embedding_property = Some(string(key, v)?),
-                "threshold" => config.threshold = unit(key, v)?,
-                "nameWeight" => config.weights.name = weight(key, v)?,
-                "vectorWeight" => config.weights.vector = weight(key, v)?,
+                "threshold" => threshold = Some(unit(key, v)?),
+                "nameWeight" => {
+                    config.weights.name = weight(key, v)?;
+                    weighted = true;
+                }
+                "vectorWeight" => {
+                    config.weights.vector = weight(key, v)?;
+                    weighted = true;
+                }
+                "scorer" => {
+                    config.scorer = match v {
+                        Value::String(s) if s == "weights" => Scorer::Weights,
+                        Value::String(s) if s == "learned" => Scorer::Learned,
+                        other => {
+                            return Err(format!(
+                                "scorer must be 'weights' or 'learned', got {}",
+                                describe(other)
+                            ))
+                        }
+                    }
+                }
                 "blocking" => {
                     config.blocking = match v {
                         Value::String(s) if s == "prefix3" => Blocking::Prefix3,
@@ -113,8 +156,71 @@ impl CandidatesConfig {
                 }
             }
         }
+        if config.scorer == Scorer::Learned && weighted {
+            return Err(
+                "nameWeight and vectorWeight belong to scorer 'weights'; the learned \
+                        scorer has its own coefficients"
+                    .into(),
+            );
+        }
         if config.weights.name == 0.0 && config.weights.vector == 0.0 {
             return Err("nameWeight and vectorWeight cannot both be 0".into());
+        }
+        config.threshold = threshold.unwrap_or(match config.scorer {
+            Scorer::Weights => DEFAULT_THRESHOLD,
+            Scorer::Learned => DEFAULT_LEARNED_THRESHOLD,
+        });
+        Ok(config)
+    }
+}
+
+/// The parsed `drevo.entity.fit` config.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FitConfig {
+    /// The property holding a node's name.
+    pub(crate) name_property: String,
+    /// Whether names are compared in normalised form.
+    pub(crate) normalise: bool,
+    /// The examples of each kind a fit needs.
+    pub(crate) min_examples: u64,
+}
+
+impl Default for FitConfig {
+    fn default() -> Self {
+        Self {
+            name_property: "name".into(),
+            normalise: true,
+            min_examples: DEFAULT_MIN_EXAMPLES,
+        }
+    }
+}
+
+impl FitConfig {
+    /// Parse a `drevo.entity.fit` config.
+    ///
+    /// # Errors
+    ///
+    /// A message naming the offending key when the value is not a map, a key
+    /// is unknown or a value has the wrong type or range.
+    pub(crate) fn from_value(value: &Value) -> Result<Self, String> {
+        let mut config = Self::default();
+        for (key, v) in entries(value)? {
+            match key {
+                "nameProperty" => config.name_property = string(key, v)?,
+                "normalise" => config.normalise = boolean(key, v)?,
+                "minExamples" => {
+                    config.min_examples = match v {
+                        Value::Integer(n) if *n >= 1 => n.unsigned_abs(),
+                        other => {
+                            return Err(format!(
+                                "minExamples must be an integer ≥ 1, got {}",
+                                describe(other)
+                            ))
+                        }
+                    }
+                }
+                other => return Err(format!("unknown config key `{other}`; expected {FIT_KEYS}")),
+            }
         }
         Ok(config)
     }
@@ -446,12 +552,73 @@ mod tests {
                 blocking: Blocking::Token,
                 max_pairs: 10,
                 normalise: false,
+                scorer: Scorer::Weights,
             }
         );
         let none = CandidatesConfig::from_value(&map(&[("blocking", s("none"))])).unwrap();
         assert_eq!(none.blocking, Blocking::None);
         let one = CandidatesConfig::from_value(&map(&[("threshold", Value::Integer(1))])).unwrap();
         assert_eq!(one.threshold, 1.0);
+    }
+
+    #[test]
+    fn the_learned_scorer_has_its_own_default_threshold() {
+        let learned = CandidatesConfig::from_value(&map(&[("scorer", s("learned"))])).unwrap();
+        assert_eq!(learned.scorer, Scorer::Learned);
+        assert_eq!(learned.threshold, DEFAULT_LEARNED_THRESHOLD);
+        let set = CandidatesConfig::from_value(&map(&[
+            ("scorer", s("learned")),
+            ("threshold", Value::Float(0.8)),
+        ]))
+        .unwrap();
+        assert_eq!(set.threshold, 0.8);
+        let weights = CandidatesConfig::from_value(&map(&[("scorer", s("weights"))])).unwrap();
+        assert_eq!(weights, CandidatesConfig::default());
+    }
+
+    #[test]
+    fn the_learned_scorer_takes_no_weights() {
+        for key in ["nameWeight", "vectorWeight"] {
+            assert_eq!(
+                candidates_err(&[("scorer", s("learned")), (key, Value::Float(0.7))]),
+                "nameWeight and vectorWeight belong to scorer 'weights'; the learned scorer \
+                 has its own coefficients"
+            );
+        }
+        assert_eq!(
+            candidates_err(&[("scorer", s("neural"))]),
+            "scorer must be 'weights' or 'learned', got 'neural'"
+        );
+    }
+
+    #[test]
+    fn fit_config_is_read_and_checked() {
+        assert_eq!(
+            FitConfig::from_value(&Value::Null).unwrap(),
+            FitConfig::default()
+        );
+        assert_eq!(
+            FitConfig::from_value(&map(&[
+                ("nameProperty", s("title")),
+                ("normalise", Value::Bool(false)),
+                ("minExamples", Value::Integer(2)),
+            ]))
+            .unwrap(),
+            FitConfig {
+                name_property: "title".into(),
+                normalise: false,
+                min_examples: 2,
+            }
+        );
+        let err = |entries: &[(&str, Value)]| FitConfig::from_value(&map(entries)).unwrap_err();
+        assert_eq!(
+            err(&[("minExamples", Value::Integer(0))]),
+            "minExamples must be an integer ≥ 1, got 0"
+        );
+        assert_eq!(
+            err(&[("threshold", Value::Float(0.5))]),
+            format!("unknown config key `threshold`; expected {FIT_KEYS}")
+        );
     }
 
     #[test]
