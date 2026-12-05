@@ -47,6 +47,7 @@ mod louvain;
 mod pagerank;
 mod ricci;
 mod scc;
+mod similarity;
 mod stable_matching;
 mod triangles;
 mod wcc;
@@ -57,6 +58,10 @@ pub use louvain::{louvain, LouvainConfig, LouvainResult};
 pub use pagerank::{pagerank, pagerank_parallel, PageRankConfig, PageRankResult, Personalization};
 pub use ricci::{ricci_curvature, RicciConfig, RicciEdge, RicciResult};
 pub use scc::{scc, SccResult};
+pub use similarity::{
+    link_candidates, link_score, node_similarity, similarity, LinkMetric, Neighbours,
+    SimilarityMetric,
+};
 pub use stable_matching::{stable_matching, Preferences};
 pub use triangles::{triangles, TriangleResult};
 pub use wcc::{wcc, WccResult};

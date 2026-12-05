@@ -345,6 +345,12 @@ harness = false
 name = "reachable_bench"
 harness = false
 
+# `drevo.similarity.neighbours` / `drevo.linkprediction.*` latency on a
+# languages graph of 1 000 nodes and about 2 400 relationships (issue #906).
+[[bench]]
+name = "node_similarity_bench"
+harness = false
+
 # `drevo.spatial.nearest` latency: snapping points to the nearest of 243k
 # junctions and to stops, through a point index, on a synthetic city the size
 # of Sofia's OpenStreetMap road graph. Custom `main`; no external data.

@@ -930,6 +930,8 @@ built in (see [Triggers](#triggers)); there is no support for user-defined, othe
 | `drevo.betweenness()` | `node, score` | Betweenness centrality (Brandes' algorithm) over the directed, unweighted graph; each node's `score` is the number of shortest paths through it, rows most-central first (RFC #307 Phase 8) |
 | `drevo.closeness()` | `node, score` | Harmonic closeness centrality over the directed, unweighted graph; `score` is `Σ 1/d` over all nodes reachable along edge direction (stays finite when disconnected), rows most-central first (RFC #307 Phase 8) |
 | `drevo.ricciCurvature()` | `from, to, curvature` | Ollivier-Ricci curvature of every undirected edge over the unweighted projection (edge direction and weight ignored): `curvature ≤ 1` is negative on bridge-like edges between communities (good cut candidates) and positive inside dense clusters; each edge returned once with `from` the smaller-id endpoint, ascending by `(from, to)` (issue #526) |
+| `drevo.similarity.neighbours([config])` | `node1, node2, similarity` | For each node, the nodes most alike it by their neighbours (Jaccard, overlap or cosine), best first - see [Node similarity and link prediction](#node-similarity-and-link-prediction) |
+| `drevo.linkprediction.score(a, b[, config])`, `drevo.linkprediction.top([config])` | `score`; `node1, node2, score` | How likely a relationship between two nodes is by their neighbours (common neighbours, Adamic-Adar, resource allocation, preferential attachment, total neighbours); the best-scoring pairs not yet linked - see [Node similarity and link prediction](#node-similarity-and-link-prediction) |
 | `drevo.stableMatching(proposerLabel, acceptorLabel, relType, rankProperty)` | `proposer, acceptor, proposerRank, acceptorRank` | Gale-Shapley stable matching between two sides that rank each other with `relType` edges (lower `rankProperty` = preferred); proposer-optimal, only mutually-ranked pairs match, one row per matched pair (issue #541) |
 | `drevo.path.weighted(start, end, options)` | `path, cost` | The lowest-cost path from `start` to `end` over a numeric relationship property, chosen relationship types and direction, by A* or bidirectional Dijkstra - see [Weighted paths](#weighted-paths) |
 | `drevo.search.hybrid(query, label, embeddingProperty, k[, config])`, `drevo.search.hybridRelationships(query, type, …)` | `node` or `rel`, `score`, `ftsRank`, `vectorRank`, `mode` | BM25 and embedding similarity fused with Reciprocal Rank Fusion, best first - see [Hybrid search](#hybrid-search-780) |
@@ -948,6 +950,90 @@ built in (see [Triggers](#triggers)); there is no support for user-defined, othe
 | `drevo.indexes.secondary()`, `drevo.indexes.setSecondary(enabled)` | `enabled` | Report, or turn off / on, the database's property, value-cache and full-text indexes - see [Secondary indexes](#secondary-indexes) |
 | `apoc.trigger.install(db, name, statement, selector[, config])` and the other `apoc.trigger.*` | `name, query, selector, params, installed, paused` | Install, list, stop, start and drop triggers - see [Triggers](#triggers) |
 | `drevo.sequence.create(name[, {start, step}])`, `drevo.sequence.drop(name)`, `drevo.sequence.list()` | `name, start, step, current` | Create, drop and list sequences; draw values with `drevo.sequence.next(name)` - see [Sequences](#sequences) |
+
+### Node similarity and link prediction
+
+`drevo.similarity.neighbours` says how alike two nodes are by the nodes they
+are linked to; `drevo.linkprediction.score` and `drevo.linkprediction.top` say
+how likely a relationship between two nodes is that the graph does not have
+yet. Both need no model: they read the relationships once and compare
+neighbour sets. They only read, run in the database the statement runs in, see
+the graph as the signed-in user may, and stop at the statement's time limit.
+
+The scores follow Neo4j GDS (`gds.nodeSimilarity`, `gds.linkprediction.*`).
+`N(x)` is the set of distinct nodes `x` is linked to by the counted
+relationships (never `x` itself), `w` a relationship's weight:
+
+| Metric | Score |
+|---|---|
+| `'jaccard'` | `Σ min(wA, wB) / Σ max(wA, wB)`: `\|N(a) ∩ N(b)\| / \|N(a) ∪ N(b)\|` unweighted |
+| `'overlap'` | `Σ min(wA, wB) / min(Σ wA, Σ wB)`: `\|N(a) ∩ N(b)\| / min(\|N(a)\|, \|N(b)\|)` unweighted |
+| `'cosine'` | `Σ wA·wB / (√Σ wA² · √Σ wB²)` |
+| `'commonNeighbours'` | `\|N(a) ∩ N(b)\|` |
+| `'adamicAdar'` | `Σ 1 / ln \|N(u)\|` over the common neighbours `u`; one with a single neighbour adds nothing |
+| `'resourceAllocation'` | `Σ 1 / \|N(u)\|` over the common neighbours `u` |
+| `'preferentialAttachment'` | `\|N(a)\| · \|N(b)\|` |
+| `'totalNeighbours'` | `\|N(a) ∪ N(b)\|` |
+
+```text
+CALL drevo.similarity.neighbours([config]) YIELD node1, node2, similarity
+CALL drevo.linkprediction.score(a, b[, config]) YIELD score
+CALL drevo.linkprediction.top([config]) YIELD node1, node2, score
+```
+
+Over a languages graph - words that mean concepts (`MEANS`) and belong to
+languages (`IN`) - the words most alike *mother* by meaning and language, and
+the most likely cognates that are not linked yet and that no reviewer rejected:
+
+```cypher
+CREATE (mother:Word {name: 'mother'}), (mutter:Word {name: 'Mutter'}),
+       (mater:Word {name: 'mater'}), (m:Concept {name: 'MOTHER'}),
+       (en:Language {name: 'English'}), (de:Language {name: 'German'}),
+       (mother)-[:MEANS]->(m), (mutter)-[:MEANS]->(m), (mater)-[:MEANS]->(m),
+       (mother)-[:IN]->(en), (mutter)-[:IN]->(de), (mother)-[:NOT_LINKED]->(mater)
+WITH 1 AS one
+CALL drevo.similarity.neighbours({labels: ['Word'], relationshipTypes: ['MEANS', 'IN'], topK: 2})
+YIELD node1, node2, similarity
+RETURN node1.name, node2.name, similarity
+```
+
+```cypher
+CALL drevo.linkprediction.top({labels: ['Word'], relationshipTypes: ['MEANS'],
+                              exclude: ['NOT_LINKED'], limit: 10})
+YIELD node1, node2, score
+RETURN node1.name, node2.name, score
+```
+
+`drevo.similarity.neighbours` returns, for each compared node in id order, its
+`topK` most similar other compared nodes, best first (ties by id); a pair comes
+once each way. Only nodes that share a neighbour are compared: any other pair
+scores `0`.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `metric` | `'jaccard'` | `'jaccard'`, `'overlap'` or `'cosine'` |
+| `topK` | `10` | the most similar nodes returned per node |
+| `similarityCutoff` | `0.0` | only pairs scoring above this |
+| `labels` | every label | the nodes compared carry one of these labels; their neighbours may carry any |
+| `relationshipTypes` | every type | the relationships counted |
+| `direction` | `'outgoing'` | `'outgoing'`: the nodes a node points to are its neighbours; `'incoming'`: the nodes pointing to it; `'both'` |
+| `weightProperty` | none | the relationship property holding a weight; without it, or where a relationship has no number there, a relationship weighs `1`. Several relationships to one neighbour count once, with the largest weight |
+
+`drevo.linkprediction.score(a, b[, config])` scores one pair; `a` and `b` are
+nodes or node ids. `drevo.linkprediction.top([config])` returns the `limit`
+best pairs of the `labels` nodes that share a neighbour, each pair once with
+the smaller id as `node1`, best first (ties by ids):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `metric` | `'adamicAdar'` | one of the five link metrics above |
+| `relationshipTypes` | every type | the relationships counted |
+| `direction` | `'both'` | as for `drevo.similarity.neighbours` |
+| `labels` | every label | `top` only: both nodes of a pair carry one of these labels |
+| `limit` | `100` | `top` only: the pairs returned |
+| `scoreCutoff` | `0.0` | `top` only: only pairs scoring above this |
+| `exclude` | `[]` | `top` only: relationship types that rule a pair out, either way round - a reviewer's `NOT_LINKED`, say, so a rejected pair does not come back |
+| `includeLinked` | `false` | `top` only: also return pairs already joined by a counted relationship |
 
 ### Stable matching (#541)
 
