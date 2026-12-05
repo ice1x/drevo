@@ -351,6 +351,12 @@ harness = false
 name = "node_similarity_bench"
 harness = false
 
+# FastRP structural embeddings (#907): 10k nodes / 50k relationships at
+# dimension 128, stream and write.
+[[bench]]
+name = "fastrp_bench"
+harness = false
+
 # `drevo.spatial.nearest` latency: snapping points to the nearest of 243k
 # junctions and to stops, through a point index, on a synthetic city the size
 # of Sofia's OpenStreetMap road graph. Custom `main`; no external data.

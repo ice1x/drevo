@@ -190,6 +190,8 @@ const SWEEP: &[&str] = &[
     "WITH ['Chapter'] AS x CALL drevo.similarity.neighbours({labels: x})",
     "MATCH (x:Chapter)-[:NEXT]->(y:Chapter) CALL drevo.linkprediction.score(x, y)",
     "WITH ['Chapter'] AS x CALL drevo.linkprediction.top({labels: x})",
+    "WITH 8 AS x CALL drevo.embed.fastrp({dimension: x})",
+    "WITH 'v' AS x CALL drevo.embed.fastrp.write({dimension: 8, writeProperty: x})",
     "WITH 'extractive' AS x CALL drevo.community.summarize({mode: x})",
     "WITH 'zqmarrow' AS x CALL drevo.community.query(x, 3)",
     "MATCH (x:Chapter) CALL drevo.community.of(x)",

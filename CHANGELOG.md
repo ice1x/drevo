@@ -22,6 +22,19 @@ history and the in-repo issue tracker; format loosely follows
   The scores follow Neo4j GDS; all three only read and see the graph as
   the signed-in user may.
 
+- **Structural node embeddings: FastRP** (issue #907).
+  `CALL drevo.embed.fastrp([config]) YIELD node, embedding` gives every node
+  a vector from the structure of the graph, with no language model: nodes
+  whose neighbourhoods overlap two or three hops out get vectors that point
+  the same way. `CALL drevo.embed.fastrp.write(config) YIELD nodesWritten,
+  dimension, writeProperty` writes them to a node property that
+  `drevo.vector.query` and `CREATE VECTOR INDEX` search like any embedding.
+  The config takes `dimension` (128), `iterationWeights`,
+  `normalizationStrength`, `nodeSelfInfluence`, `randomSeed`, `labels`,
+  `relationshipTypes`, `direction`, `weightProperty` and numeric
+  `featureProperties`; the same seed gives the same vectors. It runs on one
+  CPU core in time linear in the relationships.
+
 - **Entity resolution: a rejected pair is not offered again** (issue #899).
   `CALL drevo.entity.reject(a, b) YIELD a, b, created` records that two
   nodes are not the same thing, as one `NOT_SAME_AS` relationship between

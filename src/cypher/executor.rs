@@ -158,6 +158,9 @@ const VARLEN_DEFAULT_UPPER: usize = 25;
 /// The `drevo.entity.*` procedures and the resolution step of
 /// `drevo.memory.rememberEntity`.
 mod entity_procs;
+/// `drevo.embed.fastrp` and `drevo.embed.fastrp.write`: structural node
+/// embeddings.
+mod fastrp_procs;
 
 /// `drevo.rag.evaluate` and `drevo.rag.evaluateSummary`: retrieval
 /// strategies scored against a gold set.
@@ -1532,6 +1535,7 @@ pub const READ_PROCEDURES: &[&str] = &[
     "drevo.community.of",
     "drevo.community.query",
     "drevo.community.stale",
+    "drevo.embed.fastrp",
     "drevo.engine.status",
     "drevo.entity.aliases",
     "drevo.entity.candidates",
@@ -1758,6 +1762,7 @@ mod read_procedures_tests {
             "drevo.entity.reject",
             "drevo.entity.fit",
             "drevo.rag.fitScope",
+            "drevo.embed.fastrp.write",
             "drevo.ingest.submit",
         ] {
             assert!(!READ_PROCEDURES.contains(&name), "{name}");
@@ -2305,6 +2310,7 @@ fn validate_clause_supported(clause: &Clause) -> ExecResultT<()> {
                           drevo.entity.reject, drevo.entity.fit, \
                           drevo.similarity.neighbours, drevo.linkprediction.score, \
                           drevo.linkprediction.top, \
+                          drevo.embed.fastrp, drevo.embed.fastrp.write, \
                           drevo.rag.traces, drevo.rag.explain, drevo.rag.replay, \
                           drevo.rag.pruneTraces, \
                           drevo.extract.entities, drevo.extract.facts, drevo.extract.ingest, \
@@ -7440,6 +7446,12 @@ impl<'a> Executor<'a> {
         }
         if name == similarity_procs::TOP {
             return self.run_link_top(c, columns);
+        }
+        if name == fastrp_procs::STREAM {
+            return self.run_fastrp_stream(c, columns);
+        }
+        if name == fastrp_procs::WRITE {
+            return self.run_fastrp_write(c, columns);
         }
         if extract_procs::is_extract_procedure(&name) {
             return self.run_extract(&name, c, columns);
@@ -15763,6 +15775,8 @@ const PROCEDURE_NAMES: &[&str] = &[
     "drevo.community.stale",
     "drevo.community.summarize",
     "drevo.cypher.fromText",
+    "drevo.embed.fastrp",
+    "drevo.embed.fastrp.write",
     "drevo.engine.status",
     "drevo.entity.aliases",
     "drevo.entity.candidates",
@@ -16118,6 +16132,8 @@ fn procedure_columns(name: &str) -> Option<&'static [&'static str]> {
         similarity_procs::NEIGHBOURS => Some(&["node1", "node2", "similarity"]),
         similarity_procs::SCORE => Some(&["score"]),
         similarity_procs::TOP => Some(&["node1", "node2", "score"]),
+        fastrp_procs::STREAM => Some(&["node", "embedding"]),
+        fastrp_procs::WRITE => Some(&["nodesWritten", "dimension", "writeProperty"]),
         entity_procs::FIT => Some(&[
             "positives",
             "negatives",
@@ -16203,6 +16219,7 @@ fn procedure_optional_args(name: &str) -> usize {
         | similarity_procs::SCORE
         | similarity_procs::NEIGHBOURS
         | similarity_procs::TOP
+        | fastrp_procs::STREAM
         | EXTRACT_ENTITIES
         | EXTRACT_FACTS
         | EXTRACT_CHUNKS
@@ -16396,6 +16413,8 @@ fn procedure_arity(name: &str) -> usize {
         // / drevo.linkprediction.score(a, b[, config]).
         similarity_procs::NEIGHBOURS | similarity_procs::TOP => 1,
         similarity_procs::SCORE => 3,
+        // drevo.embed.fastrp([config]) / drevo.embed.fastrp.write(config).
+        fastrp_procs::STREAM | fastrp_procs::WRITE => 1,
         // drevo.community.summarize([config]) / query(query, k[, config]) /
         // of(node); drevo.community.stale() takes none.
         community_procs::SUMMARIZE => 1,
