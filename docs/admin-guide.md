@@ -1014,7 +1014,7 @@ database as the session or the open transaction; another one is refused with
 `Neo.ClientError.Database.ExistingDatabaseFound`.
 
 **Over HTTP** `POST /cypher` runs a statement on the default database unless the request says
-otherwise, in one of two ways:
+otherwise, in one of three ways:
 
 - `database` in the body (`db` for short):
 
@@ -1023,12 +1023,38 @@ otherwise, in one of two ways:
     -d '{"database": "languages", "query": "MATCH (l:Language) RETURN count(l)"}'
   ```
 
+- the header `X-Drevo-Database`, which the Web UI sends for the database its picker has selected:
+
+  ```sh
+  curl -s localhost:8080/cypher -H 'Content-Type: application/json' \
+    -H 'X-Drevo-Database: languages' -d '{"query": "MATCH (l:Language) RETURN count(l)"}'
+  ```
+
 - a leading `USE <name>` in the statement: `{"query": "USE languages MATCH (l:Language) RETURN count(l)"}`.
 
-A database that does not exist is a `404`. A body that names one database while its statement
-says `USE` for another is a `400`. The body takes `query`, `database` (`db`), `params`,
-`timeout_ms` and `access`; any other field is a `400` that names it, so a misspelt field never
-sends a statement to the wrong database.
+A database that does not exist is a `404`. When a request names its database in more than one of
+these ways they have to agree: a header naming one database and a body or a `USE` naming another
+is a `400`. The body takes `query`, `database` (`db`), `params`, `timeout_ms` and `access`; any
+other field is a `400` that names it, so a misspelt field never sends a statement to the wrong
+database.
+
+The other routes that work on one database's graph follow the header as well: the exports
+(`GET /export/json`, `/export/overview`, `/export/graphml`), the imports (`POST /import/json`,
+`/import/graphml`), full-text search (`POST /search/fts`), `/facets`, `/paths/shortest` and the
+REST graph routes (`/nodes`, `/edges` and the routes under them). Where a header cannot be set, as
+in a download link, `?db=<name>` says the same; a header and a `?db=` naming different databases
+are a `400`. No header and no `?db=` means the default database. A user's privileges for these
+routes are checked on the database the request selects, so a user without access to a database
+gets a `403` for it.
+
+```sh
+curl -s -o languages.graphml 'localhost:8080/export/graphml?db=languages'
+```
+
+The server's own routes (`/status`, `/databases`, `/config/*`, `/storage/*`, `/admin/*`,
+`/metrics`) ignore the header, so a picker still naming a database that was dropped does not lock
+the Web UI out of them. `GET /events` and `GET /report` take `?db=`, and `POST /rag/context` takes
+`db` in its body.
 
 ### Read-only databases
 

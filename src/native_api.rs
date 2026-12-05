@@ -553,28 +553,28 @@ async fn set_slow_query_config(
 /// `POST /search/fts` - BM25 full-text search over the native index, the
 /// same request/response shape as the KV route.
 async fn search_fts(
-    State(state): State<NativeApiState>,
+    Db(db): Db,
     body: Result<Json<SearchFtsRequest>, JsonRejection>,
 ) -> Result<Json<SearchFtsResponse>, ApiError> {
     let Json(SearchFtsRequest { query, limit }) = body?;
     let query =
         query.ok_or_else(|| ApiError::BadRequest("field 'query' is required".to_string()))?;
     let limit = limit.unwrap_or(10).min(100);
-    let results = state.service.search_fts(&query, limit);
+    let results = db.service.search_fts(&query, limit);
     Ok(Json(SearchFtsResponse { results }))
 }
 
 /// `GET /export/json` - the `drevo-json-v1` dump, same body as the KV route.
-async fn export_json(State(state): State<NativeApiState>) -> Result<Response, ApiError> {
-    let dump = state.service.export_json()?;
+async fn export_json(Db(db): Db) -> Result<Response, ApiError> {
+    let dump = db.service.export_json()?;
     Ok((StatusCode::OK, [("content-type", "application/json")], dump).into_response())
 }
 
 /// `GET /export/overview` - what the Web UI's graph overview draws: every
 /// node and relationship with its kind, title and small property values;
 /// large values are left out and named (see [`crate::overview`]).
-async fn export_overview(State(state): State<NativeApiState>) -> Result<Response, ApiError> {
-    let overview = state.service.export_overview()?;
+async fn export_overview(Db(db): Db) -> Result<Response, ApiError> {
+    let overview = db.service.export_overview()?;
     Ok((
         StatusCode::OK,
         [("content-type", "application/json")],
@@ -648,27 +648,27 @@ async fn drop_database(
 /// `GET /nodes/{id}` - one node, the KV route's shape (the Web UI's detail
 /// pane fetch).
 async fn get_node(
-    State(state): State<NativeApiState>,
+    Db(db): Db,
     axum::extract::Path(id): axum::extract::Path<u64>,
 ) -> Result<Json<crate::model::Node>, ApiError> {
-    Ok(Json(state.service.get_node(id)?))
+    Ok(Json(db.service.get_node(id)?))
 }
 
 /// `POST /nodes` - create a node from a JSON [`NewNode`](crate::model::NewNode)
 /// body; returns the stored node (201). KV-router parity.
 async fn create_node(
-    State(state): State<NativeApiState>,
+    Db(db): Db,
     body: Result<Json<crate::model::NewNode>, JsonRejection>,
 ) -> Result<(StatusCode, Json<crate::model::Node>), ApiError> {
     let Json(new_node) = body?;
-    let node = state.service.create_node(new_node)?;
+    let node = db.service.create_node(new_node)?;
     Ok((StatusCode::CREATED, Json(node)))
 }
 
 /// `GET /nodes?kind=&limit=&offset=` - list nodes of a kind, paginated. A
 /// missing `kind` is a 400, exactly as the KV router reports it.
 async fn list_nodes(
-    State(state): State<NativeApiState>,
+    Db(db): Db,
     query: Result<axum::extract::Query<ListNodesQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Json<NodeListResponse>, ApiError> {
     let axum::extract::Query(ListNodesQuery {
@@ -680,25 +680,25 @@ async fn list_nodes(
         kind.ok_or_else(|| ApiError::BadRequest("query parameter 'kind' is required".to_string()))?;
     let limit = limit.unwrap_or(DEFAULT_LIST_LIMIT).min(MAX_LIST_LIMIT);
     let offset = offset.unwrap_or(0);
-    let nodes = state.service.list_nodes_by_kind(&kind, limit, offset);
+    let nodes = db.service.list_nodes_by_kind(&kind, limit, offset);
     Ok(Json(NodeListResponse { nodes }))
 }
 
 /// `POST /edges` - create an edge from a JSON [`NewEdge`](crate::model::NewEdge)
 /// body; returns the stored edge (201). A missing endpoint node is a 404.
 async fn create_edge(
-    State(state): State<NativeApiState>,
+    Db(db): Db,
     body: Result<Json<crate::model::NewEdge>, JsonRejection>,
 ) -> Result<(StatusCode, Json<crate::model::Edge>), ApiError> {
     let Json(new_edge) = body?;
-    let edge = state.service.create_edge(new_edge)?;
+    let edge = db.service.create_edge(new_edge)?;
     Ok((StatusCode::CREATED, Json(edge)))
 }
 
 /// `GET /edges?kind=&limit=&offset=` - list edges of a kind, paginated. A
 /// missing `kind` is a 400, matching the KV router.
 async fn list_edges(
-    State(state): State<NativeApiState>,
+    Db(db): Db,
     query: Result<axum::extract::Query<ListEdgesQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Json<EdgeListResponse>, ApiError> {
     let axum::extract::Query(ListEdgesQuery {
@@ -710,7 +710,7 @@ async fn list_edges(
         kind.ok_or_else(|| ApiError::BadRequest("query parameter 'kind' is required".to_string()))?;
     let limit = limit.unwrap_or(DEFAULT_LIST_LIMIT).min(MAX_LIST_LIMIT);
     let offset = offset.unwrap_or(0);
-    let edges = state.service.list_edges_by_kind(&kind, limit, offset);
+    let edges = db.service.list_edges_by_kind(&kind, limit, offset);
     Ok(Json(EdgeListResponse { edges }))
 }
 
@@ -719,7 +719,7 @@ async fn list_edges(
 /// contract as the KV router; `collapse=semantic` is rejected (no HTTP-hosted
 /// embedder), exactly as there.
 async fn facets(
-    State(state): State<NativeApiState>,
+    Db(db): Db,
     query: Result<axum::extract::Query<FacetsQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Json<FacetsResponse>, ApiError> {
     let axum::extract::Query(FacetsQuery {
@@ -753,7 +753,7 @@ async fn facets(
         }
     };
 
-    let facets = state.service.facets(&kind, &property, k, &collapse)?;
+    let facets = db.service.facets(&kind, &property, k, &collapse)?;
     Ok(Json(FacetsResponse { facets }))
 }
 
@@ -762,7 +762,7 @@ async fn facets(
 /// `{"path": null}`, so a client can tell "no such node" from "no route" -
 /// identical to the KV router.
 async fn get_shortest_path(
-    State(state): State<NativeApiState>,
+    Db(db): Db,
     query: Result<
         axum::extract::Query<ShortestPathQuery>,
         axum::extract::rejection::QueryRejection,
@@ -776,10 +776,10 @@ async fn get_shortest_path(
 
     // Validate both endpoints up front - `get_node` surfaces a missing node as
     // 404, distinguishing it from an unreachable target (`{"path": null}`).
-    state.service.get_node(from)?;
-    state.service.get_node(to)?;
+    db.service.get_node(from)?;
+    db.service.get_node(to)?;
 
-    let path = state.service.shortest_path(from, to)?;
+    let path = db.service.shortest_path(from, to)?;
     Ok(Json(ShortestPathResponse { path }))
 }
 
@@ -800,13 +800,13 @@ fn parse_direction(value: Option<&str>) -> Result<Direction, ApiError> {
 /// `GET /nodes/{id}/edges?direction=` - edges incident to the node. Like the KV
 /// router, a missing node yields an empty list, not a 404.
 async fn get_node_edges(
-    State(state): State<NativeApiState>,
+    Db(db): Db,
     axum::extract::Path(id): axum::extract::Path<u64>,
     query: Result<axum::extract::Query<NodeEdgesQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Json<EdgeListResponse>, ApiError> {
     let axum::extract::Query(NodeEdgesQuery { direction }) = query?;
     let direction = parse_direction(direction.as_deref())?;
-    let edges = state.service.edges_of(id, direction);
+    let edges = db.service.edges_of(id, direction);
     Ok(Json(EdgeListResponse { edges }))
 }
 
@@ -814,7 +814,7 @@ async fn get_node_edges(
 /// A missing start node is a 404 (distinguishing "no neighbours" from "no
 /// node"), exactly as the KV router.
 async fn get_node_neighbors(
-    State(state): State<NativeApiState>,
+    Db(db): Db,
     axum::extract::Path(id): axum::extract::Path<u64>,
     query: Result<axum::extract::Query<NeighborsQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Json<NodeListResponse>, ApiError> {
@@ -826,8 +826,8 @@ async fn get_node_neighbors(
     let direction = parse_direction(direction.as_deref())?;
     let depth = depth.unwrap_or(DEFAULT_NEIGHBORS_DEPTH);
     // Surface a missing node as 404 - `bfs` would otherwise return empty.
-    state.service.get_node(id)?;
-    let nodes = state.service.bfs(id, depth, direction, kind.as_deref())?;
+    db.service.get_node(id)?;
+    let nodes = db.service.bfs(id, depth, direction, kind.as_deref())?;
     Ok(Json(NodeListResponse { nodes }))
 }
 
@@ -835,13 +835,13 @@ async fn get_node_neighbors(
 /// root. 404 if the root does not exist (the shared traversal maps that to
 /// `NodeNotFound`), matching the KV router.
 async fn get_node_subgraph(
-    State(state): State<NativeApiState>,
+    Db(db): Db,
     axum::extract::Path(id): axum::extract::Path<u64>,
     query: Result<axum::extract::Query<SubgraphQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Json<crate::model::SubGraph>, ApiError> {
     let axum::extract::Query(SubgraphQuery { depth }) = query?;
     let depth = depth.unwrap_or(DEFAULT_SUBGRAPH_DEPTH);
-    let sub = state.service.subgraph_filtered(id, depth, None)?;
+    let sub = db.service.subgraph_filtered(id, depth, None)?;
     Ok(Json(sub))
 }
 
@@ -849,11 +849,11 @@ async fn get_node_subgraph(
 /// body) into the durable store; returns an
 /// [`ImportReport`](crate::dump::ImportReport). Same contract as the KV router.
 async fn import_json(
-    State(state): State<NativeApiState>,
+    Db(db): Db,
     body: Result<Json<ImportJsonRequest>, JsonRejection>,
 ) -> Result<Json<crate::dump::ImportReport>, ApiError> {
     let Json(req) = body?;
-    Ok(Json(state.service.import_json(&req.dump)?))
+    Ok(Json(db.service.import_json(&req.dump)?))
 }
 
 /// Prometheus content type - must be exact; scrapers key off it.
@@ -1148,8 +1148,8 @@ async fn storage_benchmark(
 
 /// `GET /export/graphml` - the full graph as a GraphML 1.0 document, byte-
 /// compatible with the KV server's export (the backup path).
-async fn export_graphml(State(state): State<NativeApiState>) -> Result<Response, ApiError> {
-    let xml = state.service.export_graphml()?;
+async fn export_graphml(Db(db): Db) -> Result<Response, ApiError> {
+    let xml = db.service.export_graphml()?;
     Ok((
         StatusCode::OK,
         [("content-type", "application/xml; charset=utf-8")],
@@ -1162,11 +1162,11 @@ async fn export_graphml(State(state): State<NativeApiState>) -> Result<Response,
 /// interop GraphML) into the durable graph. Idempotent for drevo's own
 /// exports; id collisions with different content are conflicts.
 async fn import_graphml(
-    State(state): State<NativeApiState>,
+    Db(db): Db,
     body: Result<Json<ImportGraphmlRequest>, JsonRejection>,
 ) -> Result<Json<crate::dump::ImportReport>, ApiError> {
     let Json(req) = body?;
-    let report = state.service.import_graphml(&req.graphml)?;
+    let report = db.service.import_graphml(&req.graphml)?;
     Ok(Json(report))
 }
 
@@ -1211,6 +1211,7 @@ async fn status(State(state): State<NativeApiState>) -> Json<serde_json::Value> 
 /// says `USE` for another is a 400.
 async fn cypher(
     State(state): State<NativeApiState>,
+    Db(selected): Db,
     signed_in: Option<axum::Extension<crate::security::SignedIn>>,
     origin: Option<axum::Extension<crate::security::Origin>>,
     body: Result<Json<CypherRequest>, JsonRejection>,
@@ -1251,14 +1252,21 @@ async fn cypher(
     {
         return Err(credentials_expired());
     }
-    // The database the body names must exist, whatever the statement is.
+    // The database the body names must exist, whatever the statement is,
+    // and agree with the one the header names.
     let named = match database {
-        None => None,
+        None => selected.named.then_some((selected.name, selected.service)),
         Some(name) => {
             let service = state
                 .registry
                 .get(&name)
                 .ok_or_else(|| ApiError::NotFound(format!("database '{name}' not found")))?;
+            if selected.named && !Arc::ptr_eq(&service, &selected.service) {
+                return Err(ApiError::BadRequest(format!(
+                    "the header X-Drevo-Database names database '{}' but the body names '{name}'",
+                    selected.name
+                )));
+            }
             Some((name, service))
         }
     };
@@ -1864,6 +1872,115 @@ fn session_cookie(headers: &axum::http::HeaderMap) -> Option<String> {
         })
 }
 
+/// The header the Web UI names the database of its picker in.
+const DATABASE_HEADER: &str = "x-drevo-database";
+
+/// The database a request works on, chosen by [`select_database`].
+#[derive(Clone)]
+struct Selected {
+    /// Its name.
+    name: String,
+    /// Its service.
+    service: Arc<NativeService>,
+    /// Whether the request named it (else it is the default).
+    named: bool,
+}
+
+/// Whether the route works on one database's graph, the one a request
+/// selects: Cypher, the exports and imports, and the REST graph routes. The
+/// server's own routes (status, databases, configuration, administration)
+/// ignore the selection, so a picker still naming a dropped database does not
+/// lock the Web UI out of them.
+fn per_database_route(path: &str) -> bool {
+    path == "/cypher"
+        || path.starts_with("/export/")
+        || path.starts_with("/import/")
+        || path == "/search/fts"
+        || path == "/facets"
+        || path == "/paths/shortest"
+        || path == "/nodes"
+        || path.starts_with("/nodes/")
+        || path == "/edges"
+        || path.starts_with("/edges/")
+}
+
+/// The database a request names: the `X-Drevo-Database` header, else the
+/// `db` query parameter (a download link cannot set a header). `None` when
+/// it names none; a 400 when the two disagree.
+fn requested_database(
+    headers: &axum::http::HeaderMap,
+    uri: &axum::http::Uri,
+) -> Result<Option<String>, ApiError> {
+    let header = match headers.get(DATABASE_HEADER) {
+        None => None,
+        Some(value) => Some(value.to_str().map_err(|_| {
+            ApiError::BadRequest("the header X-Drevo-Database must be plain text".to_string())
+        })?),
+    }
+    .map(str::trim)
+    .filter(|name| !name.is_empty())
+    .map(str::to_string);
+    let query =
+        axum::extract::Query::<std::collections::HashMap<String, String>>::try_from_uri(uri)
+            .ok()
+            .and_then(|axum::extract::Query(mut pairs)| pairs.remove("db"))
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty());
+    match (header, query) {
+        (Some(header), Some(query)) if header != query => Err(ApiError::BadRequest(format!(
+            "the header X-Drevo-Database names database '{header}' but ?db= names '{query}'"
+        ))),
+        (Some(name), _) | (None, Some(name)) => Ok(Some(name)),
+        (None, None) => Ok(None),
+    }
+}
+
+/// The database a request works on: the one it names (a 404 when there is
+/// no such database), else the default.
+fn select_database(
+    state: &NativeApiState,
+    headers: &axum::http::HeaderMap,
+    uri: &axum::http::Uri,
+) -> Result<Selected, ApiError> {
+    match requested_database(headers, uri)? {
+        None => Ok(Selected {
+            name: state.registry.default_name().to_string(),
+            service: Arc::clone(&state.service),
+            named: false,
+        }),
+        Some(name) => {
+            let service = state
+                .registry
+                .get(&name)
+                .ok_or_else(|| ApiError::NotFound(format!("database '{name}' not found")))?;
+            Ok(Selected {
+                name,
+                service,
+                named: true,
+            })
+        }
+    }
+}
+
+/// The database a per-database handler works on (see [`select_database`]);
+/// [`require_login`] has already chosen it and checked the route's
+/// privileges on it.
+struct Db(Selected);
+
+impl axum::extract::FromRequestParts<NativeApiState> for Db {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &NativeApiState,
+    ) -> Result<Self, Self::Rejection> {
+        if let Some(selected) = parts.extensions.get::<Selected>() {
+            return Ok(Self(selected.clone()));
+        }
+        select_database(state, &parts.headers, &parts.uri).map(Self)
+    }
+}
+
 /// Paths a client may reach without logging in: health and server info, the
 /// Web UI's own files, and the sign-in itself.
 fn is_open_path(method: &axum::http::Method, path: &str) -> bool {
@@ -1892,7 +2009,23 @@ async fn require_login(
             .map(|c| c.0 .0),
     );
     req.extensions_mut().insert(origin.clone());
+    let per_database = per_database_route(req.uri().path());
+    // The database the request works on, for the handler and for the
+    // route's privileges; chosen after the login so that a caller who is
+    // not signed in learns nothing about which databases exist.
+    let select = |req: &mut axum::extract::Request| -> Result<Option<String>, ApiError> {
+        if !per_database {
+            return Ok(None);
+        }
+        let selected = select_database(&state, req.headers(), req.uri())?;
+        let name = selected.name.clone();
+        req.extensions_mut().insert(selected);
+        Ok(Some(name))
+    };
     if !state.security.requires_login() || is_open_path(req.method(), req.uri().path()) {
+        if let Err(refused) = select(&mut req) {
+            return refused.into_response();
+        }
         return next.run(req).await;
     }
     let authorization = req
@@ -1920,11 +2053,16 @@ async fn require_login(
             return resp;
         }
     };
-    let path = req.uri().path();
+    let path = req.uri().path().to_string();
     if user.password_change_required && path != "/cypher" && !path.starts_with("/auth/") {
         return credentials_expired().into_response();
     }
-    if let Some(refused) = refuse_route(&state, req.method(), path, &user) {
+    let database = match select(&mut req) {
+        Ok(database) => database,
+        Err(refused) => return refused.into_response(),
+    };
+    let database = database.as_deref().unwrap_or(state.registry.default_name());
+    if let Some(refused) = refuse_route(&state, req.method(), &path, database, &user) {
         state
             .security
             .record_forbidden(&origin, Some(&user.name), &refused, None);
@@ -1982,11 +2120,13 @@ fn route_need(method: &axum::http::Method, path: &str) -> RouteNeed {
     }
 }
 
-/// Why `user` may not use this route, or `None` when they may.
+/// Why `user` may not use this route on `database`, or `None` when they
+/// may.
 fn refuse_route(
     state: &NativeApiState,
     method: &axum::http::Method,
     path: &str,
+    database: &str,
     user: &crate::security::SignedIn,
 ) -> Option<String> {
     use drevo_auth::privileges::Action;
@@ -1994,8 +2134,9 @@ fn refuse_route(
     if need == RouteNeed::Login {
         return None;
     }
-    let database = state.registry.default_name();
-    let context = state.security.context_for(Some(user), database)?;
+    let context = state
+        .security
+        .context_for(Some(user), state.registry.default_name())?;
     let allowed = match need {
         RouteNeed::Login => true,
         RouteNeed::ReadGraph => context.reads_everything(database),
