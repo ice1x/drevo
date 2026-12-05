@@ -417,6 +417,14 @@ history and the in-repo issue tracker; format loosely follows
   **Behaviour change:** a body field the endpoint does not know (anything
   but `query`, `database`, `db`, `params`, `timeout_ms`, `access`) is now a
   `400` that names it, where it used to be ignored.
+- **Bolt: `SHOW DATABASES`, `CREATE DATABASE`, `ALTER DATABASE` and `USE`
+  work** (issue #897). The four database commands were known only to
+  `POST /cypher`; over Bolt `SHOW DATABASES` failed with `expected INDEXES
+  or CONSTRAINTS after SHOW`, so a Neo4j driver or the MCP server could
+  not list databases, create one or send a statement with `USE`. Both
+  protocols now take them to the same code. Over Bolt `CREATE DATABASE`
+  and `ALTER DATABASE` run in auto-commit mode only, and `USE <name>` has
+  to agree with the database of the session or the open transaction.
 - **Cypher: one `MATCH` no longer binds the same relationship twice**
   (issue #886). A pattern with two or more relationships could bind one
   relationship to two of its places, so
