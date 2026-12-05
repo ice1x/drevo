@@ -1204,8 +1204,11 @@ async fn status(State(state): State<NativeApiState>) -> Json<serde_json::Value> 
 /// A leading `SHOW DATABASES`, `CREATE DATABASE <name> [IF NOT EXISTS]`, or
 /// `USE <name> [<query>]` (recognised by [`crate::cypher::admin`]) is handled
 /// against the [`DatabaseRegistry`]; `USE <name> <query>` runs the trailing
-/// query against the named database. Everything else runs on the default
-/// database, exactly as before.
+/// query against the named database. Everything else runs on the database
+/// the body names with `database` (or `db`), and on the default one when it
+/// names none. A body that names a database that does not exist is a 404
+/// whatever the statement is; one that names a database while its statement
+/// says `USE` for another is a 400.
 async fn cypher(
     State(state): State<NativeApiState>,
     signed_in: Option<axum::Extension<crate::security::SignedIn>>,
@@ -1215,6 +1218,7 @@ async fn cypher(
     let origin = origin.map_or_else(|| crate::security::Origin::new("http"), |o| o.0);
     let Json(CypherRequest {
         query,
+        database,
         params,
         timeout_ms,
         access,
@@ -1247,6 +1251,17 @@ async fn cypher(
     {
         return Err(credentials_expired());
     }
+    // The database the body names must exist, whatever the statement is.
+    let named = match database {
+        None => None,
+        Some(name) => {
+            let service = state
+                .registry
+                .get(&name)
+                .ok_or_else(|| ApiError::NotFound(format!("database '{name}' not found")))?;
+            Some((name, service))
+        }
+    };
     if let Some(parsed) = parsed {
         if access == crate::cypher::executor::Access::Read
             && !parsed.as_ref().is_ok_and(|c| c.only_reads())
@@ -1274,17 +1289,29 @@ async fn cypher(
         access,
     };
     if let Some(command) = crate::cypher::admin::parse(&query) {
+        if let (Some((named, service)), crate::cypher::admin::AdminCommand::Use { name, .. }) =
+            (&named, &command)
+        {
+            // An unknown `USE` target is the 404 of `handle_admin_cypher`.
+            if let Some(used) = state.registry.get(name) {
+                if !Arc::ptr_eq(service, &used) {
+                    return Err(ApiError::BadRequest(format!(
+                        "the request names database '{named}' but its statement says USE {name}"
+                    )));
+                }
+            }
+        }
         return handle_admin_cypher(&state, command, params, &caller).map(Json);
     }
 
-    Ok(Json(run_blocking(|| {
-        run_cypher_on(
-            &state.service,
-            state.registry.default_name(),
-            &query,
-            params,
-            &caller,
+    let (database, service) = named.unwrap_or_else(|| {
+        (
+            state.registry.default_name().to_string(),
+            Arc::clone(&state.service),
         )
+    });
+    Ok(Json(run_blocking(|| {
+        run_cypher_on(&service, &database, &query, params, &caller)
     })?))
 }
 

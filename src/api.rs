@@ -390,11 +390,17 @@ pub struct SearchFtsResponse {
 // that the browser renders on the canvas the same way it renders
 // `/export/json` and `/subgraph`.
 
-/// Request body for `POST /cypher`.
+/// Request body for `POST /cypher`. A field that is not listed here is
+/// refused, so a misspelt one is never dropped without a word.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CypherRequest {
     /// The Cypher query text.
     pub query: Option<String>,
+    /// The database the statement runs on (`db` for short); absent or
+    /// `null`: the default database. The same as a leading `USE <name>`.
+    #[serde(default, alias = "db")]
+    pub database: Option<String>,
     /// Optional query parameters (`$name` placeholders), JSON scalars/containers.
     #[serde(default)]
     pub params: Option<serde_json::Map<String, serde_json::Value>>,
