@@ -381,6 +381,13 @@ jobs:
       # `rerank-local`; its tests write a tiny model, nothing is downloaded.
       - name: Run rerank-local feature tests (nextest)
         run: cargo nextest run --no-fail-fast --features rerank-local --lib --test rerank_local_tests -E 'binary(rerank_local_tests) | (kind(lib) & test(rerank::local))'
+      # The server-side embedder and the chat-model features (auto-embed,
+      # semantic query/reindex/info, `/v1/embeddings`, extraction, ingest
+      # jobs, community summaries, text-to-Cypher config) are gated on
+      # `embeddings-proxy`, whole files or modules of them; their upstreams
+      # are local test servers. Every such file is named here (#921).
+      - name: Run embeddings-proxy feature tests (nextest)
+        run: cargo nextest run --no-fail-fast --features embeddings-proxy --test community_tests --test embeddings_proxy_tests --test extract_tests --test ingest_jobs_tests --test semantic_autoembed_tests --test semantic_embed_tests --test semantic_info_tests --test semantic_memory_tests --test semantic_native_tests --test semantic_query_tests --test semantic_reindex_tests --test semantic_rel_tests --test semantic_status_health_tests --test text2cypher_config_endpoint_tests
       # `embeddings-local` (#901); its tests write a tiny model, nothing is
       # downloaded.
       - name: Run embeddings-local feature tests (nextest)
