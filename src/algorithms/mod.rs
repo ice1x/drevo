@@ -43,6 +43,7 @@
 
 mod betweenness;
 mod closeness;
+mod fastrp;
 mod louvain;
 mod pagerank;
 mod ricci;
@@ -54,6 +55,7 @@ mod wcc;
 
 pub use betweenness::{betweenness, BetweennessResult};
 pub use closeness::{closeness, ClosenessResult};
+pub use fastrp::{fastrp, FastRpConfig};
 pub use louvain::{louvain, LouvainConfig, LouvainResult};
 pub use pagerank::{pagerank, pagerank_parallel, PageRankConfig, PageRankResult, Personalization};
 pub use ricci::{ricci_curvature, RicciConfig, RicciEdge, RicciResult};

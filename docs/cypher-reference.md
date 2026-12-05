@@ -932,6 +932,7 @@ built in (see [Triggers](#triggers)); there is no support for user-defined, othe
 | `drevo.ricciCurvature()` | `from, to, curvature` | Ollivier-Ricci curvature of every undirected edge over the unweighted projection (edge direction and weight ignored): `curvature ≤ 1` is negative on bridge-like edges between communities (good cut candidates) and positive inside dense clusters; each edge returned once with `from` the smaller-id endpoint, ascending by `(from, to)` (issue #526) |
 | `drevo.similarity.neighbours([config])` | `node1, node2, similarity` | For each node, the nodes most alike it by their neighbours (Jaccard, overlap or cosine), best first - see [Node similarity and link prediction](#node-similarity-and-link-prediction) |
 | `drevo.linkprediction.score(a, b[, config])`, `drevo.linkprediction.top([config])` | `score`; `node1, node2, score` | How likely a relationship between two nodes is by their neighbours (common neighbours, Adamic-Adar, resource allocation, preferential attachment, total neighbours); the best-scoring pairs not yet linked - see [Node similarity and link prediction](#node-similarity-and-link-prediction) |
+| `drevo.embed.fastrp([config])`, `drevo.embed.fastrp.write(config)` | `node, embedding`; `nodesWritten, dimension, writeProperty` | A vector per node from the structure of the graph (FastRP): nodes with overlapping neighbourhoods get vectors that point the same way; streamed, or written to a node property that vector search reads - see [Structural embeddings (FastRP)](#structural-embeddings-fastrp) |
 | `drevo.stableMatching(proposerLabel, acceptorLabel, relType, rankProperty)` | `proposer, acceptor, proposerRank, acceptorRank` | Gale-Shapley stable matching between two sides that rank each other with `relType` edges (lower `rankProperty` = preferred); proposer-optimal, only mutually-ranked pairs match, one row per matched pair (issue #541) |
 | `drevo.path.weighted(start, end, options)` | `path, cost` | The lowest-cost path from `start` to `end` over a numeric relationship property, chosen relationship types and direction, by A* or bidirectional Dijkstra - see [Weighted paths](#weighted-paths) |
 | `drevo.search.hybrid(query, label, embeddingProperty, k[, config])`, `drevo.search.hybridRelationships(query, type, …)` | `node` or `rel`, `score`, `ftsRank`, `vectorRank`, `mode` | BM25 and embedding similarity fused with Reciprocal Rank Fusion, best first - see [Hybrid search](#hybrid-search-780) |
@@ -1034,6 +1035,84 @@ the smaller id as `node1`, best first (ties by ids):
 | `scoreCutoff` | `0.0` | `top` only: only pairs scoring above this |
 | `exclude` | `[]` | `top` only: relationship types that rule a pair out, either way round - a reviewer's `NOT_LINKED`, say, so a rejected pair does not come back |
 | `includeLinked` | `false` | `top` only: also return pairs already joined by a counted relationship |
+
+### Structural embeddings (FastRP)
+
+`drevo.embed.fastrp` turns each node's place in the graph into a vector, with
+no language model: two nodes whose neighbourhoods overlap one, two or three
+hops out get vectors that point the same way. The vectors feed
+`drevo.vector.query`, a named vector index, `cosine_similarity` or a
+classifier, like text embeddings do. The method is FastRP (Fast Random
+Projection, Chen et al. 2019; `gds.fastRP` in Neo4j GDS).
+
+```text
+CALL drevo.embed.fastrp([config]) YIELD node, embedding
+CALL drevo.embed.fastrp.write(config) YIELD nodesWritten, dimension, writeProperty
+```
+
+How it works: every node starts with a very sparse random vector (each entry
+`+1` or `-1` with probability 1/6 each, else `0`), drawn from the node id and
+`randomSeed`. Each iteration replaces every node's vector with the weighted
+mean of its neighbours' vectors from the iteration before, scaled to unit
+length. The embedding is the sum of the iterations, each times its
+`iterationWeights` entry, plus `nodeSelfInfluence` times the node's own random
+vector. The same seed on the same graph gives the same vectors.
+
+Over an IT task manager, tickets of one team get vectors near each other:
+
+```cypher
+CREATE (a:Project {name: 'billing'}), (b:Project {name: 'search'}),
+       (t1:Ticket {name: 'invoice totals'})-[:PART_OF]->(a),
+       (t2:Ticket {name: 'tax rounding'})-[:PART_OF]->(a),
+       (t3:Ticket {name: 'index lag'})-[:PART_OF]->(b),
+       (t4:Ticket {name: 'typo tolerance'})-[:PART_OF]->(b),
+       (t1)-[:DEPENDS_ON]->(t2), (t3)-[:DEPENDS_ON]->(t4)
+WITH 1 AS one
+CALL drevo.embed.fastrp({dimension: 64, labels: ['Ticket', 'Project'], randomSeed: 7})
+YIELD node, embedding
+RETURN node.name, size(embedding)
+```
+
+`drevo.embed.fastrp.write` stores each vector as a list of floats in
+`writeProperty` and returns how many nodes it wrote; a second run replaces
+them. The property is then searchable like any embedding, by
+`drevo.vector.query` or through `CREATE VECTOR INDEX`:
+
+```cypher
+CALL drevo.embed.fastrp.write({dimension: 64, labels: ['Ticket', 'Project'],
+                               writeProperty: 'structure'})
+YIELD nodesWritten, dimension, writeProperty
+RETURN nodesWritten, dimension, writeProperty
+```
+
+```cypher
+MATCH (q:Ticket {name: 'invoice totals'})
+CALL drevo.vector.query('Ticket', 'structure', q.structure, 3) YIELD node, score
+RETURN node.name, score
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `dimension` | `128` | the length of every vector, `1` to `4096` |
+| `iterationWeights` | `[0.0, 1.0, 1.0]` | one iteration per entry, each the weight of that iteration in the sum: the default counts the neighbours two and three hops out and leaves out the first hop |
+| `normalizationStrength` | `0.0` | each random vector is scaled by its node's degree to this power; below `0`, well-linked nodes pull less on their neighbours |
+| `nodeSelfInfluence` | `0.0` | the weight of a node's own random vector in its embedding |
+| `randomSeed` | `42` | the seed of the random vectors |
+| `labels` | every label | only nodes with one of these labels are embedded and counted as neighbours |
+| `relationshipTypes` | every type | the relationships counted |
+| `direction` | `'both'` | `'outgoing'`: a node averages the nodes it points to; `'incoming'`: the nodes pointing to it; `'both'` |
+| `weightProperty` | none | the relationship property holding a weight for the mean; without it, or where a relationship has no number there, a relationship weighs `1` |
+| `featureProperties` | `[]` | numeric node properties mixed in: each has its own random vector, added to a node's random vector in proportion to the node's value; a missing property counts `0`, any other non-number is an error |
+| `writeProperty` | required | `write` only: the node property the vectors are written to |
+
+A node with no counted neighbours gets a vector of zeros unless
+`nodeSelfInfluence` is above `0`; vector search skips zero vectors, and
+`cosine_similarity` refuses them. The procedures run in the database the
+statement runs in, see the graph as the signed-in user may (`write` also needs
+the right to set the property) and stop at the statement's time limit. A run
+holds three `nodes × dimension` tables of 8-byte floats: 10 000 nodes at
+dimension 128 take about 29 MiB, plus the rows it returns. It runs on one CPU core,
+in time linear in the relationships per iteration.
 
 ### Stable matching (#541)
 
