@@ -95,11 +95,6 @@ impl Server {
         )
     }
 
-    async fn status(&self, user: &str, method: &str, uri: &str) -> StatusCode {
-        let body = (method == "POST").then(|| serde_json::json!({}));
-        self.call(user, method, uri, body).await.0
-    }
-
     async fn forbidden(
         &self,
         user: &str,
