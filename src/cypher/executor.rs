@@ -922,10 +922,17 @@ pub(crate) mod deadline {
             let capped = Deadline::client(Duration::from_secs(60), Some(Duration::from_millis(5)));
             assert_eq!(capped.source(), Source::Server);
             assert!(matches!(capped.error(), ExecError::Timeout { limit_ms: 5 }));
-            let shorter = Deadline::client(Duration::from_millis(5), Some(Duration::from_secs(60)));
+            // The client limit is far longer than any delay a loaded test
+            // runner puts between two steps (#915), here 6 ms.
+            let shorter = Deadline::client(Duration::from_secs(30), Some(Duration::from_secs(60)));
             assert_eq!(shorter.source(), Source::Client);
+            assert!(matches!(
+                shorter.error(),
+                ExecError::ClientTimeout { limit_ms: 30_000 }
+            ));
+            std::thread::sleep(Duration::from_millis(6));
             assert!(!shorter.expired());
-            assert!(shorter.remaining() <= Duration::from_millis(5));
+            assert!(shorter.remaining() <= Duration::from_secs(30));
         }
 
         #[test]
