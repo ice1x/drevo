@@ -37,7 +37,7 @@ const DEFAULT_RRF_K: f64 = 60.0;
 const MIN_CANDIDATES: usize = 20;
 
 /// The keys a `drevo.search.hybrid` config map accepts, as listed in errors.
-pub const CONFIG_KEYS: &str = "candidates, rrfK, mode, ftsMode, ftsFilter, weights";
+pub const CONFIG_KEYS: &str = "candidates, rrfK, mode, ftsMode, ftsFilter, weights, rerank";
 
 /// One retriever whose ranking is fused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +97,9 @@ pub struct Fused<Id> {
     pub fts_rank: Option<usize>,
     /// 1-based rank in the vector leg.
     pub vector_rank: Option<usize>,
+    /// The reranker's score, when the search was reranked and this
+    /// candidate was among the top ones scored ([`crate::rerank`]).
+    pub rerank_score: Option<f64>,
 }
 
 /// Fuse ranked candidate lists with (weighted) Reciprocal Rank Fusion.
@@ -132,6 +135,7 @@ pub fn rrf_fuse<Id: Copy + Eq + Hash + Ord>(
                     score: 0.0,
                     fts_rank: None,
                     vector_rank: None,
+                    rerank_score: None,
                 });
                 fused.len() - 1
             });
@@ -262,6 +266,101 @@ pub struct HybridConfig {
     pub fts_filter: Option<String>,
     /// Per-leg weights.
     pub weights: LegWeights,
+    /// Rerank the top fused candidates with the server's reranker
+    /// (`rerank`); `None` keeps the fused order.
+    pub rerank: Option<RerankConfig>,
+}
+
+/// The `rerank` key of a hybrid config: how many of the top fused
+/// candidates the reranker reads, and which property holds their text.
+///
+/// ```
+/// use drevo::cypher::hybrid::RerankConfig;
+///
+/// let rerank = RerankConfig::default();
+/// assert_eq!(rerank.top(5), 20);
+/// assert_eq!(rerank.property, None);
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RerankConfig {
+    /// How many of the top fused candidates are scored; `None` = `max(k, 20)`.
+    pub top: Option<usize>,
+    /// The property whose text is scored; `None` = the text the semantic
+    /// target of the searched label embeds, else the node's title and body.
+    pub property: Option<String>,
+}
+
+impl RerankConfig {
+    /// How many candidates are scored for `k` rows: `top`, by default
+    /// `max(k, 20)`.
+    #[must_use]
+    pub fn top(&self, k: usize) -> usize {
+        self.top.unwrap_or_else(|| k.max(MIN_CANDIDATES))
+    }
+
+    /// Parse the value of a `rerank` key: `true` (the defaults), `false`
+    /// (no rerank) or a map naming `top` and `property`.
+    ///
+    /// ```
+    /// use drevo::cypher::executor::Value;
+    /// use drevo::cypher::hybrid::RerankConfig;
+    ///
+    /// assert_eq!(RerankConfig::from_value(&Value::Bool(false)), Ok(None));
+    /// assert_eq!(RerankConfig::from_value(&Value::Bool(true)), Ok(Some(RerankConfig::default())));
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// A message naming the offending key when the value is neither a
+    /// boolean nor a map, a key is unknown, or a value has the wrong type.
+    pub fn from_value(value: &Value) -> Result<Option<Self>, String> {
+        let map = match value {
+            Value::Null | Value::Bool(false) => return Ok(None),
+            Value::Bool(true) => return Ok(Some(Self::default())),
+            Value::Map(map) => map,
+            other => {
+                return Err(format!(
+                    "rerank must be true, false or a map like {{top: 20, property: 'body'}}, \
+                     got {}",
+                    describe(other)
+                ))
+            }
+        };
+        let mut rerank = Self::default();
+        for (key, v) in map {
+            if matches!(v, Value::Null) {
+                continue;
+            }
+            match key.as_str() {
+                "top" => match v {
+                    Value::Integer(n) if *n >= 1 => {
+                        rerank.top = Some(usize::try_from(*n).unwrap_or(usize::MAX));
+                    }
+                    other => {
+                        return Err(format!(
+                            "rerank.top must be a positive integer, got {}",
+                            describe(other)
+                        ))
+                    }
+                },
+                "property" => match v {
+                    Value::String(name) => rerank.property = Some(name.clone()),
+                    other => {
+                        return Err(format!(
+                            "rerank.property must be a property name, got {}",
+                            describe(other)
+                        ))
+                    }
+                },
+                other => {
+                    return Err(format!(
+                        "unknown rerank key `{other}`; expected top, property"
+                    ))
+                }
+            }
+        }
+        Ok(Some(rerank))
+    }
 }
 
 impl Default for HybridConfig {
@@ -273,6 +372,7 @@ impl Default for HybridConfig {
             fts_match: FtsMatch::All,
             fts_filter: None,
             weights: LegWeights::default(),
+            rerank: None,
         }
     }
 }
@@ -351,6 +451,7 @@ impl HybridConfig {
                     }
                 },
                 "weights" => config.weights = parse_weights(v)?,
+                "rerank" => config.rerank = RerankConfig::from_value(v)?,
                 other => {
                     return Err(format!(
                         "unknown config key `{other}`; expected {CONFIG_KEYS}"
@@ -516,6 +617,89 @@ mod tests {
 
     fn s(text: &str) -> Value {
         Value::String(text.to_string())
+    }
+
+    // ── rerank (#900) ──────────────────────────────────────────────────────
+
+    fn rerank_of(value: Value) -> Result<Option<RerankConfig>, String> {
+        HybridConfig::from_value(&map(&[("rerank", value)])).map(|c| c.rerank)
+    }
+
+    #[test]
+    fn rerank_is_off_by_default() {
+        assert_eq!(HybridConfig::default().rerank, None);
+        assert_eq!(HybridConfig::from_value(&Value::Null).unwrap().rerank, None);
+    }
+
+    #[test]
+    fn rerank_true_and_false() {
+        assert_eq!(
+            rerank_of(Value::Bool(true)),
+            Ok(Some(RerankConfig::default()))
+        );
+        assert_eq!(rerank_of(Value::Bool(false)), Ok(None));
+        assert_eq!(rerank_of(Value::Null), Ok(None));
+    }
+
+    #[test]
+    fn rerank_map_sets_top_and_property() {
+        let rerank = rerank_of(map(&[
+            ("top", Value::Integer(5)),
+            ("property", s("summary")),
+        ]));
+        assert_eq!(
+            rerank,
+            Ok(Some(RerankConfig {
+                top: Some(5),
+                property: Some("summary".into())
+            }))
+        );
+        assert_eq!(rerank_of(map(&[])), Ok(Some(RerankConfig::default())));
+    }
+
+    #[test]
+    fn rerank_rejects_bad_values() {
+        assert_eq!(
+            rerank_of(s("yes")),
+            Err(
+                "rerank must be true, false or a map like {top: 20, property: 'body'}, got 'yes'"
+                    .into()
+            )
+        );
+        assert_eq!(
+            rerank_of(map(&[("top", Value::Integer(0))])),
+            Err("rerank.top must be a positive integer, got 0".into())
+        );
+        assert_eq!(
+            rerank_of(map(&[("property", Value::Integer(3))])),
+            Err("rerank.property must be a property name, got 3".into())
+        );
+        assert_eq!(
+            rerank_of(map(&[("depth", Value::Integer(3))])),
+            Err("unknown rerank key `depth`; expected top, property".into())
+        );
+    }
+
+    #[test]
+    fn rerank_is_a_listed_config_key() {
+        assert!(CONFIG_KEYS.ends_with(", rerank"), "{CONFIG_KEYS}");
+    }
+
+    #[test]
+    fn rerank_top_defaults_to_k_or_twenty_and_a_named_top_is_kept() {
+        let default = RerankConfig::default();
+        assert_eq!(default.top(5), 20);
+        assert_eq!(default.top(50), 50);
+        let five = RerankConfig {
+            top: Some(5),
+            property: None,
+        };
+        assert_eq!(five.top(3), 5);
+        assert_eq!(
+            five.top(10),
+            5,
+            "the rows past the top keep the fused order"
+        );
     }
 
     // ── rrf_fuse (ports drevo-mcp `test_rrf_fuse_*`) ──────────────────────
@@ -705,6 +889,7 @@ mod tests {
                 "weights",
                 map(&[("fts", Value::Float(0.5)), ("vector", Value::Integer(2))]),
             ),
+            ("rerank", map(&[("top", Value::Integer(8))])),
         ]));
         assert_eq!(
             config,
@@ -718,6 +903,10 @@ mod tests {
                     fts: 0.5,
                     vector: 2.0
                 },
+                rerank: Some(RerankConfig {
+                    top: Some(8),
+                    property: None
+                }),
             })
         );
         for (name, mode) in [

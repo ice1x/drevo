@@ -133,6 +133,11 @@ pub struct Config {
     /// gets `503` with `Retry-After`; `/health`, `/ready` and `/metrics` are
     /// always served.
     pub http_max_in_flight: usize,
+    /// The directory of the cross-encoder that reranks hybrid-search
+    /// candidates (#900), from `DREVO_RERANK_MODEL_DIR`; `None` (unset or
+    /// blank) leaves rerank off. Read only by a server built with the
+    /// `rerank-local` feature.
+    pub rerank_model_dir: Option<PathBuf>,
     /// How many recent commits each database remembers to classify a rejected
     /// explicit-transaction commit, from `DREVO_TX_CONFLICT_HISTORY` (issue
     /// #749; default [`drevo_core::conflict::DEFAULT_HISTORY`]).
@@ -537,6 +542,11 @@ impl Config {
             },
         };
 
+        let rerank_model_dir = getter("DREVO_RERANK_MODEL_DIR")
+            .map(|raw| raw.trim().to_string())
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from);
+
         let query_timeout = match getter("DREVO_QUERY_TIMEOUT_MS") {
             None => None,
             Some(raw) => match raw.trim().parse::<u64>() {
@@ -827,6 +837,7 @@ impl Config {
             idle_session_timeout,
             max_connections,
             http_max_in_flight,
+            rerank_model_dir,
             tx_conflict_history,
             tx_isolation,
             max_tx_writes,
@@ -957,6 +968,10 @@ pub enum RunError {
     /// The TLS certificate or key could not be read or used.
     #[error("cannot set up TLS: {0}")]
     Tls(String),
+    /// The reranker model in `DREVO_RERANK_MODEL_DIR` could not be loaded.
+    /// Fail fast, so a misconfigured rerank is loud rather than off.
+    #[error("cannot load the reranker from DREVO_RERANK_MODEL_DIR: {0}")]
+    Rerank(String),
 }
 
 /// Open the server's users from `<data_dir>/security.json` and create the
@@ -1252,6 +1267,48 @@ fn configure_native_query_embedder(
     Ok(())
 }
 
+/// Install the reranker of hybrid-search candidates (#900) from
+/// `DREVO_RERANK_MODEL_DIR`, when it is set and the `rerank-local` feature is
+/// built. With the variable unset, rerank stays off.
+#[cfg(feature = "rerank-local")]
+fn configure_reranker(
+    service: &crate::native_service::NativeService,
+    cfg: &Config,
+) -> Result<(), RunError> {
+    let Some(dir) = &cfg.rerank_model_dir else {
+        return Ok(());
+    };
+    let started = std::time::Instant::now();
+    let encoder = crate::rerank::local::CrossEncoder::load(dir)
+        .map_err(|e| RunError::Rerank(e.to_string()))?;
+    let model = crate::rerank::Reranker::model(&encoder).unwrap_or_default();
+    if service.set_reranker(std::sync::Arc::new(encoder)) {
+        tracing::info!(
+            model = %model,
+            load_ms = started.elapsed().as_millis() as u64,
+            "hybrid-search reranker installed"
+        );
+    }
+    Ok(())
+}
+
+/// Without the `rerank-local` feature there is no reranker to load: a set
+/// `DREVO_RERANK_MODEL_DIR` is reported and ignored.
+#[cfg(not(feature = "rerank-local"))]
+fn configure_reranker(
+    _service: &crate::native_service::NativeService,
+    cfg: &Config,
+) -> Result<(), RunError> {
+    if let Some(dir) = &cfg.rerank_model_dir {
+        tracing::warn!(
+            dir = %dir.display(),
+            "DREVO_RERANK_MODEL_DIR is set, but this server was built without the \
+             `rerank-local` feature; rerank stays off"
+        );
+    }
+    Ok(())
+}
+
 /// Open the database, bind the TCP listener, and serve until a
 /// shutdown signal is observed.
 ///
@@ -1438,6 +1495,8 @@ async fn run_native_durable(
     // `configure_query_embedder`; no-op unless the `embeddings-proxy` feature
     // is built.
     configure_native_query_embedder(&service, embeddings_store.clone())?;
+    // Opt-in reranker of hybrid-search candidates (#900).
+    configure_reranker(&service, &cfg)?;
 
     // Shared multi-database catalog (issue #523): built once and handed to both
     // the HTTP state and the Bolt listener so `CREATE DATABASE` / `USE` and a

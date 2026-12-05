@@ -1,7 +1,8 @@
 # Stage 1: Builder - compile the server binary in a full Rust toolchain.
-# Pinned to 1.88: the workspace's `time` dependency raised its MSRV to 1.88,
-# so the previous rust:1.85 base failed the release build (task 00163).
-FROM rust:1.88-slim-bookworm AS builder
+# Pinned to 1.94: the `rerank-local` feature compiled in below needs it on
+# amd64 (candle-core 0.11.1 uses AVX-512 intrinsics, #900). Earlier pins:
+# 1.88 for the `time` dependency (task 00163), 1.85 before that.
+FROM rust:1.94-slim-bookworm AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         pkg-config \
@@ -26,6 +27,8 @@ COPY drevo-auth/ drevo-auth/
 # by manifest parsing (we never run `cargo bench` in this stage).
 # Locked by `tests/dockerfile_tests.rs::dockerfile_copies_every_cargo_manifest_target_dir`.
 COPY benches/ benches/
+# The `[[example]]` blocks (`rerank_latency`, #900) are parsed the same way.
+COPY examples/ examples/
 # Phase 16 task 00115 promoted the repo to a Cargo workspace with
 # `drevo-py` as the second member. Cargo refuses to load *any* workspace
 # manifest if a declared member's Cargo.toml is missing - even when the
@@ -71,7 +74,7 @@ COPY static/ static/
 # (The Cargo library default stays dependency-free; this opinionated default is
 # the deploy image only.) Locked by
 # `tests/dockerfile_tests.rs::dockerfile_features_are_build_arg_overridable`.
-ARG CARGO_FEATURES="http,embeddings-proxy,format-cbor,format-msgpack,wal-zstd,grpc,arrow-flight,auth,bolt-tls,oidc,encryption"
+ARG CARGO_FEATURES="http,embeddings-proxy,format-cbor,format-msgpack,wal-zstd,grpc,arrow-flight,auth,bolt-tls,oidc,encryption,rerank-local"
 # The version the built server reports (`/`, `/status`, Bolt `server` agent,
 # metrics). `.git` is excluded from the build context, so `build.rs` cannot run
 # `git describe` here and would fall back to `CARGO_PKG_VERSION` (0.0.0, since the

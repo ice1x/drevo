@@ -219,6 +219,9 @@ pub struct NativeService {
     /// the durable engine.
     #[cfg(feature = "http")]
     embedder: std::sync::OnceLock<std::sync::Arc<dyn crate::embeddings::TextEmbedder>>,
+    /// The reranker of hybrid-search candidates (#900), when the operator
+    /// configured one - installed once at startup, read lock-free afterwards.
+    reranker: std::sync::OnceLock<std::sync::Arc<dyn crate::rerank::Reranker>>,
     /// Compact the WAL (and trim the change-feed) after this many appended
     /// ops since the last compaction - the runtime bound on log growth
     /// (reopen-time compaction alone lets a long-running server's log grow
@@ -689,6 +692,7 @@ impl NativeService {
             indexes,
             #[cfg(feature = "http")]
             embedder: std::sync::OnceLock::new(),
+            reranker: std::sync::OnceLock::new(),
             compact_every_ops,
             last_compact_head,
             compacting: AtomicBool::new(false),
@@ -738,6 +742,19 @@ impl NativeService {
         self.embedder.set(embedder).is_ok()
     }
 
+    /// Install the reranker of hybrid-search candidates (once; later calls
+    /// return `false` and change nothing). A search reranks only when its
+    /// config asks for it (`rerank: true`).
+    pub fn set_reranker(&self, reranker: std::sync::Arc<dyn crate::rerank::Reranker>) -> bool {
+        self.reranker.set(reranker).is_ok()
+    }
+
+    /// The installed reranker, if any.
+    #[must_use]
+    pub fn reranker(&self) -> Option<&std::sync::Arc<dyn crate::rerank::Reranker>> {
+        self.reranker.get()
+    }
+
     /// An ephemeral (non-durable) service - the same serving stack over an
     /// in-memory graph, for tests and embedded use.
     pub fn in_memory() -> Self {
@@ -754,6 +771,7 @@ impl NativeService {
             indexes,
             #[cfg(feature = "http")]
             embedder: std::sync::OnceLock::new(),
+            reranker: std::sync::OnceLock::new(),
             compact_every_ops: Self::DEFAULT_COMPACT_EVERY_OPS,
             last_compact_head: AtomicU64::new(0),
             compacting: AtomicBool::new(false),
@@ -1273,6 +1291,7 @@ impl NativeService {
             embedder: self.embedder.get(),
             #[cfg(not(feature = "http"))]
             embedder: None,
+            reranker: self.reranker.get(),
             semantic: Some(self),
             in_transaction: false,
             tx: Some((&self.graph, tx)),
@@ -1961,6 +1980,7 @@ impl NativeService {
                                 embedder: self.embedder.get(),
                                 #[cfg(not(feature = "http"))]
                                 embedder: None,
+                                reranker: self.reranker.get(),
                                 semantic: Some(self),
                                 in_transaction: true,
                                 tx: Some((&self.graph, tx)),
@@ -2081,6 +2101,7 @@ impl NativeService {
                         embedder: self.embedder.get(),
                         #[cfg(not(feature = "http"))]
                         embedder: None,
+                        reranker: self.reranker.get(),
                         semantic: Some(self),
                         in_transaction: true,
                         tx: Some((&self.graph, tx)),
@@ -4037,6 +4058,7 @@ impl NativeService {
             embedder: self.embedder.get(),
             #[cfg(not(feature = "http"))]
             embedder: None,
+            reranker: self.reranker.get(),
             // The native semantic control plane - `semantic.register/status`
             // manage this service's registry instead of a KV secondary (#447).
             semantic: Some(self),

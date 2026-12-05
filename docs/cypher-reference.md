@@ -935,7 +935,7 @@ built in (see [Triggers](#triggers)); there is no support for user-defined, othe
 | `drevo.embed.fastrp([config])`, `drevo.embed.fastrp.write(config)` | `node, embedding`; `nodesWritten, dimension, writeProperty` | A vector per node from the structure of the graph (FastRP): nodes with overlapping neighbourhoods get vectors that point the same way; streamed, or written to a node property that vector search reads - see [Structural embeddings (FastRP)](#structural-embeddings-fastrp) |
 | `drevo.stableMatching(proposerLabel, acceptorLabel, relType, rankProperty)` | `proposer, acceptor, proposerRank, acceptorRank` | Gale-Shapley stable matching between two sides that rank each other with `relType` edges (lower `rankProperty` = preferred); proposer-optimal, only mutually-ranked pairs match, one row per matched pair (issue #541) |
 | `drevo.path.weighted(start, end, options)` | `path, cost` | The lowest-cost path from `start` to `end` over a numeric relationship property, chosen relationship types and direction, by A* or bidirectional Dijkstra - see [Weighted paths](#weighted-paths) |
-| `drevo.search.hybrid(query, label, embeddingProperty, k[, config])`, `drevo.search.hybridRelationships(query, type, …)` | `node` or `rel`, `score`, `ftsRank`, `vectorRank`, `mode` | BM25 and embedding similarity fused with Reciprocal Rank Fusion, best first - see [Hybrid search](#hybrid-search-780) |
+| `drevo.search.hybrid(query, label, embeddingProperty, k[, config])`, `drevo.search.hybridRelationships(query, type, …)` | `node` or `rel`, `score`, `ftsRank`, `vectorRank`, `mode`, `rerankScore` | BM25 and embedding similarity fused with Reciprocal Rank Fusion, best first, optionally reranked by a cross-encoder - see [Hybrid search](#hybrid-search-780) |
 | `drevo.graph.expand(seeds[, config])` | `node, distance, via, truncated` | The seeds and every node within `hops` of them, each once at its shortest distance with the relationship that reached it, in a fixed order - see [Graph expansion](#graph-expansion) |
 | `drevo.rag.retrieve(query[, config])` | `node, seedScore, distance, pprScore, rank, via, truncated, scope, decider` | The nodes that answer a question, best first: hybrid-search seeds, then their neighbourhood ranked by Personalized PageRank, distance or walk order - see [Graph-RAG retrieval](#graph-rag-retrieval) |
 | `drevo.rag.context(query[, config])` | `text, tokens, format, nodeIds, relIds, truncated, mode, traceId, scope, decider` | The same nodes and the relationships between them written as LLM-ready text (markdown, triples or JSON) within a token budget - see [Graph-RAG retrieval](#graph-rag-retrieval) |
@@ -2918,7 +2918,7 @@ and a paraphrase both land near the top.
 
 ```text
 CALL drevo.search.hybrid(query, label, embeddingProperty, k[, config])
-YIELD node, score, ftsRank, vectorRank, mode
+YIELD node, score, ftsRank, vectorRank, mode, rerankScore
 ```
 
 ```cypher
@@ -2943,6 +2943,7 @@ RETURN node.title, score, ftsRank, vectorRank, mode
 | `ftsMode` | `'all'` | what the BM25 ranking takes: `'all'` - a node holding all of the query; `'any'` - a node holding any word of it, as in [`fts.search`](#procedures) |
 | `ftsFilter` | `null` | a label the BM25 ranking is restricted to (BM25 otherwise covers every node) |
 | `weights` | `{fts: 1.0, vector: 1.0}` | multiplies each ranking's reciprocal rank; finite numbers ≥ 0, not all zero (`{fts: 0, vector: 0}` is refused with "weights must not all be zero"). A node only a `0`-weighted ranking found is left out |
+| `rerank` | `false` | `true` or `{top, property}`: reorder the top fused nodes with the server's reranker, see [Rerank](#rerank-900) |
 
 An unknown key, a config that is not a map, `k < 1`, a negative `rrfK` or a
 wrong-typed value fail with an error naming the key.
@@ -2981,6 +2982,49 @@ CALL drevo.search.hybridRelationships('who mentors whom', 'RELATES_TO', 'fact_em
 YIELD rel, score, mode
 RETURN rel, score, mode
 ```
+
+#### Rerank (#900)
+
+Reciprocal Rank Fusion knows only where each ranking put a node; it never
+reads the question and the node together. With `rerank: true` the server sends
+the question and the text of each of the top fused nodes to a cross-encoder,
+a small model that reads both and scores how well the text answers the
+question, and reorders those nodes by its scores:
+
+```text
+CALL drevo.search.hybrid('why does login time out after the release', 'Ticket', 'embedding', 5,
+                         {rerank: true})
+YIELD node, score, rerankScore
+RETURN node.title, score, rerankScore
+```
+
+| `rerank` key | Default | Meaning |
+|---|---|---|
+| `top` | `max(k, 20)` | how many of the top fused nodes are scored; the ones after them keep their fused order |
+| `property` | the text of the semantic target | the property holding the text that is scored |
+
+The text scored is the `property` when one is named, else the text property of
+the [semantic target](#semantic-index-control-plane-251-phase-21) registered for `label` and
+`embeddingProperty` (the text its embeddings were made from), else the node's
+`title` and `body`. A node without that text is not sent and comes after the
+scored ones. Each row's `rerankScore` is the model's score, `null` for a row
+that was not scored or a search without `rerank`; `score`, `ftsRank` and
+`vectorRank` stay the fused ones. Equal scores keep the fused order. The
+relationship twin takes `rerank` too; there the text is `property`, else the
+text property of the relationship semantic target.
+
+The reranker runs inside the server, on CPU, and is set up by the operator:
+a server built with the `rerank-local` feature (the published Docker image is)
+loads the model in `DREVO_RERANK_MODEL_DIR` at startup, see the
+[admin guide](admin-guide.md#2-configuration). Without one, `rerank: true`
+fails with a message naming that setting, and a search without `rerank` is
+unchanged. The model reads up to 512 tokens of the question and a text
+together; a longer text is cut. With the multilingual
+`cross-encoder/mmarco-mMiniLMv2-L12-H384-v1`, scoring 20 passages of about 80
+words took 0.6 s and 50 took 1.6 s on an Apple M1 Max (#900), so `top`
+trades speed for depth. [`drevo.rag.evaluate`](#evaluate-strategies) compares
+the order with and without it on your own questions (strategy
+`'hybrid+rerank'`).
 
 ### Personalized PageRank
 
@@ -3199,6 +3243,7 @@ The statement timeout (`DREVO_QUERY_TIMEOUT_MS`) is checked between stages.
 | `embeddingProperty` | `'embedding'` | the property holding those embeddings |
 | `k` | `8` | how many seeds the search returns |
 | `candidates`, `rrfK`, `mode` | `max(k, 20)`, `60`, `'auto'` | as in [`drevo.search.hybrid`](#hybrid-search-780) |
+| `rerank` | `false` | reorder the seeds with the server's reranker, as in [`drevo.search.hybrid`](#rerank-900) |
 | `ftsMode` | `'any'` | what the BM25 leg of the seed search takes: `'any'` - a node holding any word of the question, so a question in plain language finds the nodes sharing the most, and the rarest, of its words; `'all'` - only a node holding all of it, as `fts.search` does by default |
 | `hops` | `2` | as in [`drevo.graph.expand`](#graph-expansion) |
 | `direction`, `relTypes`, `labels`, `perNodeLimit`, `maxNodes`, `asOf` | `'both'`, `null`, `null`, `25`, `200`, `null` | as in [`drevo.graph.expand`](#graph-expansion); `direction` also orients PageRank |
@@ -4200,6 +4245,7 @@ ones - shared by all strategies, plus `strategies`, a list of:
 | `'vector'` | the `k` nodes of `label` closest to the question by `embeddingProperty`, as `drevo.semantic.query` ranks them - the baseline. Needs a `label` and a server-side embedder |
 | `'fts'` | the `k` best BM25 matches |
 | `'hybrid'` | the `k` hits of `drevo.search.hybrid` (in the config's `mode`) |
+| `'hybrid+rerank'` | the same hits reordered by the server's reranker ([`rerank`](#rerank-900), with the config's `rerank` map or the defaults). Needs a reranker |
 | `'hybrid+expand'` | those hits, then their neighbourhood within `hops`, nearest first (`rank: 'distance'`) |
 | `'rag'` | the full `drevo.rag.context` pipeline, ranked by Personalized PageRank (`rank: 'ppr'`) |
 | `'rag-global'` | the same pipeline in the global scope (`scope: 'global'`, the config's `communityLayer`): the communities best matching the question, then their members. Needs community summaries in that layer - run [`drevo.community.summarize`](#communities) first |
@@ -4208,7 +4254,8 @@ ones - shared by all strategies, plus `strategies`, a list of:
 
 The default is every strategy this server can run with the config: `'fts'`,
 `'hybrid'`, `'hybrid+expand'` and `'rag'`, with `'vector'` first when there is
-an embedder and a `label`, and `'rag-global'` last when `communityLayer`
+an embedder and a `label`, `'hybrid+rerank'` after `'hybrid'` when there is a
+reranker, and `'rag-global'` last when `communityLayer`
 (default `'default'`) holds a `:Community`. `'rag'` always runs the local
 scope, whatever `scope` the config gives, so the two compare local against
 global retrieval on one gold set. Every strategy writes its nodes as

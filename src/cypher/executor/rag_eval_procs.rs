@@ -20,6 +20,7 @@ use crate::rag::eval::{
 };
 use crate::rag::serialize::{render, Rendered};
 use crate::rag::{RankedNode, Subgraph};
+use crate::rerank::RERANK_SETUP;
 
 /// `CALL drevo.rag.evaluate(questions[, config])`.
 pub(super) const EVALUATE: &str = "drevo.rag.evaluate";
@@ -200,19 +201,18 @@ impl Executor<'_> {
         config: &RagConfig,
     ) -> ExecResultT<Result<Vec<Strategy>, String>> {
         let has_embedder = self.native_embedder.is_some();
+        let has_reranker = self.native_reranker.is_some();
         let Some(named) = named else {
             let vector = (has_embedder && config.label.is_some()).then_some(Strategy::Vector);
+            let rerank = has_reranker.then_some(Strategy::HybridRerank);
             let global = self
                 .has_visible_community(&config.community_layer)?
                 .then_some(Strategy::RagGlobal);
             return Ok(Ok(vector
                 .into_iter()
-                .chain([
-                    Strategy::Fts,
-                    Strategy::Hybrid,
-                    Strategy::HybridExpand,
-                    Strategy::Rag,
-                ])
+                .chain([Strategy::Fts, Strategy::Hybrid])
+                .chain(rerank)
+                .chain([Strategy::HybridExpand, Strategy::Rag])
                 .chain(global)
                 .collect()));
         };
@@ -228,6 +228,10 @@ impl Executor<'_> {
                 Strategy::Vector if config.label.is_none() => "strategy 'vector' needs a \
                      `label` whose `embeddingProperty` vectors it ranks"
                     .to_string(),
+                Strategy::HybridRerank if !has_reranker => format!(
+                    "strategy 'hybrid+rerank' needs a reranker, and this server has none; \
+                     {RERANK_SETUP}"
+                ),
                 Strategy::Vector if !has_embedder => "strategy 'vector' needs a server-side \
                      embedder (DREVO_EMBEDDINGS_UPSTREAM), and this server has none; leave it \
                      out of `strategies`"
@@ -443,6 +447,16 @@ impl Executor<'_> {
                 self.rag_seeds(name, query, &fts, span)?.0
             }
             Strategy::Hybrid => self.rag_seeds(name, query, config, span)?.0,
+            Strategy::HybridRerank => {
+                let rerank = RagConfig {
+                    hybrid: crate::cypher::hybrid::HybridConfig {
+                        rerank: Some(config.hybrid.rerank.clone().unwrap_or_default()),
+                        ..config.hybrid.clone()
+                    },
+                    ..config.clone()
+                };
+                self.rag_seeds(name, query, &rerank, span)?.0
+            }
             Strategy::HybridExpand
             | Strategy::Rag
             | Strategy::RagGlobal

@@ -387,6 +387,7 @@ fn the_config_holds_no_secrets() {
             "perNodeLimit",
             "rank",
             "relTypes",
+            "rerank",
             "rrfK",
             "scope",
             "scopeDecider",

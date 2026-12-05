@@ -45,7 +45,7 @@ use crate::traversal::ExpandOptions;
 /// The keys a `drevo.rag.retrieve` / `drevo.rag.context` config map
 /// accepts, as listed in errors.
 pub const CONFIG_KEYS: &str =
-    "label, embeddingProperty, k, candidates, rrfK, mode, ftsMode, hops, \
+    "label, embeddingProperty, k, candidates, rrfK, mode, ftsMode, rerank, hops, \
      direction, relTypes, labels, excludeLabels, perNodeLimit, maxNodes, asOf, rank, source, \
      tokenBudget, tokenizer, format, textProperties, maxBodyChars, includeProvenance, scope, \
      globalThreshold, globalHint, communityLayer, scopeDecider, session, trace";
@@ -313,7 +313,7 @@ impl RagConfig {
         ]);
         for (key, v) in map {
             match key.as_str() {
-                "candidates" | "rrfK" | "mode" => {
+                "candidates" | "rrfK" | "mode" | "rerank" => {
                     search.insert(key.clone(), v.clone());
                     continue;
                 }
@@ -533,6 +533,9 @@ impl RagConfig {
             "rrfK": self.hybrid.rrf_k,
             "mode": self.hybrid.mode.as_str(),
             "ftsMode": fts_mode_name(self.hybrid.fts_match),
+            "rerank": self.hybrid.rerank.as_ref().map_or(Json::Bool(false), |r| {
+                json!({"top": r.top, "property": r.property})
+            }),
             "hops": self.expand.hops,
             "direction": direction,
             "relTypes": self.expand.rel_types.as_deref().map(strings),
@@ -802,13 +805,54 @@ mod tests {
     }
 
     #[test]
+    fn rerank_is_passed_to_the_search() {
+        use crate::cypher::hybrid::RerankConfig;
+        assert_eq!(parse(&[]).unwrap().hybrid.rerank, None);
+        assert_eq!(
+            parse(&[("rerank", Value::Bool(true))])
+                .unwrap()
+                .hybrid
+                .rerank,
+            Some(RerankConfig::default())
+        );
+        let top = parse(&[("rerank", map(&[("top", Value::Integer(7))]))]).unwrap();
+        assert_eq!(top.hybrid.rerank.and_then(|r| r.top), Some(7));
+        assert_eq!(
+            refused(&[("rerank", s("always"))]),
+            "rerank must be true, false or a map like {top: 20, property: 'body'}, got 'always'"
+        );
+    }
+
+    #[test]
+    fn rerank_round_trips_through_json() {
+        let off: serde_json::Value = serde_json::from_str(&parse(&[]).unwrap().to_json()).unwrap();
+        assert_eq!(off["rerank"], serde_json::json!(false));
+        let config = parse(&[(
+            "rerank",
+            map(&[("top", Value::Integer(7)), ("property", s("summary"))]),
+        )])
+        .unwrap();
+        let json: serde_json::Value = serde_json::from_str(&config.to_json()).unwrap();
+        assert_eq!(
+            json["rerank"],
+            serde_json::json!({"top": 7, "property": "summary"})
+        );
+        let back = RagConfig::from_value(
+            &crate::cypher::executor::json_to_value(&json),
+            ExpandCeilings::default(),
+        )
+        .unwrap();
+        assert_eq!(back.hybrid.rerank, config.hybrid.rerank);
+    }
+
+    #[test]
     fn every_error_names_its_key() {
         let cases: Vec<(Vec<(&str, Value)>, &str)> =
             vec![
             (
                 vec![("depth", Value::Integer(2))],
                 "unknown config key `depth`; expected label, embeddingProperty, k, candidates, \
-                 rrfK, mode, ftsMode, hops, direction, relTypes, labels, excludeLabels, \
+                 rrfK, mode, ftsMode, rerank, hops, direction, relTypes, labels, excludeLabels, \
                  perNodeLimit, \
                  maxNodes, asOf, rank, source, tokenBudget, tokenizer, format, textProperties, \
                  maxBodyChars, includeProvenance, scope, globalThreshold, globalHint, \
