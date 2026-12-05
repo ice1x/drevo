@@ -81,3 +81,24 @@ def test_a_bad_config_is_refused_first(drevo_db: drevo.Drevo) -> None:
         drevo_db.execute("CALL drevo.extract.entities('x', {chunk: 1}) YIELD name RETURN name")
     with pytest.raises(drevo.CypherError, match="needs a `source`"):
         drevo_db.execute("CALL drevo.extract.ingest('x', {}) YIELD facts RETURN facts")
+
+
+def test_the_local_engine_without_a_model_names_its_setting(
+    drevo_db: drevo.Drevo, fake: Faker
+) -> None:
+    text = fake.paragraph()
+    for query in [
+        "CALL drevo.extract.entities($text, {engine: 'local'}) YIELD name RETURN name",
+        "CALL drevo.extract.ingest($text, {engine: 'local', source: {id: 'journal-1'}}) "
+        "YIELD entities RETURN entities",
+    ]:
+        with pytest.raises(drevo.CypherError, match="DREVO_NER_MODEL_DIR"):
+            drevo_db.execute(query, {"text": text})
+    with pytest.raises(drevo.CypherError, match="engine must be 'llm' or 'local', got 'spacy'"):
+        drevo_db.execute(
+            "CALL drevo.extract.entities('x', {engine: 'spacy'}) YIELD name RETURN name"
+        )
+    status = drevo_db.execute(
+        "CALL drevo.extract.status() YIELD engines, nerModel RETURN engines, nerModel"
+    ).rows
+    assert status == [{"engines": [], "nerModel": None}]

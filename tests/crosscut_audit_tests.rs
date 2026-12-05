@@ -322,6 +322,44 @@ fn ci_checks_rerank_local_on_its_own_toolchain() {
     );
 }
 
+/// The `ner-local` feature (#902) runs candle like `rerank-local`, so it
+/// needs Rust 1.94 too: the MSRV job leaves it out of the MSRV toolchain
+/// and checks it on 1.94, and CI lints it and runs its tests.
+#[test]
+fn ci_checks_ner_local_on_its_own_toolchain() {
+    let ci = read(".github/workflows/ci.yml");
+    assert!(
+        ci.contains("and .key != \"ner-local\""),
+        "the MSRV check must leave out ner-local, which needs Rust 1.94"
+    );
+    assert!(
+        ci.contains("cargo +1.94 check --features ner-local"),
+        "the MSRV job must check ner-local on Rust 1.94"
+    );
+    assert!(
+        ci.contains("cargo clippy --all-targets --features ner-local -- -D warnings"),
+        "CI must lint the ner-local feature"
+    );
+    assert!(
+        ci.contains("--features ner-local --lib --test ner_local_tests"),
+        "CI must run the ner-local tests"
+    );
+    let cargo = read("Cargo.toml");
+    let feature = cargo
+        .lines()
+        .position(|l| l.starts_with("ner-local ="))
+        .expect("the ner-local feature");
+    let comment: Vec<&str> = cargo.lines().take(feature).collect();
+    assert!(
+        comment
+            .iter()
+            .rev()
+            .take(4)
+            .any(|l| l.contains("needs Rust 1.94")),
+        "Cargo.toml must say which Rust ner-local needs"
+    );
+}
+
 /// The `embeddings-local` feature (#901) runs candle like `rerank-local`,
 /// so it needs Rust 1.94 too: the MSRV job leaves it out of the MSRV
 /// toolchain and checks it on 1.94, and CI lints it and runs its tests.

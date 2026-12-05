@@ -385,6 +385,10 @@ jobs:
       # downloaded.
       - name: Run embeddings-local feature tests (nextest)
         run: cargo nextest run --no-fail-fast --features embeddings-local --lib --test embeddings_local_tests -E 'binary(embeddings_local_tests) | (kind(lib) & test(embeddings::))'
+      # `ner-local` (#902): the GLiNER tagger of `engine: 'local'`; its tests
+      # write a tiny model, nothing is downloaded.
+      - name: Run ner-local feature tests (nextest)
+        run: cargo nextest run --no-fail-fast --features ner-local --lib --test ner_local_tests -E 'binary(ner_local_tests) | (kind(lib) & test(extract::gliner))'
       # Logging in to gRPC and Arrow Flight (issue #634): needs the users
       # (`auth`) and both services.
       - name: Run gRPC / Arrow Flight login tests (nextest)
@@ -467,6 +471,7 @@ jobs:
       # Issue #900 - the local cross-encoder reranker and its example.
       - run: cargo clippy --all-targets --features rerank-local -- -D warnings
       - run: cargo clippy --all-targets --features embeddings-local -- -D warnings
+      - run: cargo clippy --all-targets --features ner-local -- -D warnings
       # Issue #582 - drevo-core's binary WAL paths and their tests.
       - run: cargo clippy -p drevo-core --all-targets --features wal-cbor,wal-msgpack,wal-zstd,encryption -- -D warnings
       # The server's encryption at rest and its tests and bench.
@@ -612,13 +617,15 @@ jobs:
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
           targets: wasm32-unknown-unknown
-      # Every feature but `rerank-local` and `embeddings-local`, which need
-      # Rust 1.94 (#900, #901) and are checked on that toolchain below.
+      # Every feature but `rerank-local`, `embeddings-local` and `ner-local`,
+      # which need Rust 1.94 (#900, #901, #902) and are checked on that
+      # toolchain below.
       - name: cargo check (every feature the MSRV builds)
         run: |
           features=$(cargo metadata --no-deps --format-version 1 \
             | jq -r '.packages[] | select(.name == "drevo") | .features | to_entries
                      | map(select(.key != "rerank-local" and .key != "embeddings-local"
+                                  and .key != "ner-local"
                                   and .key != "default"
                                   and .value != ["dep:" + .key]))
                      | map(.key) | join(",")')
@@ -641,6 +648,7 @@ jobs:
           toolchain: "1.94"
       - run: cargo +1.94 check --features rerank-local
       - run: cargo +1.94 check --features embeddings-local
+      - run: cargo +1.94 check --features ner-local
 
   # Phase 9 task 00058 - coverage-guided fuzz smoke run for the FTS
   # tokenizer. cargo-fuzz needs nightly Rust + libFuzzer; the job is

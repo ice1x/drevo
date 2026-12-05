@@ -351,8 +351,9 @@ struct Job {
     config: Value,
     options: ExtractOptions,
     pipeline: Pipeline,
-    /// Whether its items need the chat model: they wait while none is
-    /// configured.
+    /// For a community job, whether its items need the chat model: they
+    /// wait while none is configured. An extract job waits for the engines
+    /// its options need ([`crate::extract::ready`]).
     needs_model: bool,
 }
 
@@ -580,18 +581,23 @@ fn pass(
     if jobs.is_empty() {
         return None;
     }
-    // Jobs that need the chat model wait while none is configured. When
-    // every active job does, sleep until woken, which installing an
-    // endpoint does.
-    let model = crate::extract::installed().is_some();
-    if !model && jobs.iter().all(|j| j.needs_model) {
+    // Jobs whose models are not installed wait: an extract job for the
+    // engines its options need, a community job for the chat model. When
+    // every active job waits, sleep until woken, which installing a model
+    // does.
+    let chat = crate::extract::installed().is_some();
+    let can_run = |job: &Job| match job.pipeline {
+        Pipeline::Extract => crate::extract::ready(&job.options, job.options.ingest_want()).is_ok(),
+        Pipeline::Community => !job.needs_model || chat,
+    };
+    if !jobs.iter().any(can_run) {
         return None;
     }
     let settings = super::settings();
     let now_ms = crate::model::now_ms();
     let mut next_at: Option<i64> = None;
     'jobs: for job in jobs {
-        if job.needs_model && !model {
+        if !can_run(&job) {
             continue;
         }
         loop {

@@ -16,6 +16,7 @@
 //!     language: "auto",
 //!     entities: true,
 //!     facts: true,
+//!     known: &[],
 //! });
 //! assert!(prompt.contains("PERSON, ORGANIZATION"));
 //! assert!(prompt.contains("A novel about publishing."));
@@ -36,6 +37,9 @@ pub struct PromptOptions<'a> {
     pub entities: bool,
     /// Whether to ask for facts.
     pub facts: bool,
+    /// Entities already found in the text, as name and type: facts name
+    /// them this way (`engine: 'local'` finds the entities first).
+    pub known: &'a [(String, String)],
 }
 
 /// The follow-up sent once when an answer was not the JSON object asked for.
@@ -79,6 +83,17 @@ pub fn system_prompt(options: &PromptOptions<'_>) -> String {
     if !options.facts {
         p.push_str("Leave \"facts\" empty; report entities only.\n");
     }
+    if !options.known.is_empty() {
+        let known: Vec<String> = options
+            .known
+            .iter()
+            .map(|(name, entity_type)| format!("{name} ({entity_type})"))
+            .collect();
+        p.push_str(&format!(
+            "Entities already found in the text (name facts with these): {}\n",
+            known.join(", ")
+        ));
+    }
     if !options.language.eq_ignore_ascii_case("auto") {
         p.push_str(&format!(
             "The text is in {}; keep names and quotes in that language.\n",
@@ -113,6 +128,7 @@ mod tests {
             language: "auto",
             entities: true,
             facts: true,
+            known: &[],
         }
     }
 
@@ -177,6 +193,28 @@ mod tests {
         o.entities = false;
         let p = system_prompt(&o);
         assert!(p.contains("Leave \"entities\" empty"), "{p}");
+    }
+
+    #[test]
+    fn the_prompt_names_the_entities_already_found() {
+        let types = strings(&["PERSON", "ORGANIZATION"]);
+        let known = vec![
+            ("Dana Scully".to_string(), "PERSON".to_string()),
+            ("Acme".to_string(), "ORGANIZATION".to_string()),
+        ];
+        let mut o = options(&types, None);
+        o.entities = false;
+        o.known = &known;
+        let p = system_prompt(&o);
+        assert!(
+            p.contains(
+                "Entities already found in the text (name facts with these): \
+                 Dana Scully (PERSON), Acme (ORGANIZATION)"
+            ),
+            "{p}"
+        );
+        let p = system_prompt(&options(&types, None));
+        assert!(!p.contains("already found"), "none known, no line: {p}");
     }
 
     #[test]
