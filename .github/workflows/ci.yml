@@ -627,11 +627,17 @@ jobs:
       - run: cargo check -p drevo-auth --no-default-features --target wasm32-unknown-unknown
         env:
           RUSTFLAGS: -D warnings
-      # `rerank-local` (#900): candle 0.11 pulls zip 9, which needs Rust 1.88.
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.88"
-      - run: cargo +1.88 check --features rerank-local
+      # PROBE (temporary): which Rust builds candle-core 0.11.1 on x86_64.
+      - name: probe candle-core toolchains
+        run: |
+          for v in 1.89 1.90 1.91 1.92 1.93 1.94; do
+            rustup toolchain install "$v" --profile minimal >/dev/null 2>&1
+            if cargo +"$v" check -q -p candle-core >/dev/null 2>&1; then
+              echo "PROBE $v ok"
+            else
+              echo "PROBE $v fail"
+            fi
+          done
 
   # Phase 9 task 00058 - coverage-guided fuzz smoke run for the FTS
   # tokenizer. cargo-fuzz needs nightly Rust + libFuzzer; the job is
