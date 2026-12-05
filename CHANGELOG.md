@@ -8,6 +8,20 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Added
 
+- **Node similarity and link prediction** (issue #906).
+  `CALL drevo.similarity.neighbours([config]) YIELD node1, node2,
+  similarity` gives, for each node, the nodes most alike it by their
+  neighbours (`jaccard`, `overlap` or `cosine`, weighted by a relationship
+  property when one is named), with `topK`, `similarityCutoff`, `labels`,
+  `relationshipTypes` and `direction`. `CALL drevo.linkprediction.score(a,
+  b[, config]) YIELD score` scores how likely a relationship between two
+  nodes is (`commonNeighbours`, `adamicAdar`, `resourceAllocation`,
+  `preferentialAttachment`, `totalNeighbours`), and
+  `drevo.linkprediction.top` returns the best pairs not yet linked, leaving
+  out pairs joined by an `exclude` type such as a reviewer's `NOT_LINKED`.
+  The scores follow Neo4j GDS; all three only read and see the graph as
+  the signed-in user may.
+
 - **Entity resolution: a rejected pair is not offered again** (issue #899).
   `CALL drevo.entity.reject(a, b) YIELD a, b, created` records that two
   nodes are not the same thing, as one `NOT_SAME_AS` relationship between
