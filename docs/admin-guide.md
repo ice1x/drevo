@@ -56,6 +56,7 @@ redb file, so it never contends for redb's single-process lock).
 | `DREVO_RERANK_MODEL_DIR` | unset (off) | A cross-encoder that reranks hybrid-search candidates when a search asks for `rerank: true`: a directory holding its `config.json`, `tokenizer.json` and `model.safetensors` (an XLM-RoBERTa sequence classifier, such as `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1`). Loaded once at startup, on CPU; a directory that does not load stops the server. The server never downloads a model: put the files there, for a container on a mounted volume. Needs the `rerank-local` feature (in the published image). See [Rerank](cypher-reference.md#rerank-900). |
 | `DREVO_EMBEDDINGS_LOCAL_DIR` | unset (off) | A sentence-embedding model run on CPU inside the server, in place of an embeddings upstream: a directory holding its `config.json`, `tokenizer.json`, `model.safetensors` and, when it has one, `1_Pooling/config.json` (a BERT model such as `intfloat/multilingual-e5-small` or `cointegrated/rubert-tiny2`). Loaded once at startup; a directory that does not load stops the server. The server never downloads a model: put the files there, for a container on a mounted volume. Needs the `embeddings-local` feature (in the published image). See [Local embedder](cypher-reference.md#local-embedder-901). |
 | `DREVO_EMBEDDINGS_LOCAL_PREFIX` | unset | Text put before every input of the local model, kept as given: `query: ` (with the space) for e5 models. |
+| `DREVO_NER_MODEL_DIR` | unset (off) | A GLiNER span model that finds entity mentions for `engine: 'local'` of `drevo.extract.*`, on CPU, with no chat endpoint: a directory holding `gliner_config.json`, `model.safetensors`, `tokenizer.json` and `encoder_config.json` (see [Local entity model](#local-entity-model-ner-local-opt-in)). Loaded once at startup; a directory that does not load stops the server. The server never downloads a model: put the files there, for a container on a mounted volume. Needs the `ner-local` feature (in the published image). |
 | `DREVO_EMBEDDINGS_BACKEND` | unset | `upstream` or `local`: which embedder serves when both an upstream and `DREVO_EMBEDDINGS_LOCAL_DIR` are configured. With both and no choice the server does not start. |
 | `DREVO_BOLT_PORT` | unset (off) | Serve Bolt on this port, same host as HTTP (Neo4j drivers, `cypher-shell`). |
 | `DREVO_TX_ISOLATION` | `snapshot` | When an explicit transaction may commit after others committed since it began. `snapshot`: unless one of those wrote a node or relationship it also wrote, or deleted an endpoint of a relationship it wrote. `serializable`: only if nothing at all was committed. A transaction can ask for its own with `drevo.isolation` in its metadata. See [Concurrency](cypher-reference.md#concurrency). |
@@ -511,6 +512,38 @@ entities and the cited facts are in the graph. A failed extraction is logged
 as a trigger failure and shows in `drevo.extract.status()`; the document stays.
 The trigger runs on one worker thread, one document at a time, so it suits
 short texts.
+
+### Local entity model (`ner-local`, opt-in)
+
+`engine: 'local'` of `drevo.extract.entities` and `drevo.extract.ingest`
+finds entity mentions with a GLiNER model on the server's CPU instead of the
+chat model (see the
+[Cypher Reference](cypher-reference.md#local-entity-model-engine-local)):
+no endpoint, no network, exact character spans. Facts still need the chat
+endpoint. The model is GLiNER multi v2.1 (Apache-2.0, multilingual, an
+mDeBERTa-v3 encoder). Its directory holds four files, from three Hugging
+Face repositories:
+
+| File | Taken from |
+|------|------------|
+| `gliner_config.json` | `urchade/gliner_multi-v2.1`, as is |
+| `model.safetensors` | `urchade/gliner_multi-v2.1`, as is (1.16 GB) |
+| `tokenizer.json` | `onnx-community/gliner_multi-v2.1` (the mDeBERTa tokenizer with GLiNER's `<<ENT>>` and `<<SEP>>` tokens) |
+| `encoder_config.json` | `config.json` of `microsoft/mdeberta-v3-base`, renamed |
+
+```
+docker run -v /srv/models/gliner_multi-v2.1:/models/gliner:ro \
+  -e DREVO_NER_MODEL_DIR=/models/gliner \
+  ice1x/drevo
+```
+
+The weights are read into memory at startup (about their file size). The
+startup log names the model and the load time; `CALL drevo.extract.status()`
+then lists `'local'` in `engines` and the directory's name in `nerModel`. A
+passage is read by one call at a time; ingest jobs with `engine: 'local'`
+wait for the model like other jobs wait for an endpoint, and start when it is
+installed. `scripts/drevo-restart.sh` does not forward `DREVO_NER_MODEL_DIR`:
+it names a path inside the container, so it needs a mount as well.
 
 ### Ingest jobs
 

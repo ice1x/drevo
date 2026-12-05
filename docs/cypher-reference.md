@@ -3395,7 +3395,10 @@ model, and can write them into long-term memory with
 [provenance](#provenance-sources-chunks-and-quotes). The model is any
 OpenAI-compatible `chat/completions` endpoint the server is configured with
 (`DREVO_EXTRACT_*`, falling back to `DREVO_TEXT2CYPHER_*`; see the
-[Admin Guide](admin-guide.md#extraction-drevoextract-opt-in)).
+[Admin Guide](admin-guide.md#extraction-drevoextract-opt-in)). With
+`engine: 'local'` the entity mentions are found instead by a span model
+running on the server's CPU, with no endpoint at all (see
+[the local entity model](#local-entity-model-engine-local)).
 
 ```text
 CALL drevo.extract.entities(text[, config])
@@ -3408,7 +3411,8 @@ CALL drevo.extract.ingest(text, config)
 YIELD source, chunks, entities, facts, skipped
 
 CALL drevo.extract.chunks(text[, config]) YIELD position, offset, length, text
-CALL drevo.extract.status() YIELD configured, model, upstream, lastError, lastSkipped
+CALL drevo.extract.status()
+YIELD configured, model, upstream, lastError, lastSkipped, engines, nerModel
 ```
 
 The text is cut into passages of about `chunkChars` characters - at a
@@ -3476,7 +3480,8 @@ statement reads the graph as of its start, before the model is asked, so a
 commit that touches the same nodes meanwhile costs one retry of the graph
 write, never another model call. Answers are reused only for the same text
 with the same extraction options (`types`, `relations`, `schemaHint`,
-`language`, `model`, `chunkChars`, `minConfidence`). The model
+`language`, `model`, `engine`, `chunkChars`, `minConfidence`, and whether
+facts are read). The model
 phase is bounded per call by `DREVO_EXTRACT_TIMEOUT_MS`; the server's
 statement timeout (`DREVO_QUERY_TIMEOUT_MS`) applies to the write that
 follows. A call that only runs per row (after `UNWIND`, `MATCH` or `WITH`,
@@ -3497,17 +3502,60 @@ RETURN source, chunks, entities, facts, skipped
 | `schemaHint` | `null` | domain vocabulary added to the instructions ("Characters are the crew of the Nostromo") |
 | `language` | `'auto'` | the text's language, as a hint to the model |
 | `model` | the server's | the model to ask instead of `DREVO_EXTRACT_MODEL` |
+| `engine` | `'llm'` | what finds the entity mentions: `'llm'`, the chat model (with the facts in the same answer), or `'local'`, the server's [local entity model](#local-entity-model-engine-local) |
 | `chunkChars` | `1500` | passage size in characters, from 20 to 100000 |
 | `minConfidence` | `0.5` | items the model rates lower are dropped; an item without a confidence counts as 1 |
 | `source` | - | `ingest` only, required: `{id, uri, title, kind}` (upserted) or an existing source's id |
 | `session` | `null` | `ingest` only: the conversation whose newest message gets `MENTIONS` to each entity, as in `rememberEntity` |
 | `resolve` | `'exact'` | `ingest` only: how a known entity is found, as the `resolve` option of `drevo.memory.rememberEntity`: `'exact'` = same name and type; `'fuzzy'` also reuses the one entity of the type whose name scores at least 0.9 (else the new entity gets `POSSIBLY_SAME` edges to its near-misses) |
 | `dryRun` | `false` | `ingest` only: count without writing |
+| `facts` | `true` with `'llm'`, `false` with `'local'` | `ingest` only: whether facts are read too; with `engine: 'local'` they come from the chat model, so `facts: true` needs an endpoint |
 
 An unknown key, or an `ingest`-only key given to another procedure, is an
 error naming it. Without a configured endpoint, `entities`, `facts` and
 `ingest` fail with a capability error naming `drevo.extract.status()`; a bad
 config is reported before any model call.
+
+#### Local entity model (`engine: 'local'`)
+
+A server built with the `ner-local` feature (the published image is) and
+given a model directory in `DREVO_NER_MODEL_DIR` finds entity mentions with
+a GLiNER span model on its CPU: no endpoint, no network, a known cost per
+passage. GLiNER reads the entity types as words, so `types` may name any
+type (`SPACE_SHIP` is asked as "space ship"). It scores every span of up to
+twelve words of a passage against every type; the spans scoring at least
+`minConfidence` are kept, and where two overlap the higher score wins (on a
+tie the earlier, then the longer span). A span is a position in the passage,
+so `surface` is always the passage's own words at `offset`: nothing has to
+be checked against the text. `description` is `null` and `confidence` is the
+model's score. Passages are read as words (a run of letters and digits,
+joined by `-` or `_`, or any other mark alone); a passage of more words than
+the model reads at once (384 for GLiNER multi v2.1) is read in windows, and
+a mention across two windows is not found.
+
+The local model finds entities only. `drevo.extract.ingest` with
+`engine: 'local'` writes mentions and no facts; with `facts: true`, and in
+`drevo.extract.facts`, the chat model is asked for the facts of each passage
+and told the entities already found, so it names them the same way. Without
+an endpoint that is an error saying so. Everything after extraction is the
+same as with the chat model: `resolve`, provenance, `dryRun`, ingest jobs.
+
+```text
+CALL drevo.extract.ingest($entry, {engine: 'local', types: ['person', 'location', 'organization'],
+                                   source: {id: 'journal-2026-12-05', kind: 'journal'}})
+YIELD chunks, entities, facts
+RETURN chunks, entities, facts
+```
+
+```text
+chunks | entities | facts
+1      | 4        | 0
+```
+
+Without a model `engine: 'local'` fails with a capability error naming
+`DREVO_NER_MODEL_DIR`; `drevo.extract.status()` lists the engines that can
+run now in `engines` (`'llm'` with an endpoint, `'local'` with a model) and
+the local model's name in `nerModel`.
 
 `drevo.extract.chunks` shows the passages a text is cut into, without a
 model - what `ingest` would send and store:
@@ -3520,11 +3568,13 @@ RETURN position, offset, length, text
 
 `drevo.extract.status()` reports whether an endpoint is configured, its model
 and URL (never the key), the error of the last call (`null` when it
-succeeded) and how many items the last call dropped:
+succeeded), how many items the last call dropped, the engines that can find
+entities now and the local entity model's name:
 
 ```cypher
-CALL drevo.extract.status() YIELD configured, model, upstream, lastError, lastSkipped
-RETURN configured, model, upstream, lastError, lastSkipped
+CALL drevo.extract.status()
+YIELD configured, model, upstream, lastError, lastSkipped, engines, nerModel
+RETURN configured, model, upstream, lastError, lastSkipped, engines, nerModel
 ```
 
 **Extract on write.** A trigger can feed every new document to `ingest`.

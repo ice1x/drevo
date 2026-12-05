@@ -8,6 +8,19 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Added
 
+- **Entity extraction without a chat model: `engine: 'local'`** (issue
+  #902). `drevo.extract.entities`, `drevo.extract.ingest` and ingest jobs
+  take `engine: 'local'`: the entity mentions are found by a GLiNER span
+  model (multi v2.1, multilingual) on the server's CPU, with any list of
+  `types`, as exact character spans; overlapping spans keep the higher
+  score. `ingest` with the local engine writes mentions only unless
+  `facts: true`, which asks the chat model for the facts of each passage and
+  tells it the entities already found. Without a model the call fails
+  naming `DREVO_NER_MODEL_DIR`; `drevo.extract.status()` adds `engines` and
+  `nerModel`. The model is read from `DREVO_NER_MODEL_DIR` at startup and
+  never downloaded; the `ner-local` feature needs Rust 1.94 and is in the
+  published image, without a model. `engine: 'llm'` stays the default.
+
 - **Node similarity and link prediction** (issue #906).
   `CALL drevo.similarity.neighbours([config]) YIELD node1, node2,
   similarity` gives, for each node, the nodes most alike it by their

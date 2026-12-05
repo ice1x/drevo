@@ -16355,6 +16355,8 @@ fn procedure_columns(name: &str) -> Option<&'static [&'static str]> {
             "upstream",
             "lastError",
             "lastSkipped",
+            "engines",
+            "nerModel",
         ]),
         // Durable ingest jobs.
         name if ingest_procs::is_ingest_procedure(name) => ingest_procs::columns(name),

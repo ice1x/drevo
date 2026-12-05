@@ -125,7 +125,7 @@ fn a_bad_config_is_refused_before_any_call() {
             "CALL drevo.extract.entities('x', {chunkSize: 10}) YIELD name RETURN name"
         ),
         "unknown config key `chunkSize`; expected types, relations, schemaHint, language, \
-         model, chunkChars, minConfidence, source, session, resolve, dryRun"
+         model, engine, chunkChars, minConfidence, source, session, resolve, dryRun, facts"
     );
     assert_eq!(
         invalid_call(

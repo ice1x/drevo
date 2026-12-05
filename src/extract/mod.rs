@@ -10,6 +10,10 @@
 //! quote the passage does not contain never reaches the graph. An answer
 //! that is not JSON is asked for once more before the call fails.
 //!
+//! With `engine: 'local'` ([`Engine::Local`](crate::extract::Engine::Local)) the entity mentions come from
+//! a local span model instead ([`tagger`](crate::extract::tagger)), as exact positions; facts,
+//! when asked for, still come from the chat model, told the entities found.
+//!
 //! The chat endpoint is installed once per process ([`install`](crate::extract::install)); a server
 //! installs it from `DREVO_EXTRACT_*` (falling back to
 //! `DREVO_TEXT2CYPHER_*`). Nothing here touches the graph:
@@ -32,11 +36,14 @@
 //! ```
 
 pub mod chunk;
+#[cfg(feature = "ner-local")]
+pub mod gliner;
 pub mod offsets;
 pub mod parse;
 pub mod prompt;
 #[cfg(feature = "http")]
 pub mod settings;
+pub mod tagger;
 
 use std::sync::Arc;
 
@@ -55,8 +62,8 @@ use self::prompt::{PromptOptions, JSON_NUDGE};
 pub const DEFAULT_TYPES: [&str; 5] = ["PERSON", "OBJECT", "LOCATION", "EVENT", "ORGANIZATION"];
 
 /// The keys an extraction config map accepts, as listed in errors.
-pub(crate) const CONFIG_KEYS: &str = "types, relations, schemaHint, language, model, chunkChars, \
-     minConfidence, source, session, resolve, dryRun";
+pub(crate) const CONFIG_KEYS: &str = "types, relations, schemaHint, language, model, engine, \
+     chunkChars, minConfidence, source, session, resolve, dryRun, facts";
 
 /// Why an extraction failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -67,6 +74,23 @@ pub enum ExtractError {
          DREVO_TEXT2CYPHER_UPSTREAM; see CALL drevo.extract.status())"
     )]
     NotConfigured,
+    /// `engine: 'local'` was asked for and no entity model is installed.
+    #[error(
+        "no local entity model is installed for engine 'local' (build with the ner-local \
+         feature and set DREVO_NER_MODEL_DIR; see CALL drevo.extract.status())"
+    )]
+    NoTagger,
+    /// Facts were asked for with `engine: 'local'` and no chat endpoint is
+    /// installed: the local model finds entities only.
+    #[error(
+        "facts are read by the chat model and no chat upstream is configured (set \
+         DREVO_EXTRACT_UPSTREAM or DREVO_TEXT2CYPHER_UPSTREAM, or ingest with facts: false; \
+         engine 'local' finds entities only; see CALL drevo.extract.status())"
+    )]
+    FactsNeedUpstream,
+    /// The local entity model failed.
+    #[error("local entity model error: {0}")]
+    Tagger(String),
     /// The endpoint setting is unusable.
     #[error("invalid extraction setting: {0}")]
     Invalid(String),
@@ -97,7 +121,10 @@ impl ExtractError {
     /// ```
     #[must_use]
     pub fn is_retryable(&self) -> bool {
-        matches!(self, Self::Upstream(_) | Self::NotConfigured)
+        matches!(
+            self,
+            Self::Upstream(_) | Self::NotConfigured | Self::NoTagger | Self::FactsNeedUpstream
+        )
     }
 }
 
@@ -110,6 +137,28 @@ pub enum Resolve {
     /// Also a similar name of the same type, as `rememberEntity`
     /// resolves it with `resolve: 'fuzzy'`.
     Fuzzy,
+}
+
+/// What finds the entity mentions of an extraction.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Engine {
+    /// The chat model, with the facts in the same answer.
+    #[default]
+    Llm,
+    /// The installed local span model ([`tagger`]); facts, when asked
+    /// for, still come from the chat model.
+    Local,
+}
+
+impl Engine {
+    /// The config value naming it: `llm` or `local`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Llm => "llm",
+            Self::Local => "local",
+        }
+    }
 }
 
 /// An extraction config map, parsed (see [`ExtractOptions::from_value`]).
@@ -125,6 +174,8 @@ pub struct ExtractOptions {
     pub language: String,
     /// The model to ask instead of the endpoint's.
     pub model: Option<String>,
+    /// What finds the entity mentions.
+    pub engine: Engine,
     /// Passage size in characters.
     pub chunk_chars: usize,
     /// Items below this confidence are dropped.
@@ -137,10 +188,13 @@ pub struct ExtractOptions {
     pub resolve: Resolve,
     /// `ingest`: count without writing.
     pub dry_run: bool,
+    /// `ingest`: whether facts are read too; `None` is the engine's
+    /// default (yes for `llm`, no for `local`).
+    pub facts: Option<bool>,
 }
 
 /// The keys only `drevo.extract.ingest` takes.
-const INGEST_ONLY: [&str; 4] = ["source", "session", "resolve", "dryRun"];
+const INGEST_ONLY: [&str; 5] = ["source", "session", "resolve", "dryRun", "facts"];
 
 /// How a config value is shown in an error: a number or string as itself,
 /// anything else by its type.
@@ -218,20 +272,35 @@ impl Default for ExtractOptions {
             schema_hint: None,
             language: "auto".into(),
             model: None,
+            engine: Engine::Llm,
             chunk_chars: DEFAULT_CHUNK_CHARS,
             min_confidence: 0.5,
             source: None,
             session: None,
             resolve: Resolve::Exact,
             dry_run: false,
+            facts: None,
         }
     }
 }
 
 impl ExtractOptions {
+    /// What `drevo.extract.ingest` reads with these options: the entities,
+    /// and the facts unless `facts` says otherwise (by default yes with the
+    /// `llm` engine, no with `local`).
+    #[must_use]
+    pub fn ingest_want(&self) -> Want {
+        let facts = self.facts.unwrap_or(self.engine == Engine::Llm);
+        if facts {
+            Want::Both
+        } else {
+            Want::Entities
+        }
+    }
+
     /// Whether an extraction made with `self` is the one `other` would make:
-    /// the same types, relations, schema hint, language, model, passage size
-    /// and confidence floor. The keys only `drevo.extract.ingest` reads
+    /// the same types, relations, schema hint, language, model, engine,
+    /// passage size and confidence floor, reading facts or not alike. The keys only `drevo.extract.ingest` reads
     /// (`source`, `session`, `resolve`, `dryRun`) do not change it.
     #[must_use]
     pub fn extracts_like(&self, other: &Self) -> bool {
@@ -242,6 +311,8 @@ impl ExtractOptions {
             && self.model == other.model
             && self.chunk_chars == other.chunk_chars
             && self.min_confidence.to_bits() == other.min_confidence.to_bits()
+            && self.engine == other.engine
+            && self.ingest_want() == other.ingest_want()
     }
 
     /// Parse a config map; `null` gives the defaults. `ingest` allows the
@@ -299,6 +370,27 @@ impl ExtractOptions {
                     }
                     o.model = Some(model.trim().to_string());
                 }
+                "engine" => {
+                    o.engine = match v {
+                        Value::String(e) if e.trim().eq_ignore_ascii_case("llm") => Engine::Llm,
+                        Value::String(e) if e.trim().eq_ignore_ascii_case("local") => Engine::Local,
+                        other => {
+                            return Err(format!(
+                                "engine must be 'llm' or 'local', got {}",
+                                describe(other)
+                            ))
+                        }
+                    };
+                }
+                "facts" => match v {
+                    Value::Bool(b) => o.facts = Some(*b),
+                    other => {
+                        return Err(format!(
+                            "facts must be a boolean, got {}",
+                            other.type_name()
+                        ))
+                    }
+                },
                 "chunkChars" => {
                     o.chunk_chars = match v {
                         Value::Integer(n) => usize::try_from(*n)
@@ -428,6 +520,7 @@ pub fn extract_chunks(
         language: &options.language,
         entities: want != Want::Facts,
         facts: want != Want::Entities,
+        known: &[],
     });
     let accept_options = AcceptOptions {
         types: &options.types,
@@ -499,10 +592,19 @@ pub fn extract_text(
     options: &ExtractOptions,
     want: Want,
 ) -> Result<Accepted, ExtractError> {
+    Ok(merge_chunks(extract_chunks(
+        completer, text, options, want,
+    )?))
+}
+
+/// The items of `found` with offsets into the whole text, an item read
+/// twice where passages overlap kept once (what [`extract_text`] returns).
+#[must_use]
+pub fn merge_chunks(found: Vec<ChunkExtraction>) -> Accepted {
     let mut out = Accepted::default();
     let mut seen_entities = HashSet::new();
     let mut seen_facts = HashSet::new();
-    for found in extract_chunks(completer, text, options, want)? {
+    for found in found {
         let base = found.chunk.offset;
         out.skipped += found.accepted.skipped;
         for mut e in found.accepted.entities {
@@ -524,7 +626,123 @@ pub fn extract_text(
             }
         }
     }
+    out
+}
+
+/// Extract from every passage of `text` with the local span model: the
+/// entities are the tagger's spans ([`tagger::spans_to_entities`]); when
+/// `want` includes facts, `completer` is asked for the facts only, told the
+/// entities already found. A passage that is only whitespace is not read.
+///
+/// # Errors
+///
+/// [`ExtractError::Tagger`] when the model fails,
+/// [`ExtractError::FactsNeedUpstream`] when facts are wanted without a
+/// `completer`, else as [`extract_chunks`].
+pub fn extract_chunks_local(
+    tagger: &dyn tagger::EntityTagger,
+    completer: Option<&dyn ChatCompleter>,
+    text: &str,
+    options: &ExtractOptions,
+    want: Want,
+) -> Result<Vec<ChunkExtraction>, ExtractError> {
+    let completer = match want {
+        Want::Entities => None,
+        _ => Some(completer.ok_or(ExtractError::FactsNeedUpstream)?),
+    };
+    let accept_options = AcceptOptions {
+        types: &options.types,
+        relations: options.relations.as_deref(),
+        min_confidence: options.min_confidence,
+    };
+    let mut out = Vec::new();
+    for chunk in chunk::split(text, options.chunk_chars) {
+        if chunk.text.trim().is_empty() {
+            out.push(ChunkExtraction {
+                chunk,
+                accepted: Accepted::default(),
+            });
+            continue;
+        }
+        let spans = tagger
+            .tag(&chunk.text, &options.types, options.min_confidence)
+            .map_err(ExtractError::Tagger)?;
+        let mut accepted = tagger::spans_to_entities(&chunk.text, spans, options);
+        if let Some(completer) = completer {
+            let mut known: Vec<(String, String)> = Vec::new();
+            for e in &accepted.entities {
+                let pair = (e.name.clone(), e.entity_type.clone());
+                if !known.contains(&pair) {
+                    known.push(pair);
+                }
+            }
+            let prompt = prompt::system_prompt(&PromptOptions {
+                types: &options.types,
+                relations: options.relations.as_deref(),
+                schema_hint: options.schema_hint.as_deref(),
+                language: &options.language,
+                entities: false,
+                facts: true,
+                known: &known,
+            });
+            let raw = ask(completer, &prompt, &chunk.text, options.model.as_deref())?;
+            let facts = parse::accept(&raw, &chunk.text, &accept_options);
+            accepted.facts = facts.facts;
+            accepted.skipped += facts.skipped;
+        }
+        if want == Want::Facts {
+            accepted.entities.clear();
+        }
+        out.push(ChunkExtraction { chunk, accepted });
+    }
     Ok(out)
+}
+
+/// Whether the installed engines can run an extraction with `options`
+/// that wants `want`.
+///
+/// # Errors
+///
+/// [`ExtractError::NotConfigured`] for `engine: 'llm'` without a chat
+/// endpoint, [`ExtractError::NoTagger`] for `local` without a tagger,
+/// [`ExtractError::FactsNeedUpstream`] for `local` facts without a chat
+/// endpoint.
+pub fn ready(options: &ExtractOptions, want: Want) -> Result<(), ExtractError> {
+    match options.engine {
+        Engine::Llm => installed().map(|_| ()).ok_or(ExtractError::NotConfigured),
+        Engine::Local => {
+            tagger::installed().ok_or(ExtractError::NoTagger)?;
+            if want != Want::Entities && installed().is_none() {
+                return Err(ExtractError::FactsNeedUpstream);
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Extract from every passage of `text` with the installed engines, as
+/// `options.engine` says ([`extract_chunks`] or [`extract_chunks_local`]).
+///
+/// # Errors
+///
+/// As [`ready`], then as the engine's extraction.
+pub fn extract_installed(
+    text: &str,
+    options: &ExtractOptions,
+    want: Want,
+) -> Result<Vec<ChunkExtraction>, ExtractError> {
+    ready(options, want)?;
+    let completer = installed();
+    match options.engine {
+        Engine::Llm => {
+            let completer = completer.ok_or(ExtractError::NotConfigured)?;
+            extract_chunks(completer.as_ref(), text, options, want)
+        }
+        Engine::Local => {
+            let tagger = tagger::installed().ok_or(ExtractError::NoTagger)?;
+            extract_chunks_local(tagger.as_ref(), completer.as_deref(), text, options, want)
+        }
+    }
 }
 
 thread_local! {
@@ -618,8 +836,8 @@ pub(crate) fn with_memo<R>(work: impl FnOnce() -> R) -> R {
 ///
 /// # Errors
 ///
-/// [`ExtractError::NotConfigured`] without an installed model, else as
-/// [`extract_chunks`].
+/// As [`ready`] for what the ingest reads ([`ExtractOptions::ingest_want`]),
+/// else as [`extract_installed`].
 pub(crate) fn prepare_ingest(
     text: &str,
     options: &ExtractOptions,
@@ -637,8 +855,9 @@ pub(crate) fn prepare_ingest(
     if let Some(found) = remembered {
         return Ok(found);
     }
-    let completer = installed().ok_or(ExtractError::NotConfigured)?;
-    let found = extract_chunks(completer.as_ref(), text, options, Want::Both);
+    let want = options.ingest_want();
+    ready(options, want)?;
+    let found = extract_installed(text, options, want);
     match &found {
         Ok(found) => record(Ok(found.iter().map(|f| f.accepted.skipped).sum())),
         Err(e) => record(Err(e)),
@@ -713,12 +932,18 @@ pub struct ExtractStatus {
     pub last_error: Option<String>,
     /// How many items the last successful call dropped.
     pub last_skipped: Option<u64>,
+    /// The engines that can find entities now: `llm` with a chat endpoint,
+    /// `local` with an entity model.
+    pub engines: Vec<String>,
+    /// The local entity model's name, when one is installed.
+    pub ner_model: Option<String>,
 }
 
 /// The installed endpoint and the last call's outcome.
 #[must_use]
 pub fn status() -> ExtractStatus {
     let completer = installed();
+    let ner = tagger::installed();
     let last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     ExtractStatus {
         configured: completer.is_some(),
@@ -726,6 +951,15 @@ pub fn status() -> ExtractStatus {
         upstream: completer.as_ref().and_then(|c| c.upstream()),
         last_error: last.error.clone(),
         last_skipped: last.skipped,
+        engines: [
+            completer.as_ref().map(|_| Engine::Llm),
+            ner.as_ref().map(|_| Engine::Local),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|e| e.as_str().to_string())
+        .collect(),
+        ner_model: ner.as_ref().and_then(|t| t.model()),
     }
 }
 
@@ -839,6 +1073,65 @@ mod tests {
     }
 
     #[test]
+    fn the_engine_and_facts_keys_are_read() {
+        let o = ExtractOptions::from_value(
+            &map(&[
+                ("engine", s(" Local ")),
+                ("source", s("b")),
+                ("facts", Value::Bool(true)),
+            ]),
+            true,
+        )
+        .unwrap();
+        assert_eq!(o.engine, Engine::Local);
+        assert_eq!(o.facts, Some(true));
+        let o = ExtractOptions::from_value(&map(&[("engine", s("llm"))]), false).unwrap();
+        assert_eq!(o.engine, Engine::Llm);
+        assert_eq!(ExtractOptions::default().engine, Engine::Llm);
+        assert_eq!(ExtractOptions::default().facts, None);
+        assert_eq!(Engine::Local.as_str(), "local");
+        assert_eq!(Engine::Llm.as_str(), "llm");
+    }
+
+    #[test]
+    fn ingest_reads_facts_by_default_only_with_the_llm_engine() {
+        let with = |engine, facts| ExtractOptions {
+            engine,
+            facts,
+            ..ExtractOptions::default()
+        };
+        assert_eq!(with(Engine::Llm, None).ingest_want(), Want::Both);
+        assert_eq!(with(Engine::Llm, Some(true)).ingest_want(), Want::Both);
+        assert_eq!(with(Engine::Llm, Some(false)).ingest_want(), Want::Entities);
+        assert_eq!(with(Engine::Local, None).ingest_want(), Want::Entities);
+        assert_eq!(
+            with(Engine::Local, Some(false)).ingest_want(),
+            Want::Entities
+        );
+        assert_eq!(with(Engine::Local, Some(true)).ingest_want(), Want::Both);
+    }
+
+    #[test]
+    fn the_engine_and_facts_change_the_extraction() {
+        let base = ExtractOptions::default();
+        let local = ExtractOptions {
+            engine: Engine::Local,
+            ..base.clone()
+        };
+        let no_facts = ExtractOptions {
+            facts: Some(false),
+            ..base.clone()
+        };
+        let same_facts = ExtractOptions {
+            facts: Some(true),
+            ..base.clone()
+        };
+        assert!(!base.extracts_like(&local));
+        assert!(!base.extracts_like(&no_facts));
+        assert!(base.extracts_like(&same_facts), "llm reads facts anyway");
+    }
+
+    #[test]
     fn an_unknown_key_is_named_with_the_accepted_ones() {
         let e = err(&map(&[("chunkSize", Value::Integer(5))]), false);
         assert_eq!(
@@ -849,7 +1142,7 @@ mod tests {
 
     #[test]
     fn ingest_only_keys_are_refused_elsewhere() {
-        for key in ["source", "session", "resolve", "dryRun"] {
+        for key in ["source", "session", "resolve", "dryRun", "facts"] {
             let e = err(&map(&[(key, s("x"))]), false);
             assert_eq!(
                 e,
@@ -922,6 +1215,14 @@ mod tests {
                 map(&[("minConfidence", s("high"))]),
                 "minConfidence must be a number from 0 to 1, got String",
             ),
+            (
+                map(&[("engine", s("spacy"))]),
+                "engine must be 'llm' or 'local', got 'spacy'",
+            ),
+            (
+                map(&[("engine", Value::Integer(1))]),
+                "engine must be 'llm' or 'local', got 1",
+            ),
         ];
         for (value, want) in cases {
             assert_eq!(err(&value, false), want);
@@ -946,6 +1247,10 @@ mod tests {
             (
                 map(&[("source", s("b")), ("dryRun", s("yes"))]),
                 "dryRun must be a boolean, got String",
+            ),
+            (
+                map(&[("source", s("b")), ("facts", s("yes"))]),
+                "facts must be a boolean, got String",
             ),
         ];
         for (value, want) in ingest_cases {
@@ -1368,6 +1673,320 @@ mod tests {
             prepare_ingest(text, &variants[0]).unwrap();
             assert_eq!(calls(), asked + 1, "the memo does not serve other types");
         });
+        uninstall();
+    }
+
+    // ── the local engine, with a fake tagger ────────────────────────────
+
+    /// Tags every occurrence of its words, recording what it was asked.
+    struct Words {
+        words: Vec<(&'static str, &'static str, f64)>,
+        asked: Mutex<Vec<(String, Vec<String>, f64)>>,
+        fail: bool,
+    }
+
+    impl Words {
+        fn new(words: &[(&'static str, &'static str, f64)]) -> Self {
+            Self {
+                words: words.to_vec(),
+                asked: Mutex::new(Vec::new()),
+                fail: false,
+            }
+        }
+    }
+
+    impl tagger::EntityTagger for Words {
+        fn tag(
+            &self,
+            passage: &str,
+            types: &[String],
+            min_score: f64,
+        ) -> Result<Vec<tagger::TaggedSpan>, String> {
+            self.asked
+                .lock()
+                .unwrap()
+                .push((passage.to_string(), types.to_vec(), min_score));
+            if self.fail {
+                return Err("out of memory".into());
+            }
+            let chars: Vec<char> = passage.chars().collect();
+            let mut spans = Vec::new();
+            for (word, entity_type, score) in &self.words {
+                let w: Vec<char> = word.chars().collect();
+                for start in 0..chars.len().saturating_sub(w.len() - 1) {
+                    if chars[start..start + w.len()] == w[..] {
+                        spans.push(tagger::TaggedSpan {
+                            offset: start,
+                            length: w.len(),
+                            entity_type: (*entity_type).to_string(),
+                            score: *score,
+                        });
+                    }
+                }
+            }
+            Ok(spans)
+        }
+
+        fn model(&self) -> Option<String> {
+            Some("fake-gliner".into())
+        }
+    }
+
+    fn local() -> ExtractOptions {
+        ExtractOptions {
+            engine: Engine::Local,
+            ..ExtractOptions::default()
+        }
+    }
+
+    #[test]
+    fn local_entities_are_the_tagger_spans_at_their_place_in_each_passage() {
+        let tagger = Words::new(&[("Dana", "PERSON", 0.9), ("Acme", "ORGANIZATION", 0.4)]);
+        let text = "Dana joined Acme. Later Dana left Oslo for good.";
+        let options = ExtractOptions {
+            chunk_chars: 24,
+            min_confidence: 0.3,
+            ..local()
+        };
+        let found = extract_chunks_local(&tagger, None, text, &options, Want::Entities).unwrap();
+        assert!(found.len() >= 2, "{found:?}");
+        for f in &found {
+            for e in &f.accepted.entities {
+                let at: String = f.chunk.text.chars().skip(e.offset).take(e.length).collect();
+                assert_eq!(at, e.surface, "offsets are into the passage");
+            }
+        }
+        let merged = merge_chunks(found);
+        let got: Vec<(&str, usize)> = merged
+            .entities
+            .iter()
+            .map(|e| (e.surface.as_str(), e.offset))
+            .collect();
+        assert_eq!(got, vec![("Dana", 0), ("Acme", 12), ("Dana", 24)]);
+        let asked = tagger.asked.lock().unwrap();
+        assert_eq!(asked[0].1, ExtractOptions::default().types);
+        assert!((asked[0].2 - 0.3).abs() < 1e-9, "the floor is passed on");
+    }
+
+    #[test]
+    fn local_entities_honour_the_types_and_the_floor() {
+        let tagger = Words::new(&[("Dana", "PERSON", 0.9), ("Acme", "ORGANIZATION", 0.4)]);
+        let options = ExtractOptions {
+            types: vec!["PERSON".into(), "ORGANIZATION".into()],
+            ..local()
+        };
+        let found = merge_chunks(
+            extract_chunks_local(&tagger, None, "Dana joined Acme.", &options, Want::Entities)
+                .unwrap(),
+        );
+        assert_eq!(found.entities.len(), 1, "Acme is below 0.5: {found:?}");
+        assert_eq!(found.skipped, 1);
+        let only_orgs = ExtractOptions {
+            types: vec!["ORGANIZATION".into()],
+            min_confidence: 0.1,
+            ..local()
+        };
+        let found = merge_chunks(
+            extract_chunks_local(
+                &tagger,
+                None,
+                "Dana joined Acme.",
+                &only_orgs,
+                Want::Entities,
+            )
+            .unwrap(),
+        );
+        assert_eq!(found.entities[0].surface, "Acme");
+        assert_eq!(tagger.asked.lock().unwrap()[1].1, ["ORGANIZATION"]);
+    }
+
+    #[test]
+    fn local_facts_without_a_chat_model_fail_clearly() {
+        let tagger = Words::new(&[("Dana", "PERSON", 0.9)]);
+        for want in [Want::Facts, Want::Both] {
+            let e = extract_chunks_local(&tagger, None, "Dana joined Acme.", &local(), want)
+                .unwrap_err();
+            assert_eq!(e, ExtractError::FactsNeedUpstream);
+        }
+        let m = ExtractError::FactsNeedUpstream.to_string();
+        assert!(m.contains("DREVO_EXTRACT_UPSTREAM"), "{m}");
+        assert!(m.contains("facts: false"), "{m}");
+    }
+
+    #[test]
+    fn local_facts_ask_the_chat_model_for_facts_only_naming_the_entities_found() {
+        let tagger = Words::new(&[("Dana", "PERSON", 0.9), ("Acme", "ORGANIZATION", 0.8)]);
+        // The model also reports an entity: with the local engine only the
+        // tagger's count.
+        let script = Script::new(vec![Ok(DANA)]);
+        let found = extract_chunks_local(
+            &tagger,
+            Some(&script),
+            "Dana joined Acme.",
+            &local(),
+            Want::Both,
+        )
+        .unwrap();
+        let accepted = &found[0].accepted;
+        assert_eq!(accepted.facts.len(), 1);
+        assert_eq!(accepted.facts[0].relation, "JOINED");
+        let names: Vec<(&str, f64)> = accepted
+            .entities
+            .iter()
+            .map(|e| (e.surface.as_str(), e.confidence))
+            .collect();
+        assert_eq!(names, vec![("Dana", 0.9), ("Acme", 0.8)]);
+        let calls = script.calls();
+        assert_eq!(calls.len(), 1);
+        let system = &calls[0].messages[0].content;
+        assert!(system.contains("Leave \"entities\" empty"), "{system}");
+        assert!(
+            system.contains("Dana (PERSON), Acme (ORGANIZATION)"),
+            "{system}"
+        );
+        let only_facts = extract_chunks_local(
+            &tagger,
+            Some(&Script::new(vec![Ok(DANA)])),
+            "Dana joined Acme.",
+            &local(),
+            Want::Facts,
+        )
+        .unwrap();
+        assert!(only_facts[0].accepted.entities.is_empty());
+        assert_eq!(only_facts[0].accepted.facts.len(), 1);
+    }
+
+    #[test]
+    fn local_entities_alone_never_call_the_chat_model() {
+        let tagger = Words::new(&[("Dana", "PERSON", 0.9)]);
+        let script = Script::new(vec![]);
+        extract_chunks_local(
+            &tagger,
+            Some(&script),
+            "Dana ran.",
+            &local(),
+            Want::Entities,
+        )
+        .unwrap();
+        assert!(script.calls().is_empty());
+    }
+
+    #[test]
+    fn a_failing_tagger_is_an_error_that_is_not_retried() {
+        let mut tagger = Words::new(&[]);
+        tagger.fail = true;
+        let e =
+            extract_chunks_local(&tagger, None, "Dana ran.", &local(), Want::Entities).unwrap_err();
+        assert_eq!(e, ExtractError::Tagger("out of memory".into()));
+        assert_eq!(e.to_string(), "local entity model error: out of memory");
+        assert!(!e.is_retryable());
+    }
+
+    #[test]
+    fn a_blank_passage_is_not_tagged() {
+        let tagger = Words::new(&[]);
+        let found =
+            extract_chunks_local(&tagger, None, "   \n  ", &local(), Want::Entities).unwrap();
+        assert!(found.iter().all(|f| f.accepted == Accepted::default()));
+        assert!(tagger.asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn readiness_follows_the_engine_and_what_is_wanted() {
+        let _serial = TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        uninstall();
+        tagger::uninstall();
+        let llm = ExtractOptions::default();
+        assert_eq!(
+            ready(&llm, Want::Entities),
+            Err(ExtractError::NotConfigured)
+        );
+        assert_eq!(ready(&local(), Want::Entities), Err(ExtractError::NoTagger));
+        tagger::install(Arc::new(Words::new(&[])));
+        assert_eq!(ready(&local(), Want::Entities), Ok(()));
+        assert_eq!(
+            ready(&local(), Want::Both),
+            Err(ExtractError::FactsNeedUpstream)
+        );
+        assert_eq!(
+            ready(&llm, Want::Entities),
+            Err(ExtractError::NotConfigured)
+        );
+        install(Arc::new(Named));
+        assert_eq!(ready(&local(), Want::Both), Ok(()));
+        assert_eq!(ready(&llm, Want::Both), Ok(()));
+        tagger::uninstall();
+        assert_eq!(ready(&local(), Want::Entities), Err(ExtractError::NoTagger));
+        uninstall();
+        assert!(
+            ExtractError::NoTagger.is_retryable(),
+            "a model may come later"
+        );
+        assert!(ExtractError::FactsNeedUpstream.is_retryable());
+        let m = ExtractError::NoTagger.to_string();
+        assert!(
+            m.contains("DREVO_NER_MODEL_DIR") && m.contains("ner-local"),
+            "{m}"
+        );
+    }
+
+    #[test]
+    fn the_installed_engines_extract_as_the_options_say() {
+        let _serial = TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        uninstall();
+        tagger::uninstall();
+        assert_eq!(
+            extract_installed("Dana ran.", &local(), Want::Entities),
+            Err(ExtractError::NoTagger)
+        );
+        tagger::install(Arc::new(Words::new(&[("Dana", "PERSON", 0.9)])));
+        let found = extract_installed("Dana ran.", &local(), Want::Entities).unwrap();
+        assert_eq!(found[0].accepted.entities[0].surface, "Dana");
+        let model = Arc::new(Counting(Mutex::new(0)));
+        install(model.clone());
+        extract_installed("Dana ran.", &ExtractOptions::default(), Want::Both).unwrap();
+        assert_eq!(*model.0.lock().unwrap(), 1, "llm asks the chat model");
+        extract_installed("Dana ran.", &local(), Want::Entities).unwrap();
+        assert_eq!(*model.0.lock().unwrap(), 1, "local entities do not");
+        tagger::uninstall();
+        uninstall();
+    }
+
+    #[test]
+    fn a_local_ingest_needs_no_chat_model() {
+        let _serial = TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        uninstall();
+        tagger::install(Arc::new(Words::new(&[("Dana", "PERSON", 0.9)])));
+        let found = prepare_ingest("Dana ran.", &local()).unwrap();
+        assert_eq!(found[0].accepted.entities.len(), 1);
+        let with_facts = ExtractOptions {
+            facts: Some(true),
+            ..local()
+        };
+        assert_eq!(
+            prepare_ingest("Dana ran.", &with_facts),
+            Err(ExtractError::FactsNeedUpstream)
+        );
+        tagger::uninstall();
+    }
+
+    #[test]
+    fn status_lists_the_engines_that_can_run() {
+        let _serial = TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        uninstall();
+        tagger::uninstall();
+        assert!(status().engines.is_empty());
+        assert_eq!(status().ner_model, None);
+        tagger::install(Arc::new(Words::new(&[])));
+        assert_eq!(status().engines, ["local"]);
+        assert_eq!(status().ner_model.as_deref(), Some("fake-gliner"));
+        assert!(
+            !status().configured,
+            "configured is still the chat endpoint"
+        );
+        install(Arc::new(Named));
+        assert_eq!(status().engines, ["llm", "local"]);
+        tagger::uninstall();
         uninstall();
     }
 

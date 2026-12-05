@@ -231,8 +231,9 @@ impl Pipeline {
 pub(crate) const JOB_KEYS: [&str; 3] = ["priority", "maxAttempts", "concurrency"];
 
 /// The keys a job config accepts, as listed in errors.
-pub(crate) const CONFIG_KEYS: &str = "types, relations, schemaHint, language, model, \
-     chunkChars, minConfidence, source, session, resolve, priority, maxAttempts, concurrency";
+pub(crate) const CONFIG_KEYS: &str = "types, relations, schemaHint, language, model, engine, \
+     chunkChars, minConfidence, source, session, resolve, facts, priority, maxAttempts, \
+     concurrency";
 
 /// A `drevo.ingest.submit` config, parsed.
 #[derive(Debug, Clone, PartialEq)]
@@ -346,12 +347,14 @@ impl JobConfig {
 }
 
 /// The config keys a job hands on to `drevo.extract.ingest`.
-const EXTRACT_KEYS: [&str; 10] = [
+const EXTRACT_KEYS: [&str; 12] = [
     "types",
     "relations",
     "schemaHint",
     "language",
     "model",
+    "engine",
+    "facts",
     "chunkChars",
     "minConfidence",
     "source",
@@ -583,6 +586,30 @@ mod tests {
                 ("types", Value::List(vec![s("person")])),
             ])
         );
+    }
+
+    #[test]
+    fn a_job_takes_the_engine_and_facts() {
+        let c = JobConfig::from_value(
+            &map(&[
+                ("source", s("journal-1")),
+                ("engine", s("local")),
+                ("facts", Value::Bool(false)),
+            ]),
+            5,
+        )
+        .unwrap();
+        assert_eq!(c.options.engine, crate::extract::Engine::Local);
+        assert_eq!(c.options.facts, Some(false));
+        assert_eq!(
+            c.extract,
+            map(&[
+                ("source", s("journal-1")),
+                ("engine", s("local")),
+                ("facts", Value::Bool(false)),
+            ])
+        );
+        assert!(CONFIG_KEYS.contains("engine") && CONFIG_KEYS.contains("facts"));
     }
 
     #[test]

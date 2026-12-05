@@ -755,7 +755,14 @@ impl From<crate::extract::ExtractError> for ApiError {
         use crate::extract::ExtractError;
         match err {
             ExtractError::Invalid(_) => Self::BadRequest(err.to_string()),
-            ExtractError::NotConfigured => Self::Unavailable(err.to_string()),
+            ExtractError::NotConfigured
+            | ExtractError::NoTagger
+            | ExtractError::FactsNeedUpstream => Self::Unavailable(err.to_string()),
+            ExtractError::Tagger(_) => Self::Coded {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                code: "Drevo.Extract.LocalModelFailed",
+                message: err.to_string(),
+            },
             ExtractError::Upstream(_) | ExtractError::Refused(_) | ExtractError::Malformed(_) => {
                 Self::BadGateway(err.to_string())
             }

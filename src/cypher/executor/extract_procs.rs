@@ -44,6 +44,17 @@ fn not_configured(name: &str) -> ExecError {
     }
 }
 
+/// The error of procedure `name` when the engines its options need are not
+/// installed ([`extract::ready`]).
+fn unavailable(name: &str, e: &extract::ExtractError) -> ExecError {
+    match e {
+        extract::ExtractError::NotConfigured => not_configured(name),
+        e => ExecError::EngineCapability {
+            feature: format!("{name} ({e})"),
+        },
+    }
+}
+
 /// The `rememberEntity` resolution an ingest's `resolve` asks for, at the
 /// default threshold.
 fn resolve_options(resolve: extract::Resolve) -> ResolveOptions {
@@ -85,7 +96,9 @@ fn entity_label(entity_type: &str) -> String {
 /// The error of an ingest whose extraction failed.
 pub(crate) fn ingest_failed(e: &extract::ExtractError, span: Span) -> ExecError {
     match e {
-        extract::ExtractError::NotConfigured => not_configured(EXTRACT_INGEST),
+        extract::ExtractError::NotConfigured
+        | extract::ExtractError::NoTagger
+        | extract::ExtractError::FactsNeedUpstream => unavailable(EXTRACT_INGEST, e),
         e => refusal(EXTRACT_INGEST, e.to_string(), span),
     }
 }
@@ -124,7 +137,8 @@ fn upfront_call(query: &Query) -> Option<&CallClause> {
 /// `query`, read on `engine` with `params` before the statement runs; `None`
 /// when the statement does not open with the call, or when the call would
 /// fail before asking the model (an argument that is not known yet or not
-/// valid, no source, an unknown source id, no model installed): the
+/// valid, no source, an unknown source id, the engines it needs not
+/// installed): the
 /// statement then runs as it is and fails the way it always has.
 pub(crate) fn upfront_ingest(
     query: &Query,
@@ -133,7 +147,6 @@ pub(crate) fn upfront_ingest(
     params: HashMap<String, Value>,
 ) -> Option<UpfrontIngest> {
     let c = upfront_call(query)?;
-    extract::installed()?;
     // A database the user may not use: the statement says so itself.
     if ctx
         .restriction
@@ -145,6 +158,7 @@ pub(crate) fn upfront_ingest(
     let (text, options) = exec
         .extract_args(EXTRACT_INGEST, c, &Bindings::new(), true)
         .ok()?;
+    extract::ready(&options, options.ingest_want()).ok()?;
     match options.source.as_ref()? {
         SourceRef::Id(id) => {
             exec.memory_source(EXTRACT_INGEST, id, c.span).ok()?;
@@ -227,18 +241,19 @@ impl Executor<'_> {
         Ok((text, options))
     }
 
-    /// Run the extraction of `text` with the installed chat endpoint,
-    /// recording its outcome for `drevo.extract.status()`.
-    fn extract_run<T>(
+    /// Run the extraction of `text` with the installed engines its
+    /// `options` name, recording its outcome for `drevo.extract.status()`.
+    fn extract_run(
         name: &str,
         span: Span,
-        run: impl FnOnce(&dyn crate::llm::ChatCompleter) -> Result<T, extract::ExtractError>,
-        skipped: impl Fn(&T) -> usize,
-    ) -> ExecResultT<T> {
-        let completer = extract::installed().ok_or_else(|| not_configured(name))?;
-        match run(completer.as_ref()) {
+        text: &str,
+        options: &ExtractOptions,
+        want: Want,
+    ) -> ExecResultT<extract::parse::Accepted> {
+        extract::ready(options, want).map_err(|e| unavailable(name, &e))?;
+        match extract::extract_installed(text, options, want).map(extract::merge_chunks) {
             Ok(found) => {
-                extract::record(Ok(skipped(&found)));
+                extract::record(Ok(found.skipped));
                 Ok(found)
             }
             Err(e) => {
@@ -258,12 +273,7 @@ impl Executor<'_> {
         want: Want,
     ) -> ExecResultT<Rows> {
         let (text, options) = self.extract_args(name, c, row, false)?;
-        let found = Self::extract_run(
-            name,
-            c.span,
-            |completer| extract::extract_text(completer, &text, &options, want),
-            |found| found.skipped,
-        )?;
+        let found = Self::extract_run(name, c.span, &text, &options, want)?;
         let rows = match want {
             Want::Facts => found
                 .facts
@@ -311,7 +321,7 @@ impl Executor<'_> {
         // An ingest job's item, or a statement opening with this call, was
         // extracted before its write began.
         if extract::prepared_for(&text, &options).is_none() {
-            extract::installed().ok_or_else(|| not_configured(PROC))?;
+            extract::ready(&options, options.ingest_want()).map_err(|e| unavailable(PROC, &e))?;
         }
         let source = options
             .source
@@ -460,6 +470,8 @@ fn status_row() -> Vec<Value> {
         st.last_skipped.map_or(Value::Null, |n| {
             Value::Integer(i64::try_from(n).unwrap_or(i64::MAX))
         }),
+        Value::List(st.engines.into_iter().map(Value::String).collect()),
+        st.ner_model.map_or(Value::Null, Value::String),
     ]
 }
 

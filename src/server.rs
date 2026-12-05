@@ -138,6 +138,11 @@ pub struct Config {
     /// blank) leaves rerank off. Read only by a server built with the
     /// `rerank-local` feature.
     pub rerank_model_dir: Option<PathBuf>,
+    /// `DREVO_NER_MODEL_DIR` - the directory of the GLiNER model that
+    /// `engine: 'local'` of `drevo.extract.*` finds entity mentions with
+    /// (#902, feature `ner-local`); `None` (unset or blank) leaves the
+    /// local engine off.
+    pub ner_model_dir: Option<PathBuf>,
     /// `DREVO_EMBEDDINGS_LOCAL_DIR` - the directory of the sentence-embedding
     /// model the built-in embedder loads at startup (#901, feature
     /// `embeddings-local`); `None` (the default) keeps it off.
@@ -580,6 +585,10 @@ impl Config {
             .map(|raw| raw.trim().to_string())
             .filter(|dir| !dir.is_empty())
             .map(PathBuf::from);
+        let ner_model_dir = getter("DREVO_NER_MODEL_DIR")
+            .map(|raw| raw.trim().to_string())
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from);
 
         let query_timeout = match getter("DREVO_QUERY_TIMEOUT_MS") {
             None => None,
@@ -872,6 +881,7 @@ impl Config {
             max_connections,
             http_max_in_flight,
             rerank_model_dir,
+            ner_model_dir,
             embeddings_local_dir,
             embeddings_local_prefix,
             embeddings_backend,
@@ -1009,6 +1019,10 @@ pub enum RunError {
     /// Fail fast, so a misconfigured rerank is loud rather than off.
     #[error("cannot load the reranker from DREVO_RERANK_MODEL_DIR: {0}")]
     Rerank(String),
+    /// The entity model in `DREVO_NER_MODEL_DIR` could not be loaded (#902).
+    /// Fail fast, so a misconfigured local engine is loud rather than off.
+    #[error("cannot load the entity model from DREVO_NER_MODEL_DIR: {0}")]
+    Ner(String),
     /// The embeddings backends are configured in a way that names no single
     /// one (#901): both an upstream and a local model with no
     /// `DREVO_EMBEDDINGS_BACKEND`, or a choice whose backend is missing.
@@ -1455,6 +1469,40 @@ fn configure_reranker(
     Ok(())
 }
 
+/// Install the entity model of `engine: 'local'` (#902) from
+/// `DREVO_NER_MODEL_DIR`, when it is set and the `ner-local` feature is
+/// built. With the variable unset, the local engine stays off.
+#[cfg(feature = "ner-local")]
+fn configure_ner(cfg: &Config) -> Result<(), RunError> {
+    let Some(dir) = &cfg.ner_model_dir else {
+        return Ok(());
+    };
+    let started = std::time::Instant::now();
+    let tagger = crate::extract::gliner::GlinerTagger::load(dir).map_err(RunError::Ner)?;
+    let model = crate::extract::tagger::EntityTagger::model(&tagger).unwrap_or_default();
+    crate::extract::tagger::install(std::sync::Arc::new(tagger));
+    tracing::info!(
+        model = %model,
+        load_ms = started.elapsed().as_millis() as u64,
+        "local entity model installed for engine 'local'"
+    );
+    Ok(())
+}
+
+/// Without the `ner-local` feature there is no entity model to load: a set
+/// `DREVO_NER_MODEL_DIR` is reported and ignored.
+#[cfg(not(feature = "ner-local"))]
+fn configure_ner(cfg: &Config) -> Result<(), RunError> {
+    if let Some(dir) = &cfg.ner_model_dir {
+        tracing::warn!(
+            dir = %dir.display(),
+            "DREVO_NER_MODEL_DIR is set, but this server was built without the \
+             `ner-local` feature; engine 'local' stays off"
+        );
+    }
+    Ok(())
+}
+
 /// Open the database, bind the TCP listener, and serve until a
 /// shutdown signal is observed.
 ///
@@ -1649,6 +1697,8 @@ async fn run_native_durable(
     }
     // Opt-in reranker of hybrid-search candidates (#900).
     configure_reranker(&service, &cfg)?;
+    // Opt-in entity model of `engine: 'local'` (#902).
+    configure_ner(&cfg)?;
 
     // Shared multi-database catalog (issue #523): built once and handed to both
     // the HTTP state and the Bolt listener so `CREATE DATABASE` / `USE` and a
