@@ -166,6 +166,9 @@ mod rag_eval_procs;
 /// pipeline.
 mod rag_scope_procs;
 mod schema_procs;
+/// `drevo.similarity.neighbours` and `drevo.linkprediction.*`: node
+/// similarity and link prediction.
+mod similarity_procs;
 
 /// The `drevo.community.*` procedures and the global scope of the graph-RAG
 /// pipeline.
@@ -1540,6 +1543,8 @@ pub const READ_PROCEDURES: &[&str] = &[
     "drevo.ingest.errors",
     "drevo.ingest.list",
     "drevo.ingest.status",
+    "drevo.linkprediction.score",
+    "drevo.linkprediction.top",
     "drevo.louvain",
     "drevo.memory.evidence",
     "drevo.memory.factsAt",
@@ -1567,6 +1572,7 @@ pub const READ_PROCEDURES: &[&str] = &[
     "drevo.semantic.queryRel",
     "drevo.semantic.status",
     "drevo.sequence.list",
+    "drevo.similarity.neighbours",
     "drevo.spatial.nearest",
     "drevo.stableMatching",
     "drevo.text.fuzzy",
@@ -2297,6 +2303,8 @@ fn validate_clause_supported(clause: &Clause) -> ExecResultT<()> {
                           drevo.graph.expand, drevo.rag.retrieve, drevo.rag.context, \
                           drevo.entity.candidates, drevo.entity.merge, drevo.entity.aliases, \
                           drevo.entity.reject, drevo.entity.fit, \
+                          drevo.similarity.neighbours, drevo.linkprediction.score, \
+                          drevo.linkprediction.top, \
                           drevo.rag.traces, drevo.rag.explain, drevo.rag.replay, \
                           drevo.rag.pruneTraces, \
                           drevo.extract.entities, drevo.extract.facts, drevo.extract.ingest, \
@@ -7423,6 +7431,15 @@ impl<'a> Executor<'a> {
         }
         if name == rag_scope_procs::FIT_SCOPE {
             return self.run_rag_fit_scope(c, columns);
+        }
+        if name == similarity_procs::NEIGHBOURS {
+            return self.run_similarity_neighbours(c, columns);
+        }
+        if name == similarity_procs::SCORE {
+            return self.run_link_score(c, columns);
+        }
+        if name == similarity_procs::TOP {
+            return self.run_link_top(c, columns);
         }
         if extract_procs::is_extract_procedure(&name) {
             return self.run_extract(&name, c, columns);
@@ -15771,6 +15788,8 @@ const PROCEDURE_NAMES: &[&str] = &[
     "drevo.ingest.retryFailed",
     "drevo.ingest.status",
     "drevo.ingest.submit",
+    "drevo.linkprediction.score",
+    "drevo.linkprediction.top",
     "drevo.louvain",
     "drevo.memory.addChunks",
     "drevo.memory.addMessage",
@@ -15815,6 +15834,7 @@ const PROCEDURE_NAMES: &[&str] = &[
     "drevo.sequence.create",
     "drevo.sequence.drop",
     "drevo.sequence.list",
+    "drevo.similarity.neighbours",
     "drevo.spatial.nearest",
     "drevo.stableMatching",
     "drevo.text.fuzzy",
@@ -16095,6 +16115,9 @@ fn procedure_columns(name: &str) -> Option<&'static [&'static str]> {
         rag_scope_procs::FIT_SCOPE => {
             Some(&["local", "global", "dimension", "embedder", "accuracy"])
         }
+        similarity_procs::NEIGHBOURS => Some(&["node1", "node2", "similarity"]),
+        similarity_procs::SCORE => Some(&["score"]),
+        similarity_procs::TOP => Some(&["node1", "node2", "score"]),
         entity_procs::FIT => Some(&[
             "positives",
             "negatives",
@@ -16177,6 +16200,9 @@ fn procedure_optional_args(name: &str) -> usize {
         | entity_procs::MERGE
         | entity_procs::FIT
         | rag_scope_procs::FIT_SCOPE
+        | similarity_procs::SCORE
+        | similarity_procs::NEIGHBOURS
+        | similarity_procs::TOP
         | EXTRACT_ENTITIES
         | EXTRACT_FACTS
         | EXTRACT_CHUNKS
@@ -16366,6 +16392,10 @@ fn procedure_arity(name: &str) -> usize {
         entity_procs::FIT => 2,
         // drevo.rag.fitScope(examples[, config]).
         rag_scope_procs::FIT_SCOPE => 2,
+        // drevo.similarity.neighbours([config]) / drevo.linkprediction.top([config])
+        // / drevo.linkprediction.score(a, b[, config]).
+        similarity_procs::NEIGHBOURS | similarity_procs::TOP => 1,
+        similarity_procs::SCORE => 3,
         // drevo.community.summarize([config]) / query(query, k[, config]) /
         // of(node); drevo.community.stale() takes none.
         community_procs::SUMMARIZE => 1,
