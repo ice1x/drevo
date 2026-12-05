@@ -44,6 +44,13 @@ pub enum Strategy {
     /// config's `communityLayer` best matching the question, with their
     /// members. Needs `drevo.community.summarize` to have run.
     RagGlobal,
+    /// The pipeline with `scope: 'auto'` and the rules deciding: the word
+    /// hint and the global threshold. Run only when named.
+    RagAuto,
+    /// The pipeline with `scope: 'auto'` and the decider
+    /// `drevo.rag.fitScope` fitted (the rules without one). Run only when
+    /// named.
+    RagAutoLearned,
 }
 
 impl Strategy {
@@ -57,6 +64,8 @@ impl Strategy {
             "hybrid+expand" => Some(Self::HybridExpand),
             "rag" => Some(Self::Rag),
             "rag-global" => Some(Self::RagGlobal),
+            "rag-auto" => Some(Self::RagAuto),
+            "rag-auto-learned" => Some(Self::RagAutoLearned),
             _ => None,
         }
     }
@@ -76,13 +85,16 @@ impl Strategy {
             Self::HybridExpand => "hybrid+expand",
             Self::Rag => "rag",
             Self::RagGlobal => "rag-global",
+            Self::RagAuto => "rag-auto",
+            Self::RagAutoLearned => "rag-auto-learned",
         }
     }
 }
 
 /// The names a `strategies` list accepts, as listed in errors.
 pub(crate) const STRATEGY_NAMES: &str =
-    "'vector', 'fts', 'hybrid', 'hybrid+expand', 'rag' or 'rag-global'";
+    "'vector', 'fts', 'hybrid', 'hybrid+expand', 'rag', 'rag-global', 'rag-auto' or \
+     'rag-auto-learned'";
 
 /// One expected node of a question.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -501,6 +513,8 @@ mod tests {
             ("hybrid+expand", Strategy::HybridExpand),
             ("rag", Strategy::Rag),
             ("rag-global", Strategy::RagGlobal),
+            ("rag-auto", Strategy::RagAuto),
+            ("rag-auto-learned", Strategy::RagAutoLearned),
         ] {
             assert_eq!(Strategy::parse(name), Some(strategy));
             assert_eq!(strategy.as_str(), name);

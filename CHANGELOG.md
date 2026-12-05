@@ -29,6 +29,23 @@ history and the in-repo issue tracker; format loosely follows
   added. The fit is deterministic and needs `minExamples` (5) pairs of each
   kind. The default scorer is unchanged.
 
+- **Graph-RAG: a learned scope decider for `scope: 'auto'`** (issue #903).
+  `CALL drevo.rag.fitScope(examples[, config]) YIELD local, global,
+  dimension, embedder, accuracy` fits a logistic regression over the
+  embeddings of questions labelled local or global, given as `{query,
+  scope}` maps or read from the context traces a reviewer marked with
+  `wrongScope`, and stores it on one `:ScopeModel` node per embedding model
+  and dimension. `drevo.rag.context` and `drevo.rag.retrieve` with
+  `scopeDecider: 'learned'` let it pick the scope from what the question
+  means, where the rules look at its first words and its best match; with
+  no model for the server's embedder, or no embedder, the rules decide. Both
+  procedures, and a context trace, report the new `decider` column
+  (`'rules'`, `'learned'`, or `null` for a named scope), and
+  `drevo.rag.evaluate` gains the strategies `'rag-auto'` and
+  `'rag-auto-learned'` to compare the two on a gold set. The default is
+  unchanged. The logistic regression is now shared with
+  `drevo.entity.fit`, whose results stay the same.
+
 - **Cypher: small pieces of Neo4j 5** (issue #870). Functions `nullIf(a, b)`,
   `valueType(x)`, `char_length(s)` / `character_length(s)`,
   `btrim(s[, chars])` and `normalize(s[, form])`; the `||` operator, which

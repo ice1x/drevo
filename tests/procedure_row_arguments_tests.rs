@@ -186,6 +186,7 @@ const SWEEP: &[&str] = &[
     "WITH 'Ada' AS x CALL drevo.entity.aliases(x)",
     "MATCH (x:Chapter)-[:NEXT]->(y:Chapter) CALL drevo.entity.reject(x, y)",
     "WITH 'Chapter' AS x CALL drevo.entity.fit(x)",
+    "WITH null AS x CALL drevo.rag.fitScope(x)",
     "WITH 'extractive' AS x CALL drevo.community.summarize({mode: x})",
     "WITH 'zqmarrow' AS x CALL drevo.community.query(x, 3)",
     "MATCH (x:Chapter) CALL drevo.community.of(x)",

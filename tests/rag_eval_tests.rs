@@ -783,7 +783,7 @@ fn every_strategy_error_is_named() {
     assert_eq!(
         invalid(try_evaluate(&db, gold(), config(&["graph"]))),
         "unknown strategy 'graph'; expected 'vector', 'fts', 'hybrid', 'hybrid+expand', \
-         'rag' or 'rag-global'"
+         'rag', 'rag-global', 'rag-auto' or 'rag-auto-learned'"
     );
     assert_eq!(
         invalid(try_evaluate(&db, gold(), config(&["rag", "rag-global"]))),
