@@ -162,6 +162,9 @@ mod entity_procs;
 /// `drevo.rag.evaluate` and `drevo.rag.evaluateSummary`: retrieval
 /// strategies scored against a gold set.
 mod rag_eval_procs;
+/// `drevo.rag.fitScope` and the learned scope decider of the graph-RAG
+/// pipeline.
+mod rag_scope_procs;
 mod schema_procs;
 
 /// The `drevo.community.*` procedures and the global scope of the graph-RAG
@@ -1748,6 +1751,7 @@ mod read_procedures_tests {
             "drevo.entity.merge",
             "drevo.entity.reject",
             "drevo.entity.fit",
+            "drevo.rag.fitScope",
             "drevo.ingest.submit",
         ] {
             assert!(!READ_PROCEDURES.contains(&name), "{name}");
@@ -2297,7 +2301,7 @@ fn validate_clause_supported(clause: &Clause) -> ExecResultT<()> {
                           drevo.rag.pruneTraces, \
                           drevo.extract.entities, drevo.extract.facts, drevo.extract.ingest, \
                           drevo.extract.chunks, drevo.extract.status, \
-                          drevo.rag.evaluate, drevo.rag.evaluateSummary, \
+                          drevo.rag.evaluate, drevo.rag.evaluateSummary, drevo.rag.fitScope, \
                           drevo.community.summarize, drevo.community.query, \
                           drevo.community.of, drevo.community.stale, \
                           drevo.ingest.submit, drevo.ingest.status, drevo.ingest.list, \
@@ -3703,6 +3707,11 @@ struct Executor<'a> {
     /// How deep [`eval`](Self::eval) is in an expression, so that only the
     /// value of the whole expression is turned to text for a procedure.
     eval_depth: std::cell::Cell<u32>,
+    /// The last question a graph-RAG call embedded and its vector: the
+    /// learned scope decider and the search's vector leg embed the same
+    /// question, and the embedding service is asked once.
+    #[cfg(feature = "http")]
+    rag_question_vector: std::cell::RefCell<Option<(String, Vec<f32>)>>,
     /// Conjunctive equality / `IN` constraints lifted from the current `MATCH`'s
     /// `WHERE` clause (`variable → [constraint]`), so a term like
     /// `WHERE n.status = 'open'` or `WHERE n.status IN ['open','pending']`
@@ -3754,6 +3763,8 @@ impl<'a> Executor<'a> {
             read_memo: std::cell::RefCell::default(),
             in_procedure: std::cell::Cell::new(false),
             eval_depth: std::cell::Cell::new(0),
+            #[cfg(feature = "http")]
+            rag_question_vector: std::cell::RefCell::default(),
             pushdown: HashMap::new(),
             match_cap: None,
             match_top: None,
@@ -7409,6 +7420,9 @@ impl<'a> Executor<'a> {
         }
         if name == entity_procs::FIT {
             return self.run_entity_fit(c, columns);
+        }
+        if name == rag_scope_procs::FIT_SCOPE {
+            return self.run_rag_fit_scope(c, columns);
         }
         if extract_procs::is_extract_procedure(&name) {
             return self.run_extract(&name, c, columns);
@@ -12198,10 +12212,18 @@ impl<'a> Executor<'a> {
         Ok(ids)
     }
 
-    /// The query text embedded server-side for a hybrid search's vector leg.
+    /// The query text embedded server-side for a hybrid search's vector leg;
+    /// the vector of the question last embedded is reused.
     #[cfg(feature = "http")]
     fn hybrid_query_vector(&self, name: &str, text: &str, span: Span) -> ExecResultT<Vec<f32>> {
-        self.embed_query_text(name, text, span)
+        if let Some((question, vector)) = self.rag_question_vector.borrow().as_ref() {
+            if question == text {
+                return Ok(vector.clone());
+            }
+        }
+        let vector = self.embed_query_text(name, text, span)?;
+        *self.rag_question_vector.borrow_mut() = Some((text.to_string(), vector.clone()));
+        Ok(vector)
     }
 
     /// Without the `http` feature there is no embedder, so no vector leg.
@@ -12211,20 +12233,27 @@ impl<'a> Executor<'a> {
     }
 
     /// `CALL drevo.rag.retrieve(query[, config]) YIELD node, seedScore,
-    /// distance, pprScore, rank, via, truncated, scope` - the nodes that
+    /// distance, pprScore, rank, via, truncated, scope, decider` - the nodes that
     /// answer `query`, best first: the seeds of a hybrid search, then the
     /// nodes within `hops` of them in the config's `rank` order
     /// ([`crate::rag`]); or, in the global scope, the best-matching
     /// communities and then their members ([`Self::rag_scoped`]).
     /// `seedScore` is set on seeds, `pprScore` when ranked by `'ppr'` (a
     /// member's in-community rank in the global scope), `rank` counts from
-    /// 1, `scope` is the scope that ran. No seeds give no rows.
+    /// 1, `scope` is the scope that ran and `decider` what picked it under
+    /// `scope: 'auto'` (`null` for a named scope). No seeds give no rows.
     fn proc_rag_retrieve(&self, args: &[Expression], span: Span) -> ExecResultT<Vec<Vec<Value>>> {
         let (query, config) = self.rag_args(RAG_RETRIEVE, args, span)?;
-        let (subgraph, _, _, scope) = self.rag_scoped(RAG_RETRIEVE, &query, &config, span)?;
+        let RagScoped {
+            subgraph,
+            scope,
+            decider,
+            ..
+        } = self.rag_scoped(RAG_RETRIEVE, &query, &config, span)?;
         let int = |n: usize| Value::Integer(i64::try_from(n).unwrap_or(i64::MAX));
         let truncated = Value::Bool(subgraph.truncated);
         let scope = Value::String(scope.as_str().to_string());
+        let decider = decider_value(decider);
         Ok(subgraph
             .nodes
             .into_iter()
@@ -12239,6 +12268,7 @@ impl<'a> Executor<'a> {
                     n.via.as_ref().map_or(Value::Null, via_value),
                     truncated.clone(),
                     scope.clone(),
+                    decider.clone(),
                 ]
             })
             .collect())
@@ -12280,6 +12310,7 @@ impl<'a> Executor<'a> {
             Value::String(built.mode.as_str().to_string()),
             trace_id,
             Value::String(built.scope.as_str().to_string()),
+            decider_value(built.decider),
         ]])
     }
 
@@ -12292,7 +12323,13 @@ impl<'a> Executor<'a> {
         config: &crate::rag::config::RagConfig,
         span: Span,
     ) -> ExecResultT<RagBuilt> {
-        let (subgraph, mode, cut, scope) = self.rag_scoped(name, query, config, span)?;
+        let RagScoped {
+            subgraph,
+            mode,
+            cut,
+            scope,
+            decider,
+        } = self.rag_scoped(name, query, config, span)?;
         let rendered = if scope == crate::rag::config::Scope::Global {
             let view = crate::community::display_subgraph(&subgraph);
             crate::rag::serialize::render(&view, &config.render)
@@ -12306,6 +12343,7 @@ impl<'a> Executor<'a> {
             rendered,
             cut,
             scope,
+            decider,
         })
     }
 
@@ -12355,6 +12393,7 @@ impl<'a> Executor<'a> {
                 ("truncated", Value::Bool(built.truncated())),
                 ("mode", text(built.mode.as_str())),
                 ("scope", text(built.scope.as_str())),
+                ("decider", decider_value(built.decider)),
                 ("hops", int(config.expand.hops)),
                 ("rank", text(config.rank.as_str())),
                 ("seedCount", int(seeds)),
@@ -14806,6 +14845,20 @@ type RagSeeds = (
     crate::cypher::hybrid::HybridMode,
 );
 
+/// What the graph-RAG pipeline retrieved in the scope that ran.
+struct RagScoped {
+    /// The ranked nodes and the relationships between them.
+    subgraph: crate::rag::Subgraph,
+    /// The search mode that ran.
+    mode: crate::cypher::hybrid::HybridMode,
+    /// The node the expansion stopped at when it hit `maxNodes`.
+    cut: Option<Arc<NodeValue>>,
+    /// The scope that ran.
+    scope: crate::rag::config::Scope,
+    /// What picked the scope under `scope: 'auto'`; `None` for a named scope.
+    decider: Option<crate::rag::config::Decider>,
+}
+
 /// What the graph-RAG pipeline built for one `drevo.rag.context` call.
 struct RagBuilt {
     /// The ranked nodes and the relationships between them.
@@ -14819,6 +14872,13 @@ struct RagBuilt {
     /// Whether the nodes came from the seeds' neighbourhood or from
     /// community summaries.
     scope: crate::rag::config::Scope,
+    /// What picked the scope under `scope: 'auto'`; `None` for a named scope.
+    decider: Option<crate::rag::config::Decider>,
+}
+
+/// A decider as a row value: its name, or `null` for a named scope.
+fn decider_value(decider: Option<crate::rag::config::Decider>) -> Value {
+    decider.map_or(Value::Null, |d| Value::String(d.as_str().to_string()))
 }
 
 impl RagBuilt {
@@ -15734,6 +15794,7 @@ const PROCEDURE_NAMES: &[&str] = &[
     "drevo.rag.evaluate",
     "drevo.rag.evaluateSummary",
     "drevo.rag.explain",
+    "drevo.rag.fitScope",
     "drevo.rag.pruneTraces",
     "drevo.rag.replay",
     "drevo.rag.retrieve",
@@ -15907,6 +15968,7 @@ fn procedure_columns(name: &str) -> Option<&'static [&'static str]> {
             "via",
             "truncated",
             "scope",
+            "decider",
         ]),
         RAG_CONTEXT => Some(&[
             "text",
@@ -15918,6 +15980,7 @@ fn procedure_columns(name: &str) -> Option<&'static [&'static str]> {
             "mode",
             "traceId",
             "scope",
+            "decider",
         ]),
         // Context traces.
         RAG_TRACES => Some(&["trace"]),
@@ -16029,6 +16092,9 @@ fn procedure_columns(name: &str) -> Option<&'static [&'static str]> {
         entity_procs::MERGE => Some(&["kept", "merged", "relationshipsMoved", "propertiesMerged"]),
         entity_procs::ALIASES => Some(&["entity", "aliases"]),
         entity_procs::REJECT => Some(&["a", "b", "created"]),
+        rag_scope_procs::FIT_SCOPE => {
+            Some(&["local", "global", "dimension", "embedder", "accuracy"])
+        }
         entity_procs::FIT => Some(&[
             "positives",
             "negatives",
@@ -16110,6 +16176,7 @@ fn procedure_optional_args(name: &str) -> usize {
         | entity_procs::CANDIDATES
         | entity_procs::MERGE
         | entity_procs::FIT
+        | rag_scope_procs::FIT_SCOPE
         | EXTRACT_ENTITIES
         | EXTRACT_FACTS
         | EXTRACT_CHUNKS
@@ -16297,6 +16364,8 @@ fn procedure_arity(name: &str) -> usize {
         entity_procs::REJECT => 2,
         // drevo.entity.fit(label[, config]).
         entity_procs::FIT => 2,
+        // drevo.rag.fitScope(examples[, config]).
+        rag_scope_procs::FIT_SCOPE => 2,
         // drevo.community.summarize([config]) / query(query, k[, config]) /
         // of(node); drevo.community.stale() takes none.
         community_procs::SUMMARIZE => 1,

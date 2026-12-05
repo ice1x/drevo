@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use super::{
     deadline, edge_to_value, memory_refusal, node_labels_from_storage, node_to_value,
-    value_to_json, CallClause, ExecResultT, Executor, HybridItems, ModelDirection, NodeValue, Rows,
-    Value,
+    value_to_json, CallClause, ExecResultT, Executor, HybridItems, ModelDirection, NodeValue,
+    RagScoped, Rows, Value,
 };
 use crate::community::extractive::ExtractiveSummarizer;
 use crate::community::llm::{
@@ -26,7 +26,7 @@ use crate::community::{
 use crate::cypher::hybrid::{parse_k, HybridConfig, HybridMode};
 use crate::cypher::lexer::Span;
 use crate::cypher::provenance::describe;
-use crate::rag::config::{global_hint_matches, RagConfig, Scope};
+use crate::rag::config::{global_hint_matches, Decider, RagConfig, Scope};
 use crate::rag::serialize::DEFAULT_TEXT_PROPERTIES;
 use crate::rag::{source_admits, RankedNode, Subgraph};
 
@@ -726,56 +726,90 @@ impl Executor<'_> {
 
     /// The graph-RAG pipeline in the config's scope: the local pipeline
     /// ([`Self::rag_subgraph`]), the global one
-    /// ([`Self::rag_global_subgraph`]), or - under `'auto'` - global when
-    /// the local search finds no seed, the question matches the global hint,
-    /// or both search legs ran and the best seed scores below the global
-    /// threshold; local when that finds no community.
-    /// Returns what [`Self::rag_subgraph`] returns and the scope that ran.
+    /// ([`Self::rag_global_subgraph`]), or - under `'auto'` - the one its
+    /// decider picks. The rules pick global when the local search finds no
+    /// seed, the question matches the global hint, or both search legs ran
+    /// and the best seed scores below the global threshold. The learned
+    /// decider ([`Self::rag_learned_scope`]) picks from the question's
+    /// embedding, and global too when the local search finds no seed; without
+    /// a model for the server's embedder the rules decide. Either way the
+    /// local scope runs when there is no community.
     pub(super) fn rag_scoped(
         &self,
         name: &str,
         query: &str,
         config: &RagConfig,
         span: Span,
-    ) -> ExecResultT<(Subgraph, HybridMode, Option<Arc<NodeValue>>, Scope)> {
+    ) -> ExecResultT<RagScoped> {
         let refuse = |m: String| memory_refusal(name, m, span);
         let global = |exec: &Self| exec.rag_global_subgraph(name, query, config, span);
+        let scoped = |(subgraph, mode, cut): (Subgraph, HybridMode, Option<Arc<NodeValue>>),
+                      scope: Scope,
+                      decider: Option<Decider>| RagScoped {
+            subgraph,
+            mode,
+            cut,
+            scope,
+            decider,
+        };
         match config.scope {
-            Scope::Local => {
-                let (subgraph, mode, cut) = self.rag_subgraph(name, query, config, span)?;
-                Ok((subgraph, mode, cut, Scope::Local))
-            }
+            Scope::Local => Ok(scoped(
+                self.rag_subgraph(name, query, config, span)?,
+                Scope::Local,
+                None,
+            )),
             Scope::Global => {
                 let (subgraph, mode) = global(self)?;
-                Ok((subgraph.unwrap_or_default(), mode, None, Scope::Global))
+                Ok(scoped(
+                    (subgraph.unwrap_or_default(), mode, None),
+                    Scope::Global,
+                    None,
+                ))
             }
             Scope::Auto => {
-                let hinted = global_hint_matches(&config.global_hint, query).map_err(refuse)?;
-                if hinted {
+                let learned = match config.scope_decider {
+                    Decider::Learned => self.rag_learned_scope(name, query, span)?,
+                    Decider::Rules => None,
+                };
+                let decider = Some(if learned.is_some() {
+                    Decider::Learned
+                } else {
+                    Decider::Rules
+                });
+                let wants_global = match learned {
+                    Some(wants_global) => wants_global,
+                    None => global_hint_matches(&config.global_hint, query).map_err(refuse)?,
+                };
+                if wants_global {
                     if let (Some(subgraph), mode) = global(self)? {
-                        return Ok((subgraph, mode, None, Scope::Global));
+                        return Ok(scoped((subgraph, mode, None), Scope::Global, decider));
                     }
                 }
                 let (subgraph, mode, cut) = self.rag_subgraph(name, query, config, span)?;
-                if !hinted {
+                if !wants_global {
                     let best = subgraph
                         .nodes
                         .iter()
                         .filter_map(|n| n.seed_score)
                         .reduce(f64::max);
                     // One BM25 leg's RRF score carries no confidence: the
-                    // threshold applies only when both legs ran.
+                    // threshold applies only when both legs ran, and only for
+                    // the rules.
                     let weak = match best {
                         None => true,
-                        Some(best) => mode == HybridMode::Hybrid && best < config.global_threshold,
+                        Some(best) => {
+                            learned.is_none()
+                                && mode == HybridMode::Hybrid
+                                && best < config.global_threshold
+                        }
                     };
                     if weak {
                         if let (Some(global), mode) = global(self)? {
-                            return Ok((global, mode, None, Scope::Global));
+                            return Ok(scoped((global, mode, None), Scope::Global, decider));
                         }
                     }
                 }
-                Ok((subgraph, mode, cut, Scope::Local))
+                Ok(scoped((subgraph, mode, cut), Scope::Local, decider))
             }
         }
     }

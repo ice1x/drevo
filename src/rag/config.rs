@@ -48,7 +48,7 @@ pub const CONFIG_KEYS: &str =
     "label, embeddingProperty, k, candidates, rrfK, mode, ftsMode, hops, \
      direction, relTypes, labels, excludeLabels, perNodeLimit, maxNodes, asOf, rank, source, \
      tokenBudget, tokenizer, format, textProperties, maxBodyChars, includeProvenance, scope, \
-     globalThreshold, globalHint, communityLayer, session, trace";
+     globalThreshold, globalHint, communityLayer, scopeDecider, session, trace";
 
 /// The labels left out of the expansion unless `excludeLabels` says
 /// otherwise: conversation and bookkeeping nodes, not knowledge - and
@@ -155,6 +155,36 @@ pub struct RagConfig {
     pub global_hint: String,
     /// The layer of `:Community` nodes the global scope reads.
     pub community_layer: String,
+    /// What picks the scope under `scope: 'auto'`.
+    pub scope_decider: Decider,
+}
+
+/// What picks the scope of a question under `scope: 'auto'`.
+///
+/// ```
+/// use drevo::rag::config::{Decider, RagConfig};
+///
+/// assert_eq!(RagConfig::default().scope_decider, Decider::Rules);
+/// assert_eq!(Decider::Learned.as_str(), "learned");
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decider {
+    /// The global hint and the global threshold.
+    Rules,
+    /// The model `drevo.rag.fitScope` fitted over question embeddings for
+    /// the server's embedder; the rules when there is no such model.
+    Learned,
+}
+
+impl Decider {
+    /// The decider's name as written in a config map and reported per row.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rules => "rules",
+            Self::Learned => "learned",
+        }
+    }
 }
 
 /// Where a context comes from.
@@ -234,6 +264,7 @@ impl Default for RagConfig {
             global_threshold: DEFAULT_GLOBAL_THRESHOLD,
             global_hint: DEFAULT_GLOBAL_HINT.to_string(),
             community_layer: crate::community::DEFAULT_LAYER.to_string(),
+            scope_decider: Decider::Rules,
         }
     }
 }
@@ -436,6 +467,18 @@ impl RagConfig {
                         ))
                     }
                 },
+                "scopeDecider" => {
+                    config.scope_decider = match v {
+                        Value::String(name) if name == "rules" => Decider::Rules,
+                        Value::String(name) if name == "learned" => Decider::Learned,
+                        other => {
+                            return Err(format!(
+                                "scopeDecider must be 'rules' or 'learned', got {}",
+                                describe(other)
+                            ))
+                        }
+                    };
+                }
                 "globalHint" => match v {
                     Value::String(hint) => {
                         global_hint_matches(hint, "")?;
@@ -510,6 +553,7 @@ impl RagConfig {
             "globalThreshold": self.global_threshold,
             "globalHint": self.global_hint,
             "communityLayer": self.community_layer,
+            "scopeDecider": self.scope_decider.as_str(),
         })
         .to_string()
     }
@@ -666,6 +710,7 @@ mod tests {
         assert_eq!(d.global_threshold, 0.02);
         assert_eq!(d.global_hint, "^(what|что|о чём|overview|summary)");
         assert_eq!(d.community_layer, "default");
+        assert_eq!(d.scope_decider, Decider::Rules);
     }
 
     #[test]
@@ -699,9 +744,11 @@ mod tests {
             ("globalThreshold", Value::Float(0.05)),
             ("globalHint", s("^(overview|tl;dr)")),
             ("communityLayer", s("fine")),
+            ("scopeDecider", s("learned")),
         ])
         .unwrap();
         assert_eq!(config.community_layer, "fine");
+        assert_eq!(config.scope_decider, Decider::Learned);
         assert_eq!(config.scope, Scope::Auto);
         assert_eq!(config.global_threshold, 0.05);
         assert_eq!(config.global_hint, "^(overview|tl;dr)");
@@ -765,7 +812,15 @@ mod tests {
                  perNodeLimit, \
                  maxNodes, asOf, rank, source, tokenBudget, tokenizer, format, textProperties, \
                  maxBodyChars, includeProvenance, scope, globalThreshold, globalHint, \
-                 communityLayer, session, trace",
+                 communityLayer, scopeDecider, session, trace",
+            ),
+            (
+                vec![("scopeDecider", s("magic"))],
+                "scopeDecider must be 'rules' or 'learned', got 'magic'",
+            ),
+            (
+                vec![("scopeDecider", Value::Bool(true))],
+                "scopeDecider must be 'rules' or 'learned', got Boolean",
             ),
             (
                 vec![("communityLayer", s(""))],
@@ -937,6 +992,7 @@ mod tests {
             ("globalThreshold", Value::Float(0.01)),
             ("globalHint", s("^overview")),
             ("communityLayer", s("fine")),
+            ("scopeDecider", s("learned")),
         ])
         .unwrap();
         for config in [RagConfig::default(), custom] {
@@ -974,6 +1030,7 @@ mod tests {
         assert_eq!(json["label"], serde_json::Value::Null);
         assert_eq!(json["scope"], "local");
         assert_eq!(json["globalThreshold"], 0.02);
+        assert_eq!(json["scopeDecider"], "rules");
     }
 
     #[test]

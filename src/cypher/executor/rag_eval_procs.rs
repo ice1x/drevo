@@ -14,7 +14,7 @@ use super::{
     Span, Value,
 };
 use crate::cypher::hybrid::HybridMode;
-use crate::rag::config::{RagConfig, RankMode, Scope};
+use crate::rag::config::{Decider, RagConfig, RankMode, Scope};
 use crate::rag::eval::{
     parse_questions, score, split_config, summarize, ExpectedRef, Gold, Run, Strategy,
 };
@@ -443,15 +443,22 @@ impl Executor<'_> {
                 self.rag_seeds(name, query, &fts, span)?.0
             }
             Strategy::Hybrid => self.rag_seeds(name, query, config, span)?.0,
-            Strategy::HybridExpand | Strategy::Rag | Strategy::RagGlobal => {
-                let (rank, scope) = match strategy {
-                    Strategy::HybridExpand => (RankMode::Distance, Scope::Local),
-                    Strategy::RagGlobal => (RankMode::Ppr, Scope::Global),
-                    _ => (RankMode::Ppr, Scope::Local),
+            Strategy::HybridExpand
+            | Strategy::Rag
+            | Strategy::RagGlobal
+            | Strategy::RagAuto
+            | Strategy::RagAutoLearned => {
+                let (rank, scope, scope_decider) = match strategy {
+                    Strategy::HybridExpand => (RankMode::Distance, Scope::Local, Decider::Rules),
+                    Strategy::RagGlobal => (RankMode::Ppr, Scope::Global, Decider::Rules),
+                    Strategy::RagAuto => (RankMode::Ppr, Scope::Auto, Decider::Rules),
+                    Strategy::RagAutoLearned => (RankMode::Ppr, Scope::Auto, Decider::Learned),
+                    _ => (RankMode::Ppr, Scope::Local, Decider::Rules),
                 };
                 let config = RagConfig {
                     rank,
                     scope,
+                    scope_decider,
                     session: None,
                     trace: false,
                     ..config.clone()

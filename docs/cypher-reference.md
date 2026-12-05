@@ -934,12 +934,13 @@ built in (see [Triggers](#triggers)); there is no support for user-defined, othe
 | `drevo.path.weighted(start, end, options)` | `path, cost` | The lowest-cost path from `start` to `end` over a numeric relationship property, chosen relationship types and direction, by A* or bidirectional Dijkstra - see [Weighted paths](#weighted-paths) |
 | `drevo.search.hybrid(query, label, embeddingProperty, k[, config])`, `drevo.search.hybridRelationships(query, type, …)` | `node` or `rel`, `score`, `ftsRank`, `vectorRank`, `mode` | BM25 and embedding similarity fused with Reciprocal Rank Fusion, best first - see [Hybrid search](#hybrid-search-780) |
 | `drevo.graph.expand(seeds[, config])` | `node, distance, via, truncated` | The seeds and every node within `hops` of them, each once at its shortest distance with the relationship that reached it, in a fixed order - see [Graph expansion](#graph-expansion) |
-| `drevo.rag.retrieve(query[, config])` | `node, seedScore, distance, pprScore, rank, via, truncated` | The nodes that answer a question, best first: hybrid-search seeds, then their neighbourhood ranked by Personalized PageRank, distance or walk order - see [Graph-RAG retrieval](#graph-rag-retrieval) |
-| `drevo.rag.context(query[, config])` | `text, tokens, format, nodeIds, relIds, truncated, mode, traceId` | The same nodes and the relationships between them written as LLM-ready text (markdown, triples or JSON) within a token budget - see [Graph-RAG retrieval](#graph-rag-retrieval) |
+| `drevo.rag.retrieve(query[, config])` | `node, seedScore, distance, pprScore, rank, via, truncated, scope, decider` | The nodes that answer a question, best first: hybrid-search seeds, then their neighbourhood ranked by Personalized PageRank, distance or walk order - see [Graph-RAG retrieval](#graph-rag-retrieval) |
+| `drevo.rag.context(query[, config])` | `text, tokens, format, nodeIds, relIds, truncated, mode, traceId, scope, decider` | The same nodes and the relationships between them written as LLM-ready text (markdown, triples or JSON) within a token budget - see [Graph-RAG retrieval](#graph-rag-retrieval) |
 | `drevo.entity.candidates(label[, config])`, `drevo.entity.merge(keepId, dropIds[, config])`, `drevo.entity.aliases(name)`, `drevo.entity.reject(a, b)`, `drevo.entity.fit(label[, config])` | `a, b, nameScore, vectorScore, score, reasons`; `kept, merged, relationshipsMoved, propertiesMerged`; `entity, aliases`; `a, b, created`; `positives, negatives, accuracy, features, coefficients, intercept` | Pairs of nodes that probably name the same thing, with the reasons; folding dropped nodes into a kept one that remembers their names; the nodes known under a name; recording that two nodes are not the same thing, so the pair is not offered again; fitting a pair score to the merged and rejected pairs - see [Entity resolution](#entity-resolution) |
 | `drevo.rag.traces(session, limit)` | `trace` | The newest context traces of a session (`null`: of every session) - see [Context traces](#context-traces) |
 | `drevo.rag.explain(traceId)` | `node, status, rank, distance, seedScore, pprScore, tokens, reason` | What one context was made of: the nodes written and the nodes left out, by rank |
 | `drevo.rag.replay(traceId)` | `text, tokens, changed` | A traced context re-run on the graph as it is now, and whether its text changed; records nothing |
+| `drevo.rag.fitScope(examples[, config])` | `local, global, dimension, embedder, accuracy` | Fit the learned scope decider of `scope: 'auto'` to questions labelled local or global, over their embeddings - see [A learned scope decider](#a-learned-scope-decider) |
 | `drevo.rag.pruneTraces(olderThan)` | `deleted` | Delete context traces created before a UTC date or timestamp; needs `EXECUTE ADMIN PROCEDURES` |
 | `drevo.rag.evaluate(questions[, config])` | `question, strategy, hit, recall, precision, mrr, tokens, durationMs, nodeIds, recallRetrieved` | Each retrieval strategy (vector, BM25, hybrid, hybrid + expansion, the full pipeline) scored on a gold set within one token budget - see [Evaluate strategies](#evaluate-strategies) |
 | `drevo.rag.evaluateSummary(questions[, config])` | `strategy, questions, hitRate, meanRecall, meanPrecision, mrr, p50Ms, p95Ms, meanTokens` | The same scores averaged per strategy, with latency percentiles |
@@ -2980,10 +2981,10 @@ its own formatting.
 
 ```text
 CALL drevo.rag.retrieve(query[, config])
-YIELD node, seedScore, distance, pprScore, rank, via, truncated, scope
+YIELD node, seedScore, distance, pprScore, rank, via, truncated, scope, decider
 
 CALL drevo.rag.context(query[, config])
-YIELD text, tokens, format, nodeIds, relIds, truncated, mode, traceId, scope
+YIELD text, tokens, format, nodeIds, relIds, truncated, mode, traceId, scope, decider
 ```
 
 ```cypher
@@ -3045,10 +3046,11 @@ The statement timeout (`DREVO_QUERY_TIMEOUT_MS`) is checked between stages.
 | `textProperties` | `['name', 'title', 'description', 'body', 'text']` | the properties a node's block is built from, in order; the first one present names the node (a node with none is named `#id`) |
 | `maxBodyChars` | `600` | each `body`, `text`, `description` or `quote` value longer than this many characters is cut to it, at a character boundary, with `…`. `name`, `title` and other properties are never cut, so a node keeps its full name |
 | `includeProvenance` | `true` | write `valid_from`→`valid_until`, `«quote»` and `(source_id)` when an element carries them |
-| `scope` | `'local'` | `'local'`: the five stages above. `'global'`: the `k` [communities](#communities) of `communityLayer` best matching the question (topped up with the largest others when fewer match) are the seeds, followed by their members, best in-community rank first, taken in turns across the communities up to `maxNodes`; a community is written as `community <id>` with its summary. `'auto'`: global when the local search finds no seed, when the question matches `globalHint`, or - when both search legs ran - when the best seed's search score is below `globalThreshold`; local otherwise, and local when there is no community. A heuristic: tune both to your corpus |
+| `scope` | `'local'` | `'local'`: the five stages above. `'global'`: the `k` [communities](#communities) of `communityLayer` best matching the question (topped up with the largest others when fewer match) are the seeds, followed by their members, best in-community rank first, taken in turns across the communities up to `maxNodes`; a community is written as `community <id>` with its summary. `'auto'`: the scope `scopeDecider` picks, and global when the local search finds no seed; local when there is no community |
 | `globalThreshold` | `0.02` | under `scope: 'auto'` with both search legs (an embedder and a `label`), a best seed score below this goes global - an RRF score: `2/61` ≈ 0.033 for a first place in both legs, `1/61` ≈ 0.016 in one. With BM25 alone the score says nothing about confidence, so the threshold is not used |
 | `communityLayer` | `'default'` | the layer of [communities](#communities) `scope: 'global'` reads |
 | `globalHint` | `'^(what\|что\|о чём\|overview\|summary)'` | under `scope: 'auto'`, a regular expression matched against the start of the question, ignoring case: a match goes global |
+| `scopeDecider` | `'rules'` | what picks the scope under `scope: 'auto'`. `'rules'`: global when the question matches `globalHint` or - when both search legs ran - when the best seed's search score is below `globalThreshold`, a heuristic to tune to your corpus. `'learned'`: the model [`drevo.rag.fitScope`](#a-learned-scope-decider) fitted over question embeddings for this server's embedder; the rules when there is no embedder or no such model |
 | `session` | `null` | the conversation the context is for, a string. `drevo.rag.context` then records a [context trace](#context-traces) linked to the session's newest message; `drevo.rag.retrieve` ignores it |
 | `trace` | `false` | `true` records a [context trace](#context-traces) without a session (`drevo.rag.context` only) |
 
@@ -3103,6 +3105,7 @@ with `includeProvenance`, `quote`, `source_id`, `valid_from` and `valid_until`.
 | `via` | as in [`drevo.graph.expand`](#graph-expansion); `null` for a seed |
 | `truncated` | whether the expansion stopped at `maxNodes` |
 | `scope` | the scope that ran: `'local'` or `'global'`. In the global scope the communities are the seeds and their members have `distance` 1 and their in-community rank as `pprScore` |
+| `decider` | what picked the scope under `scope: 'auto'`: `'rules'` or `'learned'`; `null` for a named scope |
 
 ```cypher
 CALL drevo.rag.retrieve('team meeting', {rank: 'distance', hops: 1})
@@ -3122,6 +3125,7 @@ RETURN rank, node.title, distance, seedScore
 | `mode` | the search mode that ran: `'hybrid'`, `'fts'` or `'vector'` (`'auto'` without an embedder or a `label` runs `'fts'`) |
 | `traceId` | the `id` of the [context trace](#context-traces) recorded with `session` or `trace: true`, else `null` |
 | `scope` | the scope that ran: `'local'` or `'global'` (`'auto'` resolves to one of them); a context trace records it too |
+| `decider` | what picked the scope under `scope: 'auto'`: `'rules'`, or `'learned'` when a model [`drevo.rag.fitScope`](#a-learned-scope-decider) fitted for this embedder decided; `null` for a named scope. A context trace records it too |
 
 The same graph, question and config give byte-identical `text`: ties are broken
 by node id and properties are written in a fixed order. A question that matches
@@ -3850,8 +3854,8 @@ write:
 
 ```text
 (:ContextTrace {id, session, query, created_at, format, tokenizer, tokens,
-                tokenBudget, truncated, mode, hops, rank, seedCount, nodeCount,
-                relCount, durationMs, config, text})
+                tokenBudget, truncated, mode, scope, decider, hops, rank, seedCount,
+                nodeCount, relCount, durationMs, config, text})
 (:ContextTrace)-[:INCLUDED {rank, distance, seedScore, pprScore, tokens}]->(node)
 (:ContextTrace)-[:SKIPPED {rank, reason}]->(node)
 (:ContextTrace)-[:INITIATED_BY]->(:Message)
@@ -3869,7 +3873,7 @@ RETURN text, traceId
 | `session` | the config's `session`; absent with `trace: true` alone |
 | `query`, `text` | the question and the text returned for it |
 | `created_at` | when it was recorded, ISO-8601 UTC |
-| `format`, `tokenizer`, `tokens`, `tokenBudget`, `truncated`, `mode`, `hops`, `rank` | as in the call and its row; `mode` is the search mode that ran |
+| `format`, `tokenizer`, `tokens`, `tokenBudget`, `truncated`, `mode`, `scope`, `decider`, `hops`, `rank` | as in the call and its row; `mode` is the search mode that ran, `scope` the scope and `decider` what picked it (absent for a named scope) |
 | `seedCount`, `nodeCount`, `relCount` | the seeds found, and the nodes and relationships written into `text` |
 | `durationMs` | how long retrieval and writing the text took, without recording the trace |
 | `config` | the effective config as JSON - every key with its value or default, except `session` and `trace` |
@@ -3928,6 +3932,63 @@ stored `config` no longer parses cannot be replayed and says why. A `traceId`,
 `session`, `limit` or `olderThan` of the wrong type fails with an error naming
 the argument.
 
+#### A learned scope decider
+
+Under `scope: 'auto'` the rules pick the scope from the first words of the
+question and the score of its best match. They send «what is Dana's phone
+number?» to the community summaries because it starts with «what», and keep
+«give me the big picture of the release work» local when its words match a few
+tickets well. `scopeDecider: 'learned'` picks from what the question means
+instead: a logistic regression over the question's embedding, fitted on
+questions a reviewer labelled, says local or global. It needs a server-side
+embedder; the vector it reads is the one the search embeds anyway.
+
+```text
+CALL drevo.rag.fitScope(examples[, config])
+YIELD local, global, dimension, embedder, accuracy
+```
+
+`examples` is a list of `{query, scope}` maps, `scope` being `'local'` or
+`'global'`:
+
+```text
+CALL drevo.rag.fitScope([
+  {query: 'give me an overview of the project', scope: 'global'},
+  {query: 'what is the phone of the release manager', scope: 'local'},
+  ...
+]) YIELD local, global, accuracy
+RETURN local, global, accuracy
+```
+
+With `examples` `null` the questions come from the [context
+traces](#context-traces) a reviewer marked: a trace whose `wrongScope` is
+`false` is labelled with the scope it ran in, one whose `wrongScope` is `true`
+with the other scope; traces without `wrongScope` are left out.
+
+```text
+MATCH (t:ContextTrace {id: $traceId}) SET t.wrongScope = true
+CALL drevo.rag.fitScope(null) YIELD local, global, accuracy
+```
+
+The fit embeds every question, needs `minExamples` (default 5) questions of
+each scope, and is deterministic: the same questions in any order give the
+same model. It is stored on one `:ScopeModel {embedder, dimension,
+coefficients, intercept, local, global, accuracy, fitted_at}` node per
+embedding model and dimension, and a new fit replaces it. `accuracy` is the
+share of the questions the model labels right. Then:
+
+```text
+CALL drevo.rag.context("what is Dana's phone number",
+                       {scope: 'auto', scopeDecider: 'learned', label: 'Ticket'})
+YIELD text, scope, decider
+```
+
+gives `scope: 'local', decider: 'learned'`. A model fitted for another
+embedding model or dimension is not read: with no model for the server's
+embedder, or no embedder at all, the rules decide and `decider` is `'rules'`.
+To compare the two on a gold set, name the strategies `'rag-auto'` and
+`'rag-auto-learned'` in [`drevo.rag.evaluate`](#evaluate-strategies).
+
 #### Evaluate strategies
 
 `drevo.rag.evaluate` scores how well each way of retrieving a context does on a
@@ -3977,6 +4038,8 @@ ones - shared by all strategies, plus `strategies`, a list of:
 | `'hybrid+expand'` | those hits, then their neighbourhood within `hops`, nearest first (`rank: 'distance'`) |
 | `'rag'` | the full `drevo.rag.context` pipeline, ranked by Personalized PageRank (`rank: 'ppr'`) |
 | `'rag-global'` | the same pipeline in the global scope (`scope: 'global'`, the config's `communityLayer`): the communities best matching the question, then their members. Needs community summaries in that layer - run [`drevo.community.summarize`](#communities) first |
+| `'rag-auto'` | the same pipeline with `scope: 'auto'` and the rules picking the scope. Only when named |
+| `'rag-auto-learned'` | the same pipeline with `scope: 'auto'` and the [learned scope decider](#a-learned-scope-decider) (the rules when no model is fitted for this embedder). Only when named |
 
 The default is every strategy this server can run with the config: `'fts'`,
 `'hybrid'`, `'hybrid+expand'` and `'rag'`, with `'vector'` first when there is
