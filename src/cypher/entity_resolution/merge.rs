@@ -10,6 +10,11 @@ use crate::cypher::executor::Value;
 /// with; one between two merged nodes is settled by the merge and dropped.
 pub(crate) const POSSIBLY_SAME: &str = "POSSIBLY_SAME";
 
+/// The relationship type `drevo.entity.reject` records "these two are not
+/// the same thing" with. It reads the same in either direction, so a merge
+/// keeps one per pair of nodes and none from the kept node to itself.
+pub(crate) const NOT_SAME_AS: &str = "NOT_SAME_AS";
+
 /// How conflicting property values are combined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Strategy {
@@ -179,10 +184,25 @@ fn plan_edges(input: &MergeInput<'_>, dropped: &[u64]) -> (Vec<PlannedEdge>, usi
             to: remap(edge.to),
             properties: edge.properties.clone(),
         };
-        if planned.kind == POSSIBLY_SAME && planned.from == keep && planned.to == keep {
+        let rejection = planned.kind == NOT_SAME_AS;
+        if (rejection || planned.kind == POSSIBLY_SAME)
+            && planned.from == keep
+            && planned.to == keep
+        {
             continue;
         }
-        if present.contains(&planned) {
+        let known = if rejection {
+            // One rejection per pair of nodes, whichever way it points and
+            // whatever properties it carries.
+            present.iter().any(|p| {
+                p.kind == NOT_SAME_AS
+                    && ((p.from, p.to) == (planned.from, planned.to)
+                        || (p.from, p.to) == (planned.to, planned.from))
+            })
+        } else {
+            present.contains(&planned)
+        };
+        if known {
             duplicates += 1;
             continue;
         }
@@ -497,6 +517,69 @@ mod tests {
         ));
         assert_eq!(p.edges.len(), 1);
         assert_eq!((p.edges[0].from, p.edges[0].to), (1, 5));
+        assert_eq!(p.duplicates, 0);
+    }
+
+    #[test]
+    fn a_rejection_between_merged_nodes_is_dropped() {
+        let keep = node(1, &[]);
+        let drops = [node(2, &[])];
+        let rejected = edge(10, NOT_SAME_AS, 1, 2, &[]);
+        let elsewhere = edge(11, NOT_SAME_AS, 2, 5, &[]);
+        let drop_edges = [rejected.clone(), elsewhere];
+        let p = plan(input(
+            &keep,
+            &drops,
+            std::slice::from_ref(&rejected),
+            &drop_edges,
+            Strategy::KeepFirst,
+        ));
+        assert_eq!(p.edges, [planned(NOT_SAME_AS, 1, 5)]);
+        assert_eq!(p.duplicates, 0);
+    }
+
+    #[test]
+    fn a_rejection_the_kept_node_has_the_other_way_round_is_a_duplicate() {
+        let keep = node(1, &[]);
+        let drops = [node(2, &[]), node(3, &[])];
+        // The kept node was rejected against 5; so were both dropped nodes,
+        // one of them from the other side and with a property.
+        let kept = edge(10, NOT_SAME_AS, 1, 5, &[]);
+        let reversed = edge(
+            11,
+            NOT_SAME_AS,
+            5,
+            2,
+            &[("by", Value::String("editor".into()))],
+        );
+        let same_way = edge(12, NOT_SAME_AS, 3, 5, &[]);
+        let other = edge(13, NOT_SAME_AS, 6, 3, &[]);
+        let drop_edges = [reversed, same_way, other];
+        let p = plan(input(
+            &keep,
+            &drops,
+            std::slice::from_ref(&kept),
+            &drop_edges,
+            Strategy::KeepFirst,
+        ));
+        assert_eq!(p.edges, [planned(NOT_SAME_AS, 6, 1)]);
+        assert_eq!(p.duplicates, 2);
+    }
+
+    #[test]
+    fn another_type_in_the_other_direction_is_still_moved() {
+        let keep = node(1, &[]);
+        let drops = [node(2, &[])];
+        let kept = edge(10, "KNOWS", 1, 5, &[]);
+        let drop_edges = [edge(11, "KNOWS", 5, 2, &[])];
+        let p = plan(input(
+            &keep,
+            &drops,
+            std::slice::from_ref(&kept),
+            &drop_edges,
+            Strategy::KeepFirst,
+        ));
+        assert_eq!(p.edges, [planned("KNOWS", 5, 1)]);
         assert_eq!(p.duplicates, 0);
     }
 

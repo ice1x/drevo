@@ -4104,7 +4104,8 @@ impl NativeService {
 }
 
 /// Whether `query` calls a procedure that writes the graph: a
-/// `drevo.memory.*` writer, `drevo.entity.merge`, `drevo.rag.pruneTraces`,
+/// `drevo.memory.*` writer, `drevo.entity.merge`, `drevo.entity.reject`,
+/// `drevo.rag.pruneTraces`,
 /// `drevo.community.summarize`, a `drevo.ingest.*` procedure that writes
 /// jobs, or a `drevo.rag.context` that records a trace
 /// ([`context_records_trace`]).
@@ -4123,6 +4124,7 @@ fn query_calls_writing_procedure(query: &Query, params: &HashMap<String, Value>)
             | "drevo.memory.addSource"
             | "drevo.memory.addChunks"
             | "drevo.entity.merge"
+            | "drevo.entity.reject"
             | "drevo.rag.pruneTraces"
             | "drevo.extract.ingest"
             | "drevo.community.summarize" => true,
@@ -4745,6 +4747,8 @@ mod writing_procedure_tests {
         for q in [
             "CALL drevo.entity.merge(1, [2], {strategy: 'collect'})",
             "MATCH (a), (b) CALL drevo.entity.merge(a, [b]) YIELD kept RETURN kept",
+            "CALL drevo.entity.reject(1, 2)",
+            "MATCH (a), (b) CALL drevo.entity.reject(a, b) YIELD created RETURN created",
             "CALL drevo.memory.rememberEntity(null, 'Dana', 'PERSON', null, {resolve: 'fuzzy'})",
         ] {
             assert!(writes(q), "{q}");

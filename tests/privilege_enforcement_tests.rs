@@ -272,6 +272,25 @@ async fn entity_merge_needs_write_and_delete() {
 }
 
 #[tokio::test]
+async fn entity_reject_needs_write() {
+    let t = Tracker::seeded().await;
+    let reject = "MATCH (a:Bug {title: 'crash on save'}), (b:Bug {title: 'slow search'}) \
+                  CALL drevo.entity.reject(a, b) YIELD created RETURN created";
+    t.forbidden("rita", reject).await;
+    assert_eq!(
+        t.count("MATCH ()-[r:NOT_SAME_AS]->() RETURN count(r)")
+            .await,
+        0
+    );
+    t.ok("ed", reject).await;
+    assert_eq!(
+        t.count("MATCH ()-[r:NOT_SAME_AS]->() RETURN count(r)")
+            .await,
+        1
+    );
+}
+
+#[tokio::test]
 async fn entity_reads_need_no_write() {
     let t = Tracker::seeded().await;
     t.ok(

@@ -316,13 +316,23 @@ fn boolean(key: &str, value: &Value) -> Result<bool, String> {
 ///
 /// A message when the value is something else or a negative id.
 pub(crate) fn keep_id(value: &Value) -> Result<u64, String> {
+    node_id("keepId", value)
+}
+
+/// The node id of the argument called `what`: a node or a node id.
+///
+/// # Errors
+///
+/// A message naming `what` when the value is something else or a negative
+/// id.
+pub(crate) fn node_id(what: &str, value: &Value) -> Result<u64, String> {
     match value {
         Value::Node(n) => Ok(n.id),
         Value::Integer(id) => {
-            u64::try_from(*id).map_err(|_| format!("keepId: {id} is not a node id"))
+            u64::try_from(*id).map_err(|_| format!("{what}: {id} is not a node id"))
         }
         other => Err(format!(
-            "keepId must be a node or a node id, got {}",
+            "{what} must be a node or a node id, got {}",
             other.type_name()
         )),
     }
