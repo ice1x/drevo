@@ -450,6 +450,12 @@ history and the in-repo issue tracker; format loosely follows
   **Behaviour change:** a body field the endpoint does not know (anything
   but `query`, `database`, `db`, `params`, `timeout_ms`, `access`) is now a
   `400` that names it, where it used to be ignored.
+- **Security: `POST /import/graphml` needs to write the whole graph**
+  (issue #912). With logins required, the GraphML restore needed only a
+  login, so a reader or a user with `PUBLIC` alone could add nodes and
+  relationships to the graph. It now needs what `POST /import/json` needs:
+  read and write access to the whole graph (e.g. `editor`); anyone else
+  gets a `403` and the graph stays as it was.
 - **Bolt: `SHOW DATABASES`, `CREATE DATABASE`, `ALTER DATABASE` and `USE`
   work** (issue #897). The four database commands were known only to
   `POST /cypher`; over Bolt `SHOW DATABASES` failed with `expected INDEXES

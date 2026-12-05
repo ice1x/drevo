@@ -1414,7 +1414,7 @@ which filtering would change nothing (otherwise `403`, `Neo.ClientError.Security
 | Routes | Need |
 |---|---|
 | `GET /export/…`, `/nodes…`, `/edges`, `/facets`, `/paths/shortest`, `POST /search/fts` | read the whole graph (no graph denies, e.g. `reader`) |
-| `POST /nodes`, `/edges`, `/import/json` | read and write the whole graph (e.g. `editor`) |
+| `POST /nodes`, `/edges`, `/import/json`, `/import/graphml` | read and write the whole graph (e.g. `editor`) |
 | `POST /databases`, `DELETE /databases/{name}` | `DATABASE MANAGEMENT` |
 | `/storage/…`, `/config/…`, `/transactions/prepared…`, `/problems`, `/report` | `ALL DBMS PRIVILEGES` (`admin`) |
 
