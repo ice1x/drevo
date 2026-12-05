@@ -49,9 +49,12 @@ fn an_aggregation_in_a_comprehension_body_is_a_client_error() {
         &mut s,
         "UNWIND [1, 2] AS bug RETURN [y IN [1, 2] | count(y)] AS counts",
     ));
-    assert_eq!(code, UNSUPPORTED);
+    // `count` exists; it stands in the wrong place (#898). Still a client
+    // error, which drivers do not retry.
+    assert_eq!(code, "Neo.ClientError.Statement.SemanticError");
     assert!(message.contains("count"), "{message}");
-    assert!(message.contains("not supported"), "{message}");
+    assert!(message.contains("aggregate"), "{message}");
+    assert!(!message.contains("not supported"), "{message}");
     assert!(!message.contains("task"), "no roadmap note: {message}");
     assert!(!message.contains("Phase"), "no roadmap note: {message}");
 }
