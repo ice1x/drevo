@@ -13,9 +13,11 @@ use super::{
 };
 use crate::cypher::entity_resolution::blocking::{candidate_pairs, Item};
 use crate::cypher::entity_resolution::config::{
-    drop_ids, keep_id, CandidatesConfig, MergeConfig, Resolve,
+    drop_ids, keep_id, node_id, CandidatesConfig, MergeConfig, Resolve,
 };
-use crate::cypher::entity_resolution::merge::{self, MergeEdge, MergeNode, POSSIBLY_SAME};
+use crate::cypher::entity_resolution::merge::{
+    self, MergeEdge, MergeNode, NOT_SAME_AS, POSSIBLY_SAME,
+};
 use crate::cypher::entity_resolution::normalise::normalise;
 use crate::cypher::entity_resolution::score;
 use crate::cypher::provenance::describe;
@@ -26,6 +28,8 @@ pub(super) const CANDIDATES: &str = "drevo.entity.candidates";
 pub(super) const MERGE: &str = "drevo.entity.merge";
 /// `CALL drevo.entity.aliases(name)`.
 pub(super) const ALIASES: &str = "drevo.entity.aliases";
+/// `CALL drevo.entity.reject(a, b)`.
+pub(super) const REJECT: &str = "drevo.entity.reject";
 
 /// The label of the nodes recording an old spelling of a merged node.
 const ALIAS_LABEL: &str = "Alias";
@@ -160,6 +164,9 @@ impl Executor<'_> {
             })
             .collect();
         let pairs = candidate_pairs(&items, config.blocking, config.max_pairs).map_err(refuse)?;
+        // The nodes each node was rejected against, read for the nodes of a
+        // passing pair only.
+        let mut rejected: HashMap<u64, Vec<u64>> = HashMap::new();
         let mut found: Vec<(f64, u64, u64, Vec<Value>)> = Vec::new();
         for (i, j) in pairs {
             deadline::tick()?;
@@ -173,6 +180,15 @@ impl Executor<'_> {
                 continue;
             };
             if !score::passes(total, config.threshold) {
+                continue;
+            }
+            let against = match rejected.entry(a.node.id) {
+                std::collections::hash_map::Entry::Occupied(known) => known.into_mut(),
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(self.entity_rejections_of(a.node.id)?)
+                }
+            };
+            if against.contains(&b.node.id) {
                 continue;
             }
             let shared = score::shared_tokens(&a.form, &b.form);
@@ -317,13 +333,73 @@ impl Executor<'_> {
         })
     }
 
-    /// The node with `id` as the signed-in user sees it, or an error naming
-    /// the id.
-    fn entity_merge_node(&self, id: u64, c: &CallClause) -> ExecResultT<Arc<NodeValue>> {
+    /// The node with `id` as the signed-in user sees it, or `procedure`'s
+    /// error naming the id.
+    fn entity_node(&self, procedure: &str, id: u64, c: &CallClause) -> ExecResultT<Arc<NodeValue>> {
         self.engine()
             .get_node(id)?
             .and_then(|n| self.seen_node(&n))
-            .ok_or_else(|| memory_refusal(MERGE, format!("no node with id {id}"), c.span))
+            .ok_or_else(|| memory_refusal(procedure, format!("no node with id {id}"), c.span))
+    }
+
+    /// The ids of the nodes that node `id` was rejected against: the other
+    /// ends of its `NOT_SAME_AS` relationships, whichever way they point.
+    fn entity_rejections_of(&self, id: u64) -> ExecResultT<Vec<u64>> {
+        let mut others = Vec::new();
+        for edge in self.engine().edges_of(id, ModelDirection::Both)? {
+            if edge.kind != NOT_SAME_AS {
+                continue;
+            }
+            let other = if edge.from_id == id {
+                edge.to_id
+            } else {
+                edge.from_id
+            };
+            if other != id && !others.contains(&other) {
+                others.push(other);
+            }
+        }
+        Ok(others)
+    }
+
+    /// `CALL drevo.entity.reject(a, b) YIELD a, b, created` - once per input
+    /// row.
+    pub(super) fn run_entity_reject(
+        &mut self,
+        c: &CallClause,
+        columns: &[&str],
+    ) -> ExecResultT<()> {
+        self.run_per_row_mut(c, columns, &mut |exec, row| {
+            let a = exec.eval(&c.args[0], row)?;
+            let b = exec.eval(&c.args[1], row)?;
+            exec.entity_reject(&a, &b, c)
+        })
+    }
+
+    /// Record that `a` and `b` are not the same thing; one `[a, b, created]`
+    /// row. The relationship goes from the node with the lower id, and a
+    /// pair that has one in either direction gets no second.
+    fn entity_reject(&mut self, a: &Value, b: &Value, c: &CallClause) -> ExecResultT<Rows> {
+        let refuse = |m: String| memory_refusal(REJECT, m, c.span);
+        let a_id = node_id("a", a).map_err(refuse)?;
+        let b_id = node_id("b", b).map_err(refuse)?;
+        if a_id == b_id {
+            return Err(refuse(format!(
+                "a and b are the same node {a_id}; a rejection needs two nodes"
+            )));
+        }
+        let a = self.entity_node(REJECT, a_id, c)?;
+        let b = self.entity_node(REJECT, b_id, c)?;
+        let created = !self.entity_rejections_of(a.id)?.contains(&b.id);
+        if created {
+            let (from, to) = if a.id < b.id { (&a, &b) } else { (&b, &a) };
+            self.memory_link(from, NOT_SAME_AS, to, Vec::new(), c.span)?;
+        }
+        Ok(vec![vec![
+            Value::Node(a),
+            Value::Node(b),
+            Value::Bool(created),
+        ]])
     }
 
     /// The relationships of `id`, either direction, as merge input.
@@ -363,10 +439,10 @@ impl Executor<'_> {
                 unique.push(id);
             }
         }
-        let keep = self.entity_merge_node(keep_id, c)?;
+        let keep = self.entity_node(MERGE, keep_id, c)?;
         let mut drops = Vec::with_capacity(unique.len());
         for id in unique {
-            drops.push(self.entity_merge_node(id, c)?);
+            drops.push(self.entity_node(MERGE, id, c)?);
         }
         let type_property = config.type_property();
         let keep_type = keep.properties.get(type_property);
@@ -381,6 +457,20 @@ impl Executor<'_> {
                         describe_type(keep_type),
                         drop.id,
                         describe_type(drop_type)
+                    )));
+                }
+            }
+            // Folding nodes together says they are one thing: not for two
+            // that a reviewer told apart.
+            let mut ids: Vec<u64> = drops.iter().map(|d| d.id).collect();
+            ids.push(keep.id);
+            ids.sort_unstable();
+            for (i, &id) in ids.iter().enumerate() {
+                let against = self.entity_rejections_of(id)?;
+                if let Some(other) = ids[i + 1..].iter().find(|o| against.contains(o)) {
+                    return Err(refuse(format!(
+                        "cannot merge node {id} with node {other}: the pair was rejected \
+                         ({NOT_SAME_AS}); pass {{force: true}} to merge anyway"
                     )));
                 }
             }

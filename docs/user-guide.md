@@ -246,6 +246,16 @@ YIELD node
 RETURN node.name
 ```
 
+A pair that the review found to be two things - the writers «Л. Н. Толстой»
+and «А. К. Толстой» - is recorded once, and `candidates` does not offer it
+again:
+
+```text
+MATCH (a:Entity {name: 'Л. Н. Толстой'}), (b:Entity {name: 'А. К. Толстой'})
+CALL drevo.entity.reject(a, b) YIELD created
+RETURN created
+```
+
 `resolve: 'fuzzy'` goes further and reuses a sufficiently similar name,
 recording near-misses as `POSSIBLY_SAME` for review; the default stays exact,
 because a wrong automatic merge loses data. See

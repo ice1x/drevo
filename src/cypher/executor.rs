@@ -1746,6 +1746,7 @@ mod read_procedures_tests {
             "drevo.cypher.fromText",
             "drevo.community.summarize",
             "drevo.entity.merge",
+            "drevo.entity.reject",
             "drevo.ingest.submit",
         ] {
             assert!(!READ_PROCEDURES.contains(&name), "{name}");
@@ -2290,6 +2291,7 @@ fn validate_clause_supported(clause: &Clause) -> ExecResultT<()> {
                           drevo.search.hybrid, drevo.search.hybridRelationships, \
                           drevo.graph.expand, drevo.rag.retrieve, drevo.rag.context, \
                           drevo.entity.candidates, drevo.entity.merge, drevo.entity.aliases, \
+                          drevo.entity.reject, \
                           drevo.rag.traces, drevo.rag.explain, drevo.rag.replay, \
                           drevo.rag.pruneTraces, \
                           drevo.extract.entities, drevo.extract.facts, drevo.extract.ingest, \
@@ -7400,6 +7402,9 @@ impl<'a> Executor<'a> {
         }
         if name == entity_procs::MERGE {
             return self.run_entity_merge(c, columns);
+        }
+        if name == entity_procs::REJECT {
+            return self.run_entity_reject(c, columns);
         }
         if extract_procs::is_extract_procedure(&name) {
             return self.run_extract(&name, c, columns);
@@ -15681,6 +15686,7 @@ const PROCEDURE_NAMES: &[&str] = &[
     "drevo.entity.aliases",
     "drevo.entity.candidates",
     "drevo.entity.merge",
+    "drevo.entity.reject",
     "drevo.events.post",
     "drevo.extract.chunks",
     "drevo.extract.entities",
@@ -16017,6 +16023,7 @@ fn procedure_columns(name: &str) -> Option<&'static [&'static str]> {
         }
         entity_procs::MERGE => Some(&["kept", "merged", "relationshipsMoved", "propertiesMerged"]),
         entity_procs::ALIASES => Some(&["entity", "aliases"]),
+        entity_procs::REJECT => Some(&["a", "b", "created"]),
         // Community summaries.
         community_procs::SUMMARIZE => {
             Some(&["community", "size", "summary", "keywords", "mode", "jobId"])
@@ -16272,6 +16279,8 @@ fn procedure_arity(name: &str) -> usize {
         entity_procs::MERGE => 3,
         // drevo.entity.aliases(name).
         entity_procs::ALIASES => 1,
+        // drevo.entity.reject(a, b).
+        entity_procs::REJECT => 2,
         // drevo.community.summarize([config]) / query(query, k[, config]) /
         // of(node); drevo.community.stale() takes none.
         community_procs::SUMMARIZE => 1,

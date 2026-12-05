@@ -1,7 +1,7 @@
 """Unit tests for entity resolution from Python: `drevo.entity.candidates`,
-`drevo.entity.merge`, `drevo.entity.aliases`, the `resolve` option of
-`drevo.memory.rememberEntity` and `drevo.entity.normalise`, through the
-Cypher API.
+`drevo.entity.merge`, `drevo.entity.aliases`, `drevo.entity.reject`, the
+`resolve` option of `drevo.memory.rememberEntity` and
+`drevo.entity.normalise`, through the Cypher API.
 
 The fixture is a CBT journal's people: a therapist written down once in full
 and once with initials, and a client named by faker.
@@ -33,6 +33,14 @@ _MERGE = (
     "RETURN kept.name AS kept, kept.aliases AS aliases, merged, relationshipsMoved, "
     "propertiesMerged"
 )
+
+_REJECT = (
+    "MATCH (a:Entity {name: $a}), (b:Entity {name: $b}) "
+    "CALL drevo.entity.reject(a, b) YIELD created RETURN created"
+)
+
+# Every pair of the label, whatever its score.
+_EVERY_PAIR = {"blocking": "none", "threshold": 0.0}
 
 
 def _remember(db: drevo.Drevo, name: str, kind: str = "PERSON", options: Any = None) -> Any:
@@ -93,6 +101,38 @@ def test_merge_of_different_types_is_refused(drevo_db: drevo.Drevo, fake: Faker)
             "CALL drevo.entity.merge($keep, [$place]) YIELD merged RETURN merged",
             {"keep": keep, "place": place},
         )
+
+
+def _pairs(db: drevo.Drevo) -> set[frozenset[str]]:
+    rows = db.execute(_CANDIDATES, {"config": _EVERY_PAIR}).rows
+    return {frozenset((r["a"], r["b"])) for r in rows}
+
+
+def test_a_rejected_pair_is_not_offered_again(
+    drevo_db: drevo.Drevo, journal: dict[str, str]
+) -> None:
+    therapist_and_client = frozenset((journal["full"], journal["client"]))
+    assert therapist_and_client in _pairs(drevo_db)
+    first = drevo_db.execute(_REJECT, {"a": journal["full"], "b": journal["client"]}).rows
+    assert first == [{"created": True}]
+    # The decision is known, whichever of the two is named first.
+    again = drevo_db.execute(_REJECT, {"a": journal["client"], "b": journal["full"]}).rows
+    assert again == [{"created": False}]
+    pairs = _pairs(drevo_db)
+    assert therapist_and_client not in pairs
+    assert frozenset((journal["full"], journal["initials"])) in pairs
+
+
+def test_merge_of_a_rejected_pair_needs_force(
+    drevo_db: drevo.Drevo, journal: dict[str, str]
+) -> None:
+    drevo_db.execute(_REJECT, {"a": journal["full"], "b": journal["client"]})
+    merge = {"keep": journal["full"], "drops": [journal["client"]]}
+    with pytest.raises(drevo.CypherError, match="the pair was rejected"):
+        drevo_db.execute(_MERGE, {**merge, "config": None})
+    [row] = drevo_db.execute(_MERGE, {**merge, "config": {"force": True}}).rows
+    assert row["merged"] == 1
+    assert drevo_db.execute("MATCH ()-[r:NOT_SAME_AS]->() RETURN count(r) AS n").rows == [{"n": 0}]
 
 
 def test_remember_with_resolve_alias_reuses_the_kept_node(

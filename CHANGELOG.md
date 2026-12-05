@@ -8,6 +8,15 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Added
 
+- **Entity resolution: a rejected pair is not offered again** (issue #899).
+  `CALL drevo.entity.reject(a, b) YIELD a, b, created` records that two
+  nodes are not the same thing, as one `NOT_SAME_AS` relationship between
+  them. `drevo.entity.candidates` leaves such a pair out, whichever way the
+  relationship points, and `drevo.entity.merge` refuses to fold the two
+  together unless the config says `force: true`. When one of the two is
+  merged into a third node the rejection moves to that node, one per pair.
+  Deleting the relationship brings the pair back.
+
 - **Cypher: small pieces of Neo4j 5** (issue #870). Functions `nullIf(a, b)`,
   `valueType(x)`, `char_length(s)` / `character_length(s)`,
   `btrim(s[, chars])` and `normalize(s[, form])`; the `||` operator, which
