@@ -35,6 +35,22 @@ history and the in-repo issue tracker; format loosely follows
   `featureProperties`; the same seed gives the same vectors. It runs on one
   CPU core in time linear in the relationships.
 
+- **Rerank of hybrid search by a cross-encoder** (issue #900).
+  `drevo.search.hybrid`, `drevo.search.hybridRelationships` and the
+  graph-RAG procedures take `rerank: true` (or `{top, property}`): the
+  question and the text of the top fused candidates go to a cross-encoder
+  that reads them together, and the candidates are reordered by its scores,
+  reported in a new `rerankScore` column. The text is the one the semantic
+  target embeds, a named property, or a node's title and body.
+  `drevo.rag.evaluate` gains the strategy `'hybrid+rerank'` to measure the
+  effect on a gold set. The model runs on CPU inside the server: a build
+  with the new `rerank-local` feature (the published image has it; the
+  feature needs Rust 1.94) loads an XLM-RoBERTa cross-encoder such as
+  `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1` from
+  `DREVO_RERANK_MODEL_DIR` at startup and never downloads one. With nothing
+  configured, searches are unchanged and `rerank: true` says what to set.
+  On an Apple M1 Max, 20 passages took 0.6 s and 50 took 1.6 s.
+
 - **Entity resolution: a rejected pair is not offered again** (issue #899).
   `CALL drevo.entity.reject(a, b) YIELD a, b, created` records that two
   nodes are not the same thing, as one `NOT_SAME_AS` relationship between

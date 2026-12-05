@@ -35,6 +35,9 @@ pub enum Strategy {
     Fts,
     /// The top `k` hits of the hybrid BM25 + vector search.
     Hybrid,
+    /// The hybrid hits reordered by the server's reranker (`rerank: true`).
+    /// Needs a reranker; run by default when one is installed.
+    HybridRerank,
     /// The hybrid hits and the nodes within `hops` of them, nearest first.
     HybridExpand,
     /// The full graph-RAG pipeline: hybrid seeds, expansion, Personalized
@@ -61,6 +64,7 @@ impl Strategy {
             "vector" => Some(Self::Vector),
             "fts" => Some(Self::Fts),
             "hybrid" => Some(Self::Hybrid),
+            "hybrid+rerank" => Some(Self::HybridRerank),
             "hybrid+expand" => Some(Self::HybridExpand),
             "rag" => Some(Self::Rag),
             "rag-global" => Some(Self::RagGlobal),
@@ -82,6 +86,7 @@ impl Strategy {
             Self::Vector => "vector",
             Self::Fts => "fts",
             Self::Hybrid => "hybrid",
+            Self::HybridRerank => "hybrid+rerank",
             Self::HybridExpand => "hybrid+expand",
             Self::Rag => "rag",
             Self::RagGlobal => "rag-global",
@@ -93,8 +98,8 @@ impl Strategy {
 
 /// The names a `strategies` list accepts, as listed in errors.
 pub(crate) const STRATEGY_NAMES: &str =
-    "'vector', 'fts', 'hybrid', 'hybrid+expand', 'rag', 'rag-global', 'rag-auto' or \
-     'rag-auto-learned'";
+    "'vector', 'fts', 'hybrid', 'hybrid+rerank', 'hybrid+expand', 'rag', 'rag-global', \
+     'rag-auto' or 'rag-auto-learned'";
 
 /// One expected node of a question.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -510,6 +515,7 @@ mod tests {
             ("vector", Strategy::Vector),
             ("fts", Strategy::Fts),
             ("hybrid", Strategy::Hybrid),
+            ("hybrid+rerank", Strategy::HybridRerank),
             ("hybrid+expand", Strategy::HybridExpand),
             ("rag", Strategy::Rag),
             ("rag-global", Strategy::RagGlobal),

@@ -694,3 +694,30 @@ fn an_identity_provider_without_the_oidc_feature_is_a_startup_error() {
     .expect_err("not compiled in");
     assert!(err.to_string().contains("`oidc` feature"), "{err}");
 }
+
+// ── DREVO_RERANK_MODEL_DIR (#900) ────────────────────────────────────────
+
+#[test]
+fn the_rerank_model_dir_is_unset_by_default() {
+    let cfg = Config::from_env(getter(HashMap::new())).unwrap();
+    assert_eq!(cfg.rerank_model_dir, None);
+}
+
+#[test]
+fn the_rerank_model_dir_is_read_from_the_environment() {
+    let cfg = Config::from_env(getter(HashMap::from([(
+        "DREVO_RERANK_MODEL_DIR",
+        "/models/mmarco-mMiniLMv2",
+    )])))
+    .unwrap();
+    assert_eq!(
+        cfg.rerank_model_dir.as_deref(),
+        Some(std::path::Path::new("/models/mmarco-mMiniLMv2"))
+    );
+}
+
+#[test]
+fn an_empty_rerank_model_dir_means_none() {
+    let cfg = Config::from_env(getter(HashMap::from([("DREVO_RERANK_MODEL_DIR", "  ")]))).unwrap();
+    assert_eq!(cfg.rerank_model_dir, None);
+}
