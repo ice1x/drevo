@@ -397,3 +397,45 @@ fn ci_checks_embeddings_local_on_its_own_toolchain() {
         "Cargo.toml must say which Rust embeddings-local needs"
     );
 }
+
+/// A test file with code gated on `embeddings-proxy` (the whole file, as
+/// `#![cfg(feature = "embeddings-proxy")]`, or a module of it) runs that
+/// code only when a CI step turns the feature on; without one, its tests
+/// compile away and a regression never turns CI red. Every such file must
+/// be named in a CI step that enables the feature.
+#[test]
+fn every_test_file_gated_on_embeddings_proxy_runs_in_ci() {
+    let ci = read(".github/workflows/ci.yml");
+    let steps: Vec<&str> = ci
+        .lines()
+        .filter(|l| l.contains("--features") && l.contains("embeddings-proxy"))
+        .collect();
+    let mut missing = Vec::new();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let gated = text.lines().any(|l| {
+            l.trim_start().starts_with('#') && l.contains("feature = \"embeddings-proxy\"")
+        });
+        if !gated {
+            continue;
+        }
+        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let named = steps.iter().any(|l| {
+            let words: Vec<&str> = l.split_whitespace().collect();
+            words.windows(2).any(|w| w[0] == "--test" && w[1] == name)
+        });
+        if !named {
+            missing.push(name);
+        }
+    }
+    missing.sort();
+    assert!(
+        missing.is_empty(),
+        "never run in CI with embeddings-proxy on: {missing:?}"
+    );
+}
