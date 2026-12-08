@@ -225,4 +225,4 @@ follow the MCP repo's README to connect Claude Desktop / Claude Code / Cline.
 
 ## License
 
-MIT
+Apache-2.0. The full text is in [`LICENSE`](LICENSE).

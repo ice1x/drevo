@@ -477,6 +477,15 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Changed
 
+- **The license is Apache-2.0, stated the same way everywhere.** The README
+  had an Apache-2.0 badge on top and "MIT" at the bottom, the architecture
+  doc said MIT, and the Cargo and Python manifests said "MIT OR Apache-2.0".
+  The manifests of `drevo`, `drevo-core`, `drevo-auth`, `drevo-py` and
+  `neo4j-to-drevo` now declare `Apache-2.0`, every package ships the
+  Apache-2.0 text as `LICENSE`, the `LICENSE-MIT` files and the MIT PyPI
+  classifier are gone, and the READMEs and docs name Apache-2.0. Versions
+  already published keep the license they were published with.
+
 - **The hyphen `-` in place of the long dash everywhere** (issue #880). The
   long dash (U+2014) and the en dash (U+2013) are gone from every tracked
   file: README, docs, comments, workflows, the Web UI and messages. What a

@@ -25,10 +25,10 @@ drevo borrows architectural ideas from two existing graph databases. Their licen
 
 | Database | What we borrow | Why we cannot use it directly |
 |----------|---------------|-------------------------------|
-| **[HelixDB](https://github.com/HelixDB/helix-db)** | graph+vector native engine, compiled query plans, MCP tooling, memory-mapped storage, built-in embeddings | BSL (Business Source License) - incompatible with MIT |
-| **[Memgraph](https://github.com/memgraph/memgraph)** | full Cypher support, Bolt protocol, MVCC, in-memory + WAL/snapshots, MAGE plugin system, Python query modules, streaming ingestion | AGPL / proprietary enterprise - incompatible with MIT |
+| **[HelixDB](https://github.com/HelixDB/helix-db)** | graph+vector native engine, compiled query plans, MCP tooling, memory-mapped storage, built-in embeddings | BSL (Business Source License) - incompatible with Apache-2.0 |
+| **[Memgraph](https://github.com/memgraph/memgraph)** | full Cypher support, Bolt protocol, MVCC, in-memory + WAL/snapshots, MAGE plugin system, Python query modules, streaming ingestion | AGPL / proprietary enterprise - incompatible with Apache-2.0 |
 
-drevo ships under MIT (see License section).
+drevo ships under Apache-2.0 (see the License section of the README).
 
 ---
 
