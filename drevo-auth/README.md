@@ -128,4 +128,5 @@ for command in users.as_commands(&PrivilegeFilter::Role("triage".into())) {
 
 ## License
 
-MIT OR Apache-2.0.
+Apache-2.0. The full text is in
+[`LICENSE`](https://github.com/ice1x/drevo/blob/main/drevo-auth/LICENSE).

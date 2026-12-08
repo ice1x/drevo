@@ -76,9 +76,5 @@ Pre-1.0: the API may change between `0.x` releases. Benchmarks are in
 
 ## License
 
-Dual-licensed under **MIT OR Apache-2.0**; downstream consumers may pick
-either, with no obligation to comply with both at once. Full texts:
-[`LICENSE-MIT`](https://github.com/ice1x/drevo/blob/main/drevo-core/LICENSE-MIT)
-and
-[`LICENSE`](https://github.com/ice1x/drevo/blob/main/drevo-core/LICENSE)
-(Apache-2.0).
+Apache-2.0. The full text is in
+[`LICENSE`](https://github.com/ice1x/drevo/blob/main/drevo-core/LICENSE).

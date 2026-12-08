@@ -12,7 +12,7 @@ edition = "2021"
 # Match the workspace MSRV (locked by the `msrv` CI job).
 rust-version = "1.85"
 description = "Authentication and role-based access control: Argon2id users, session tokens, roles and a deny-overrides access policy"
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0"
 repository = "https://github.com/ice1x/drevo"
 homepage = "https://github.com/ice1x/drevo"
 documentation = "https://docs.rs/drevo-auth"

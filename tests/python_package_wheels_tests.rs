@@ -23,8 +23,8 @@
 //!    matching the RFC §3.3 `Drevo` surface, so `mypy --strict` sees
 //!    typed signatures.
 //! 5. `drevo-py/python/drevo/py.typed` - PEP 561 marker (empty file).
-//! 6. `drevo-py/LICENSE` - dual MIT / Apache-2.0 (matches the
-//!    `license = "MIT OR Apache-2.0"` in `drevo-py/Cargo.toml`).
+//! 6. `drevo-py/LICENSE` - the Apache-2.0 text (matches the
+//!    `license = "Apache-2.0"` in `drevo-py/Cargo.toml`).
 //! 7. `drevo-py/CHANGELOG.md` - Keep-a-Changelog format with the
 //!    initial `0.1.0` entry covering `00115` + `00116`.
 //! 8. `drevo-py/README.md` - already shipped by `00115`; this task
@@ -440,17 +440,16 @@ fn pep561_marker_exists_and_is_empty() {
 // ── 6. LICENSE ─────────────────────────────────────────────────────────
 
 #[test]
-fn license_file_documents_dual_mit_apache_license() {
+fn license_file_is_the_apache_2_0_text() {
     let license = read(&repo_root().join("drevo-py").join("LICENSE"));
-    // drevo-py/Cargo.toml declares `license = "MIT OR Apache-2.0"` -
-    // the LICENSE file must surface both license names so a downstream
-    // consumer scanning `pip show drevo-py` or `cargo about` resolves
-    // the SPDX identifiers correctly.
+    // drevo-py/Cargo.toml declares `license = "Apache-2.0"`; PyPI and
+    // `cargo about` read the LICENSE file for the license text, so it is
+    // the full Apache-2.0 text.
     assert!(
-        license.contains("MIT") && license.contains("Apache"),
-        "drevo-py/LICENSE must mention both MIT and Apache-2.0 - the \
-         Cargo manifest declares `MIT OR Apache-2.0` and PyPI scrapes \
-         the LICENSE file for the license text"
+        license.contains("Apache License")
+            && license.contains("Version 2.0, January 2004")
+            && !license.contains("MIT"),
+        "drevo-py/LICENSE must be the Apache-2.0 text and name no other license"
     );
 }
 
