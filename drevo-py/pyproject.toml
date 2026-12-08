@@ -29,9 +29,9 @@ readme = "README.md"
 # `drevo-py/Cargo.toml`. A single wheel runs on every CPython ≥ 3.10;
 # bumping this floor requires bumping `abi3-pyXYZ` in lockstep.
 requires-python = ">=3.10"
-# SPDX expression matches `drevo-py/Cargo.toml` (`MIT OR Apache-2.0`).
-# The LICENSE file ships both texts under `drevo-py/LICENSE`.
-license = { text = "MIT OR Apache-2.0" }
+# SPDX expression matches `drevo-py/Cargo.toml` (`Apache-2.0`).
+# `drevo-py/LICENSE` is the full Apache-2.0 text.
+license = { text = "Apache-2.0" }
 authors = [
     { name = "drevo contributors", email = "noreply@ice1x.dev" },
 ]
@@ -51,7 +51,6 @@ keywords = [
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
     "License :: OSI Approved :: Apache Software License",
     "Operating System :: POSIX :: Linux",
     "Operating System :: MacOS :: MacOS X",
