@@ -548,6 +548,15 @@ history and the in-repo issue tracker; format loosely follows
   route privileges are checked on the selected database. Routes of the server
   itself ignore the header.
 
+- **The conflict history keeps only what an open transaction can ask
+  about** (issue #930). Each database kept the write sets of its last 10,000
+  commits whatever their size, with or without an open transaction; an
+  import that deletes and writes a large graph left tens of megabytes behind
+  (about 9 MB per round of the #927 timetable import, growing for 19
+  rounds). Now it keeps the commits made since the oldest open transaction
+  began, and none when no transaction is open; `DREVO_TX_CONFLICT_HISTORY`
+  is the most it keeps.
+
 - **Indexes give their room back when records are deleted** (issue #932).
   The full-text indexes on nodes and relationships, the property, label and
   path indexes and the executor's value cache kept the room of the most
