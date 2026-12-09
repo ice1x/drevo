@@ -8,7 +8,10 @@
 //!
 //! The slots are kept in shared chunks of 64: cloning the map, as a
 //! transaction does to get its own copy of the store, copies one pointer per
-//! chunk, and the first write to a chunk copies that chunk alone.
+//! chunk, and the first write to a chunk copies that chunk alone. A chunk
+//! whose ids are all removed is released, so ids that are deleted for good
+//! (ids are never reused) leave one empty pointer per 64 behind, not their
+//! slots.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -24,8 +27,9 @@ const CHUNK: usize = 64;
 /// vector, then the outliers in no particular order.
 #[derive(Debug, Clone)]
 pub(crate) struct DenseMap<T> {
-    /// Slots `CHUNK * i ..` in chunk `i`, each `CHUNK` long.
-    chunks: Vec<Arc<Vec<Option<T>>>>,
+    /// Slots `CHUNK * i ..` in chunk `i`, each `CHUNK` long; `None` when
+    /// none of those ids has a value.
+    chunks: Vec<Option<Arc<Vec<Option<T>>>>>,
     /// Ids too far past the vector to be stored in it.
     sparse: HashMap<u64, T>,
     /// The smallest id in `sparse` (`u64::MAX` when it is empty). Every id
@@ -57,10 +61,16 @@ impl<T: Clone> DenseMap<T> {
         usize::try_from(id).ok().filter(|&i| i < self.end())
     }
 
-    /// The slot `i`, for writing: its chunk is copied first if a clone of
-    /// the map shares it.
+    /// The slot `i`, for writing: its chunk is allocated if it was
+    /// released, and copied first if a clone of the map shares it.
     fn slot_mut(&mut self, i: usize) -> &mut Option<T> {
-        &mut Arc::make_mut(&mut self.chunks[i / CHUNK])[i % CHUNK]
+        let chunk = self.chunks[i / CHUNK].get_or_insert_with(|| Arc::new(vec![None; CHUNK]));
+        &mut Arc::make_mut(chunk)[i % CHUNK]
+    }
+
+    /// The value in slot `i`.
+    fn slot_value(&self, i: usize) -> Option<&T> {
+        self.chunks[i / CHUNK].as_ref()?[i % CHUNK].as_ref()
     }
 
     /// Whether `id` belongs in the vector, growing it as needed.
@@ -76,7 +86,7 @@ impl<T: Clone> DenseMap<T> {
         }
         let i = usize::try_from(id).ok()?;
         while self.end() <= i {
-            self.chunks.push(Arc::new(vec![None; CHUNK]));
+            self.chunks.push(None);
         }
         // An id below the vector's end is looked up in the vector only, so
         // the outliers the vector now reaches move into it.
@@ -101,7 +111,7 @@ impl<T: Clone> DenseMap<T> {
     /// The value for `id`.
     pub(crate) fn get(&self, id: &u64) -> Option<&T> {
         match self.slot(*id) {
-            Some(i) => self.chunks[i / CHUNK][i % CHUNK].as_ref(),
+            Some(i) => self.slot_value(i),
             None => self.sparse.get(id),
         }
     }
@@ -111,7 +121,7 @@ impl<T: Clone> DenseMap<T> {
         match self.slot(*id) {
             Some(i) => {
                 // Copy the chunk only when there is a value to change.
-                self.chunks[i / CHUNK][i % CHUNK].as_ref()?;
+                self.slot_value(i)?;
                 self.slot_mut(i).as_mut()
             }
             None => self.sparse.get_mut(id),
@@ -142,8 +152,16 @@ impl<T: Clone> DenseMap<T> {
     pub(crate) fn remove(&mut self, id: &u64) -> Option<T> {
         let old = match self.slot(*id) {
             Some(i) => {
-                self.chunks[i / CHUNK][i % CHUNK].as_ref()?;
-                self.slot_mut(i).take()
+                self.slot_value(i)?;
+                let old = self.slot_mut(i).take();
+                let chunk = &mut self.chunks[i / CHUNK];
+                if chunk
+                    .as_ref()
+                    .is_some_and(|c| c.iter().all(Option::is_none))
+                {
+                    *chunk = None;
+                }
+                old
             }
             None => {
                 let old = self.sparse.remove(id);
@@ -177,9 +195,14 @@ impl<T: Clone> DenseMap<T> {
     pub(crate) fn iter(&self) -> impl Iterator<Item = (u64, &T)> {
         self.chunks
             .iter()
-            .flat_map(|chunk| chunk.iter())
             .enumerate()
-            .filter_map(|(i, v)| v.as_ref().map(|v| (i as u64, v)))
+            .filter_map(|(c, chunk)| chunk.as_ref().map(|chunk| (c * CHUNK, chunk)))
+            .flat_map(|(start, chunk)| {
+                chunk
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(o, v)| v.as_ref().map(|v| ((start + o) as u64, v)))
+            })
             .chain(self.sparse.iter().map(|(&id, v)| (id, v)))
     }
 
@@ -195,8 +218,59 @@ impl<T: Clone> DenseMap<T> {
 }
 
 #[cfg(test)]
+impl<T> DenseMap<T> {
+    /// How many chunks of slots are allocated.
+    pub(crate) fn allocated_chunks(&self) -> usize {
+        self.chunks.iter().filter(|c| c.is_some()).count()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chunk_whose_ids_are_all_removed_is_released() {
+        let mut m: DenseMap<u64> = DenseMap::default();
+        for id in 0..(10 * CHUNK as u64) {
+            m.insert(id, id);
+        }
+        assert_eq!(m.allocated_chunks(), 10);
+        for id in 0..(5 * CHUNK as u64) {
+            m.remove(&id);
+        }
+        assert_eq!(
+            m.allocated_chunks(),
+            5,
+            "the five emptied chunks are released"
+        );
+        for id in (5 * CHUNK as u64)..(10 * CHUNK as u64) {
+            m.remove(&id);
+        }
+        assert_eq!(m.allocated_chunks(), 0);
+        assert_eq!(m.len(), 0);
+        assert_eq!(m.iter().count(), 0);
+        // A released chunk is allocated again when an id in it comes back.
+        m.insert(5, 50);
+        assert_eq!(m.get(&5), Some(&50));
+        assert_eq!(m.allocated_chunks(), 1);
+    }
+
+    #[test]
+    fn a_clone_keeps_its_values_when_the_original_releases_their_chunk() {
+        let mut m: DenseMap<u64> = DenseMap::default();
+        for id in 0..(3 * CHUNK as u64) {
+            m.insert(id, id);
+        }
+        let copy = m.clone();
+        for id in 0..(3 * CHUNK as u64) {
+            m.remove(&id);
+        }
+        assert_eq!(m.allocated_chunks(), 0);
+        assert_eq!(copy.len(), 3 * CHUNK);
+        assert_eq!(copy.get(&7), Some(&7));
+        assert_eq!(copy.iter().count(), 3 * CHUNK);
+    }
 
     #[test]
     fn behaves_like_a_hash_map() {
@@ -302,7 +376,10 @@ mod tests {
             a.chunks
                 .iter()
                 .zip(&b.chunks)
-                .filter(|(x, y)| Arc::ptr_eq(x, y))
+                .filter(|(x, y)| match (x, y) {
+                    (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+                    _ => false,
+                })
                 .count()
         };
         assert_eq!(shared(&original, &copy), original.chunks.len());

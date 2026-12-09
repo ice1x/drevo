@@ -722,6 +722,9 @@ impl Inner {
         self.unindex_node_kind(id, &node.kind);
         self.unindex_unique(&node);
         self.nodes.remove(&id);
+        // Its relationships are gone; so are its (now empty) adjacency lists.
+        self.out_adj.remove(&id);
+        self.in_adj.remove(&id);
         // Deleting a node cascades to its embedding (parity with the KV handle,
         // issue #446): the durable `vec:` entry is keyed by node id and dropped
         // with the node, so no orphan survives.
@@ -905,6 +908,8 @@ impl Inner {
                     self.unindex_node_kind(id, &node.kind);
                     self.unindex_unique(&node);
                     self.nodes.remove(&id);
+                    self.out_adj.remove(&id);
+                    self.in_adj.remove(&id);
                     // Cascade the embedding, same as the live delete path.
                     self.embeddings.remove(&id);
                 }
@@ -5953,6 +5958,89 @@ mod kind_index_tests {
         // A WAL delete removes its id from the index.
         inner.apply_wal_op(WalOp::DeleteNode(_c.id));
         assert_eq!(kinds(&inner), ground_truth(&inner));
+    }
+}
+
+#[cfg(test)]
+mod deleted_record_memory_tests {
+    //! A deleted record leaves nothing behind in the engine's maps: its
+    //! adjacency entries go with it, and a stretch of ids that are all gone
+    //! gives its slots back. Without this a store whose data is deleted and
+    //! written again grows with every round.
+    use super::*;
+
+    fn stop(title: &str) -> NewNode {
+        NewNode {
+            kind: "Stop".into(),
+            title: title.into(),
+            body: String::new(),
+            body_html: String::new(),
+            properties: Default::default(),
+        }
+    }
+
+    fn hop(from: u64, to: u64) -> NewEdge {
+        NewEdge {
+            from_id: from,
+            to_id: to,
+            kind: "HOP".into(),
+            weight: 1.0,
+            properties: Default::default(),
+        }
+    }
+
+    #[test]
+    fn deleting_a_node_drops_its_adjacency_entries() {
+        let mut inner = Inner::default();
+        let a = inner.create_node(stop("a")).unwrap();
+        let b = inner.create_node(stop("b")).unwrap();
+        let c = inner.create_node(stop("c")).unwrap();
+        inner.create_edge(hop(a.id, b.id)).unwrap();
+        inner.create_edge(hop(b.id, c.id)).unwrap();
+        inner.create_edge(hop(c.id, a.id)).unwrap();
+
+        inner.delete_node(b.id).unwrap();
+        assert!(inner.out_adj.get(&b.id).is_none(), "out-list of b kept");
+        assert!(inner.in_adj.get(&b.id).is_none(), "in-list of b kept");
+
+        inner.delete_node(a.id).unwrap();
+        inner.delete_node(c.id).unwrap();
+        assert_eq!(inner.out_adj.len(), 0);
+        assert_eq!(inner.in_adj.len(), 0);
+    }
+
+    #[test]
+    fn a_replayed_node_delete_drops_its_adjacency_entries() {
+        let mut inner = Inner::default();
+        let a = inner.create_node(stop("a")).unwrap();
+        let b = inner.create_node(stop("b")).unwrap();
+        inner.create_edge(hop(a.id, b.id)).unwrap();
+        inner.apply_wal_op(WalOp::DeleteNode(a.id));
+        inner.apply_wal_op(WalOp::DeleteNode(b.id));
+        assert_eq!(inner.out_adj.len(), 0);
+        assert_eq!(inner.in_adj.len(), 0);
+    }
+
+    #[test]
+    fn deleting_every_record_gives_the_slots_back() {
+        let mut inner = Inner::default();
+        let ids: Vec<u64> = (0..1_000)
+            .map(|i| inner.create_node(stop(&i.to_string())).unwrap().id)
+            .collect();
+        for (i, from) in ids.iter().enumerate() {
+            for step in 1..=3 {
+                inner
+                    .create_edge(hop(*from, ids[(i + step) % ids.len()]))
+                    .unwrap();
+            }
+        }
+        for id in &ids {
+            inner.delete_node(*id).unwrap();
+        }
+        assert_eq!(inner.nodes.allocated_chunks(), 0, "node slots");
+        assert_eq!(inner.edges.allocated_chunks(), 0, "relationship slots");
+        assert_eq!(inner.out_adj.allocated_chunks(), 0, "out-list slots");
+        assert_eq!(inner.in_adj.allocated_chunks(), 0, "in-list slots");
     }
 }
 
