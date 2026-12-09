@@ -526,6 +526,16 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Fixed
 
+- **Deleting data gives its memory back** (issue #928). A deleted node kept
+  its own adjacency lists (empty, at their old capacity), and the engine kept
+  a slot for every id ever handed out in its node, relationship, adjacency
+  and stamp tables, so a store whose data is deleted and written again grew
+  with every round. Now a deleted node's lists go with it, and a run of 64 ids
+  that are all deleted releases its slots. On the timetable graph of #927
+  (129,000 records deleted and written again three times) the heap left after
+  the deletes drops from 62 MB to 48 MB; the rest is the conflict history and
+  the tombstones.
+
 - **HTTP: the database the Web UI selects is the one a call runs on** (issue
   #905). The Web UI sends the database of its picker in the header
   `X-Drevo-Database`, and no route read it: a statement typed in the Cypher
