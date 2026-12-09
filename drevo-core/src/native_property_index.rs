@@ -59,6 +59,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::id_set::IdSet;
+use crate::map_room::shrink_if_sparse;
 use std::ops::Bound;
 
 use serde_json::Value as JsonValue;
@@ -344,13 +345,14 @@ impl NativePropertyIndex {
 
     /// Discard every posting, ready for a rebuild.
     pub(crate) fn clear(&mut self) {
-        self.postings.clear();
-        self.docs.clear();
-        self.numeric_int.clear();
-        self.numeric_float.clear();
-        self.numeric_docs.clear();
-        self.range_blocked.clear();
-        self.blocked_docs.clear();
+        // Fresh maps, not `clear()`: a cleared map keeps its old room.
+        self.postings = HashMap::new();
+        self.docs = HashMap::new();
+        self.numeric_int = HashMap::new();
+        self.numeric_float = HashMap::new();
+        self.numeric_docs = HashMap::new();
+        self.range_blocked = HashMap::new();
+        self.blocked_docs = HashMap::new();
     }
 
     /// Index `(key, value)` pairs for node `id`, which must currently have no
@@ -431,6 +433,7 @@ impl NativePropertyIndex {
                         ids.remove(&id);
                         if ids.is_empty() {
                             by_val.remove(bytes);
+                            shrink_if_sparse(by_val);
                         }
                     }
                     if by_val.is_empty() {
@@ -457,6 +460,9 @@ impl NativePropertyIndex {
                 }
             }
         }
+        shrink_if_sparse(&mut self.docs);
+        shrink_if_sparse(&mut self.numeric_docs);
+        shrink_if_sparse(&mut self.blocked_docs);
     }
 }
 
@@ -621,5 +627,82 @@ mod alias_tests {
         assert!(idx
             .node_ids("title", &serde_json::json!("before"))
             .is_empty());
+    }
+}
+
+#[cfg(test)]
+mod freed_capacity_tests {
+    //! An index whose nodes are deleted gives the room they took back: a map
+    //! keeps its peak capacity when entries are removed.
+    use super::*;
+    use crate::model::{NewNode, Properties};
+
+    #[test]
+    fn deleting_every_node_gives_the_property_index_its_room_back() {
+        let g = NativeGraph::new();
+        let ids: Vec<u64> = (0..4_000i64)
+            .map(|i| {
+                let mut props = Properties::default();
+                props.insert("stop", JsonValue::from(i));
+                props.insert("name", JsonValue::from(format!("stop {i}")));
+                g.create_node(NewNode {
+                    kind: "Stop".into(),
+                    title: String::new(),
+                    body: String::new(),
+                    body_html: String::new(),
+                    properties: props,
+                })
+                .expect("node")
+                .id
+            })
+            .collect();
+        let mut idx = NativePropertyIndex::new();
+        idx.sync(&g);
+        assert_eq!(idx.len(), ids.len());
+        g.delete_nodes(&ids[..ids.len() - 1]).expect("delete");
+        idx.sync(&g);
+        assert_eq!(idx.len(), 1);
+        assert_eq!(
+            idx.node_ids("stop", &JsonValue::from(3_999)),
+            vec![ids[3_999]]
+        );
+        assert!(
+            idx.docs.capacity() < 64 && idx.numeric_docs.capacity() < 64,
+            "docs keep room for {} and numeric_docs for {} nodes",
+            idx.docs.capacity(),
+            idx.numeric_docs.capacity()
+        );
+    }
+
+    #[test]
+    fn a_rebuild_after_the_feed_moved_on_gives_the_room_back() {
+        let g = NativeGraph::new();
+        let ids: Vec<u64> = (0..4_000i64)
+            .map(|i| {
+                let mut props = Properties::default();
+                props.insert("stop", JsonValue::from(i));
+                g.create_node(NewNode {
+                    kind: "Stop".into(),
+                    title: String::new(),
+                    body: String::new(),
+                    body_html: String::new(),
+                    properties: props,
+                })
+                .expect("node")
+                .id
+            })
+            .collect();
+        let mut idx = NativePropertyIndex::new();
+        idx.sync(&g);
+        g.delete_nodes(&ids).expect("delete");
+        g.trim_before(g.change_head());
+        idx.sync(&g);
+        assert!(idx.is_empty());
+        assert!(
+            idx.docs.capacity() < 64 && idx.numeric_docs.capacity() < 64,
+            "after the rebuild docs keep room for {} and numeric_docs for {} nodes",
+            idx.docs.capacity(),
+            idx.numeric_docs.capacity()
+        );
     }
 }

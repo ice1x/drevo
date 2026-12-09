@@ -97,6 +97,12 @@ impl NativeValueCache {
                 WalOp::UpsertNode(node) => self.index_id(graph, node.id),
                 WalOp::DeleteNode(id) => {
                     self.entries.remove(&id);
+                    // A map keeps its room when entries go: give it back once
+                    // fewer than a quarter of it is used (amortized).
+                    let room = self.entries.capacity();
+                    if room > 64 && self.entries.len() < room / 4 {
+                        self.entries.shrink_to_fit();
+                    }
                 }
                 // Edges hold no node values; embeddings are a separate store.
                 WalOp::UpsertEdge(_)
@@ -116,7 +122,8 @@ impl NativeValueCache {
     }
 
     fn rebuild_from(&mut self, graph: &NativeGraph) {
-        self.entries.clear();
+        // A fresh map, not `clear()`: a cleared map keeps its old room.
+        self.entries = HashMap::new();
         if let Ok(nodes) = GraphEngine::all_nodes(graph) {
             for node in nodes {
                 let value = node_to_value(&node);
@@ -148,5 +155,63 @@ impl NativeValueCache {
                 self.entries.remove(&id);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod freed_capacity_tests {
+    //! A cache whose nodes are deleted gives the room they took back: a map
+    //! keeps its peak capacity when entries are removed.
+    use super::*;
+    use drevo_core::model::{NewNode, Properties};
+
+    fn nodes(g: &NativeGraph) -> Vec<u64> {
+        (0..4_000)
+            .map(|i| {
+                g.create_node(NewNode {
+                    kind: "Stop".into(),
+                    title: format!("stop {i}"),
+                    body: String::new(),
+                    body_html: String::new(),
+                    properties: Properties::default(),
+                })
+                .expect("node")
+                .id
+            })
+            .collect()
+    }
+
+    #[test]
+    fn deleting_every_node_gives_the_cache_its_room_back() {
+        let g = NativeGraph::new();
+        let ids = nodes(&g);
+        let mut cache = NativeValueCache::new();
+        cache.sync(&g);
+        assert_eq!(cache.len(), ids.len());
+        g.delete_nodes(&ids[..ids.len() - 1]).expect("delete");
+        cache.sync(&g);
+        assert_eq!(cache.len(), 1);
+        assert!(
+            cache.entries.capacity() < 64,
+            "entries keep room for {}",
+            cache.entries.capacity()
+        );
+    }
+
+    #[test]
+    fn a_rebuild_after_the_feed_moved_on_gives_the_room_back() {
+        let g = NativeGraph::new();
+        let ids = nodes(&g);
+        let mut cache = NativeValueCache::new();
+        cache.sync(&g);
+        g.delete_nodes(&ids).expect("delete");
+        g.trim_before(g.change_head());
+        cache.sync(&g);
+        assert!(cache.is_empty());
+        assert!(
+            cache.entries.capacity() < 64,
+            "entries keep room for {}",
+            cache.entries.capacity()
+        );
     }
 }

@@ -53,6 +53,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use crate::engine::GraphEngine;
 use crate::labels::secondary_labels;
+use crate::map_room::shrink_if_sparse;
 use crate::model::Node;
 use crate::native::{NativeGraph, WalOp};
 
@@ -143,8 +144,9 @@ impl NativeLabelIndex {
 
     /// Discard everything and re-index every node in `graph`.
     fn rebuild_from(&mut self, graph: &NativeGraph) {
-        self.postings.clear();
-        self.docs.clear();
+        // Fresh maps, not `clear()`: a cleared map keeps its old room.
+        self.postings = HashMap::new();
+        self.docs = HashMap::new();
         if let Ok(nodes) = graph.all_nodes() {
             for node in &nodes {
                 self.index_node(node);
@@ -179,5 +181,69 @@ impl NativeLabelIndex {
                 }
             }
         }
+        shrink_if_sparse(&mut self.docs);
+        shrink_if_sparse(&mut self.postings);
+    }
+}
+
+#[cfg(test)]
+mod freed_capacity_tests {
+    //! An index whose nodes are deleted gives the room they took back.
+    use super::*;
+    use crate::model::{NewNode, Properties};
+
+    fn labelled(g: &NativeGraph) -> Vec<u64> {
+        (0..4_000)
+            .map(|i| {
+                let mut props = Properties::default();
+                props.insert(
+                    "_labels",
+                    serde_json::json!(["Stop", format!("Zone{}", i % 7)]),
+                );
+                g.create_node(NewNode {
+                    kind: "Stop".into(),
+                    title: String::new(),
+                    body: String::new(),
+                    body_html: String::new(),
+                    properties: props,
+                })
+                .expect("node")
+                .id
+            })
+            .collect()
+    }
+
+    #[test]
+    fn deleting_every_node_gives_the_label_index_its_room_back() {
+        let g = NativeGraph::new();
+        let ids = labelled(&g);
+        let mut idx = NativeLabelIndex::new();
+        idx.sync(&g);
+        assert_eq!(idx.len(), ids.len());
+        g.delete_nodes(&ids[..ids.len() - 1]).expect("delete");
+        idx.sync(&g);
+        assert_eq!(idx.node_ids("Zone2"), vec![ids[3_999]]);
+        assert!(
+            idx.docs.capacity() < 64,
+            "docs keep room for {}",
+            idx.docs.capacity()
+        );
+    }
+
+    #[test]
+    fn a_rebuild_after_the_feed_moved_on_gives_the_room_back() {
+        let g = NativeGraph::new();
+        let ids = labelled(&g);
+        let mut idx = NativeLabelIndex::new();
+        idx.sync(&g);
+        g.delete_nodes(&ids).expect("delete");
+        g.trim_before(g.change_head());
+        idx.sync(&g);
+        assert_eq!(idx.len(), 0);
+        assert!(
+            idx.docs.capacity() < 64,
+            "docs keep room for {}",
+            idx.docs.capacity()
+        );
     }
 }
