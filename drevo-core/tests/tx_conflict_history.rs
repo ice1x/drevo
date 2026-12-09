@@ -44,7 +44,8 @@ fn every_commit_advances_the_commit_sequence() {
     assert_eq!(g.commit_seq(), 2, "a transaction commit is one commit");
     g.delete_node(a.id).unwrap();
     assert_eq!(g.commit_seq(), 3);
-    assert_eq!(g.conflict_history_len(), 3);
+    // No transaction is open, so no commit can be asked about again.
+    assert_eq!(g.conflict_history_len(), 0);
 }
 
 #[test]
@@ -184,6 +185,8 @@ fn a_transaction_older_than_the_history_is_counted_as_history() {
     for i in 0..3 {
         g.create_node(note(&format!("later {i}"))).unwrap();
     }
+    // `a` is open, so the commits after it began are kept, up to the cap.
+    assert_eq!(g.conflict_history_len(), 2);
     g.tx_engine(a)
         .unwrap()
         .update_node(
@@ -204,7 +207,8 @@ fn a_transaction_older_than_the_history_is_counted_as_history() {
             merged: 0
         }
     );
-    assert_eq!(g.conflict_history_len(), 2);
+    // `a` has ended and nothing else is open: nothing is kept.
+    assert_eq!(g.conflict_history_len(), 0);
     assert_eq!(
         NativeGraph::new().conflict_history_capacity(),
         DEFAULT_HISTORY
