@@ -548,6 +548,15 @@ history and the in-repo issue tracker; format loosely follows
   route privileges are checked on the selected database. Routes of the server
   itself ignore the header.
 
+- **The conflict history keeps only what an open transaction can ask
+  about** (issue #930). Each database kept the write sets of its last 10,000
+  commits whatever their size, with or without an open transaction; an
+  import that deletes and writes a large graph left tens of megabytes behind
+  (about 9 MB per round of the #927 timetable import, growing for 19
+  rounds). Now it keeps the commits made since the oldest open transaction
+  began, and none when no transaction is open; `DREVO_TX_CONFLICT_HISTORY`
+  is the most it keeps.
+
 - **HTTP: `POST /cypher` runs on the database its body names** (issue #896).
   A body such as `{"database": "languages", "query": "CREATE ..."}` was
   accepted and the statement ran on the default database: the field was

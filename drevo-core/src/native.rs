@@ -1524,6 +1524,9 @@ pub struct NativeGraph {
     opened_read_only: bool,
     /// What the most recent commits touched, by commit sequence.
     history: std::sync::Mutex<CommitHistory>,
+    /// The commit sequences the open transactions began at, with how many
+    /// began at each. The history keeps only the commits after the oldest.
+    active_bases: std::sync::Mutex<BTreeMap<u64, usize>>,
     /// Rejected commits by [`ConflictReason`].
     conflicts: ConflictCounters,
     /// The [`Isolation`] of transactions that do not ask for one.
@@ -3455,9 +3458,17 @@ impl NativeGraph {
 
     /// [`Self::begin`] at the given [`Isolation`] instead of the graph's.
     pub fn begin_with(&self, isolation: Isolation) -> NativeTx<'_> {
-        let base = Arc::clone(&read(&self.inner));
+        let base = {
+            let live = read(&self.inner);
+            self.hold_base(live.commit_seq);
+            Arc::clone(&live)
+        };
         NativeTx {
             engine: self,
+            _held: HeldBase {
+                graph: self,
+                seq: base.commit_seq,
+            },
             working: Arc::clone(&base),
             base,
             ops: Vec::new(),
@@ -3490,7 +3501,11 @@ impl NativeGraph {
     }
 
     fn register_tx(&self, isolation: Isolation, limited: bool) -> NativeTxId {
-        let base = Arc::clone(&read(&self.inner));
+        let base = {
+            let live = read(&self.inner);
+            self.hold_base(live.commit_seq);
+            Arc::clone(&live)
+        };
         let id = self
             .next_reg_tx
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -3695,17 +3710,27 @@ impl NativeGraph {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&id.0)
             .ok_or_else(|| CommitError::Io("unknown or already-closed transaction".to_string()))?;
-        self.commit_parts(slot.base, slot.working, &slot.ops, slot.isolation)
+        let seq = slot.base.commit_seq;
+        let outcome = self.commit_parts(slot.base, slot.working, &slot.ops, slot.isolation);
+        self.release_base(seq);
+        outcome
     }
 
     /// Discard a registered transaction's buffered writes. Returns whether
     /// the slot was still open (a second call is a `false` no-op).
     pub fn tx_rollback(&self, id: NativeTxId) -> bool {
-        self.reg_txs
+        let slot = self
+            .reg_txs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&id.0)
-            .is_some()
+            .remove(&id.0);
+        match slot {
+            Some(slot) => {
+                self.release_base(slot.base.commit_seq);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Two-phase commit, phase one: validate registered transaction
@@ -3768,6 +3793,14 @@ impl NativeGraph {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&id.0)
             .ok_or(PrepareError::UnknownTransaction)?;
+        let seq = slot.base.commit_seq;
+        let outcome = self.prepare_slot(slot, gid);
+        self.release_base(seq);
+        outcome
+    }
+
+    /// [`Self::tx_prepare`] for a slot already taken out of the open set.
+    fn prepare_slot(&self, slot: TxSlot, gid: &str) -> std::result::Result<(), PrepareError> {
         let mut live = write(&self.inner);
         if self.is_read_only() {
             return Err(PrepareError::ReadOnly);
@@ -4176,6 +4209,7 @@ impl NativeGraph {
             read_only: std::sync::atomic::AtomicBool::new(false),
             opened_read_only: false,
             history: std::sync::Mutex::new(CommitHistory::default()),
+            active_bases: std::sync::Mutex::new(BTreeMap::new()),
             conflicts: ConflictCounters::default(),
             isolation: std::sync::atomic::AtomicU8::new(0),
             max_tx_writes: std::sync::atomic::AtomicUsize::new(0),
@@ -4536,6 +4570,7 @@ impl NativeGraph {
             read_only: std::sync::atomic::AtomicBool::new(read_only),
             opened_read_only: read_only,
             history: std::sync::Mutex::new(CommitHistory::default()),
+            active_bases: std::sync::Mutex::new(BTreeMap::new()),
             conflicts: ConflictCounters::default(),
             isolation: std::sync::atomic::AtomicU8::new(0),
             max_tx_writes: std::sync::atomic::AtomicUsize::new(0),
@@ -5066,6 +5101,9 @@ impl GraphEngine for NativeTxEngine<'_> {
 /// buffered writes (read-your-writes). See [`NativeGraph::begin`].
 pub struct NativeTx<'a> {
     engine: &'a NativeGraph,
+    /// Keeps the commits after this transaction began in the history until
+    /// it ends (commit, rollback or drop).
+    _held: HeldBase<'a>,
     /// The snapshot the transaction began from - used to detect, at commit, a
     /// concurrent change (the live `Arc` pointer will differ).
     base: Arc<Inner>,
@@ -5078,6 +5116,19 @@ pub struct NativeTx<'a> {
     ops: Vec<WalOp>,
     /// When it may commit after others committed.
     isolation: Isolation,
+}
+
+/// The mark of an open [`NativeTx`] in its graph's set of open
+/// transactions, released when the transaction ends.
+struct HeldBase<'a> {
+    graph: &'a NativeGraph,
+    seq: u64,
+}
+
+impl Drop for HeldBase<'_> {
+    fn drop(&mut self) {
+        self.graph.release_base(self.seq);
+    }
 }
 
 impl NativeTx<'_> {
@@ -5359,10 +5410,55 @@ impl NativeGraph {
     /// after the change and (for the batched paths) after the WAL append.
     fn note_commit(&self, inner: &mut Inner, touched: ConflictSet) {
         inner.commit_seq += 1;
+        let floor = self.history_floor(inner.commit_seq);
+        let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        history.push(inner.commit_seq, touched);
+        history.forget_through(floor);
+    }
+
+    /// The newest commit no open transaction can be asked about: the
+    /// commit sequence the oldest open transaction began at, or `head` when
+    /// none is open.
+    fn history_floor(&self, head: u64) -> u64 {
+        self.active_bases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .next()
+            .copied()
+            .unwrap_or(head)
+    }
+
+    /// Note a transaction that began at commit `seq`. Called while the read
+    /// lock on the state is held, so no commit lands between the snapshot
+    /// and this note.
+    fn hold_base(&self, seq: u64) {
+        *self
+            .active_bases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(seq)
+            .or_default() += 1;
+    }
+
+    /// A transaction that began at commit `seq` ended: forget the commits
+    /// no open transaction can be asked about any more.
+    fn release_base(&self, seq: u64) {
+        let head = read(&self.inner).commit_seq;
+        {
+            let mut bases = self.active_bases.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(n) = bases.get_mut(&seq) {
+                *n -= 1;
+                if *n == 0 {
+                    bases.remove(&seq);
+                }
+            }
+        }
+        let floor = self.history_floor(head);
         self.history
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(inner.commit_seq, touched);
+            .forget_through(floor);
     }
 
     fn count_conflict(&self, reason: ConflictReason) {
@@ -5460,10 +5556,11 @@ impl NativeGraph {
         }
     }
 
-    /// Keep the conflict sets of the newest `commits` commits (default
-    /// [`crate::conflict::DEFAULT_HISTORY`]). A transaction that began before
-    /// the oldest kept commit is counted as [`ConflictReason::History`] when
-    /// it is rejected.
+    /// Keep at most the conflict sets of the newest `commits` commits
+    /// (default [`crate::conflict::DEFAULT_HISTORY`]). Only the commits made
+    /// since the oldest open transaction began are kept, and none when no
+    /// transaction is open. A transaction that began before the oldest kept
+    /// commit is counted as [`ConflictReason::History`] when it is rejected.
     pub fn set_conflict_history(&self, commits: usize) {
         self.history
             .lock()

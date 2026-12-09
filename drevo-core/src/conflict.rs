@@ -252,6 +252,17 @@ impl CommitHistory {
         self.trim();
     }
 
+    /// Forget the commits at or before `seq`: no open transaction began
+    /// before them, so none can be asked about again.
+    pub fn forget_through(&mut self, seq: u64) {
+        while self.recent.front().is_some_and(|(s, _)| *s <= seq) {
+            self.recent.pop_front();
+        }
+        if self.recent.is_empty() && self.recent.capacity() > 64 {
+            self.recent.shrink_to_fit();
+        }
+    }
+
     fn trim(&mut self) {
         while self.recent.len() > self.capacity {
             self.recent.pop_front();
