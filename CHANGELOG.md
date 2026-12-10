@@ -566,6 +566,16 @@ history and the in-repo issue tracker; format loosely follows
   behind. A map now shrinks once fewer than a quarter of its room is used,
   and a rebuild starts from fresh maps.
 
+- **Deleting a node drops its relationships from the full-text index on
+  relationships** (issue #934). A node delete removed the node's
+  relationships, but the change feed only said that the node was gone, so
+  the index kept the relationships until it happened to rebuild: they
+  counted in `len()` and in the BM25 statistics, and their memory grew with
+  every delete-and-write round. A node delete now logs a `DeleteEdge` for
+  each of its relationships before the `DeleteNode`, on every path
+  (`delete_node`, `delete_nodes`, a registered or embedded transaction, a
+  merged peer delete), so every reader of the change feed sees them go.
+
 - **HTTP: `POST /cypher` runs on the database its body names** (issue #896).
   A body such as `{"database": "languages", "query": "CREATE ..."}` was
   accepted and the statement ran on the default database: the field was
