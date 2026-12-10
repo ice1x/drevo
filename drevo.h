@@ -276,6 +276,11 @@
 #define MIN_SUPERNODE_THRESHOLD 100
 
 /**
+ * The cache budget when `DREVO_VALUE_CACHE_MB` is not set.
+ */
+#define StorageConfig_DEFAULT_CACHE_MB 64
+
+/**
  * The default batch size used by [`IngestConsumer::new`] when none is
  * specified.
  */

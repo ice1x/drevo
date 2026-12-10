@@ -21,7 +21,7 @@
 
 use std::collections::HashMap;
 
-use drevo::server::{Config, ConfigError};
+use drevo::server::{Config, ConfigError, StorageConfig};
 
 /// Build a closure compatible with [`Config::from_env`] from a map.
 fn getter(map: HashMap<&'static str, &'static str>) -> impl Fn(&str) -> Option<String> {
@@ -285,6 +285,60 @@ fn http_formats_reject_a_format_built_without() {
     let err = Config::from_env(getter(HashMap::from([("DREVO_HTTP_FORMATS", "cbor")])))
         .expect_err("not compiled in");
     assert!(err.to_string().contains("format-cbor"), "{err}");
+}
+
+// ---------------------------------------------------------------------
+// DREVO_STORAGE / DREVO_VALUE_CACHE_MB (issue #927)
+// ---------------------------------------------------------------------
+
+#[test]
+fn storage_defaults_to_memory() {
+    let cfg = Config::from_env(getter(HashMap::new())).expect("defaults");
+    assert_eq!(cfg.storage, StorageConfig::Memory);
+}
+
+#[test]
+fn storage_on_disk_takes_the_value_cache_size() {
+    let cfg = Config::from_env(getter(HashMap::from([
+        ("DREVO_STORAGE", "disk"),
+        ("DREVO_VALUE_CACHE_MB", "128"),
+    ])))
+    .expect("disk with a cache");
+    assert_eq!(cfg.storage, StorageConfig::Disk { cache_mb: 128 });
+    let cfg = Config::from_env(getter(HashMap::from([("DREVO_STORAGE", " Disk ")])))
+        .expect("disk with the default cache");
+    assert_eq!(
+        cfg.storage,
+        StorageConfig::Disk {
+            cache_mb: StorageConfig::DEFAULT_CACHE_MB
+        }
+    );
+    let cfg =
+        Config::from_env(getter(HashMap::from([("DREVO_STORAGE", "memory")]))).expect("memory");
+    assert_eq!(cfg.storage, StorageConfig::Memory);
+}
+
+#[test]
+fn storage_rejects_unknown_modes() {
+    let err = Config::from_env(getter(HashMap::from([("DREVO_STORAGE", "ssd")])))
+        .expect_err("not a storage mode");
+    assert!(matches!(err, ConfigError::InvalidStorage { .. }), "{err}");
+    assert!(err.to_string().contains("ssd"), "{err}");
+}
+
+#[test]
+fn value_cache_size_must_be_a_positive_number_of_megabytes() {
+    for raw in ["0", "lots", "-5"] {
+        let err = Config::from_env(getter(HashMap::from([
+            ("DREVO_STORAGE", "disk"),
+            ("DREVO_VALUE_CACHE_MB", raw),
+        ])))
+        .expect_err("not a cache size");
+        assert!(
+            matches!(err, ConfigError::InvalidValueCache { .. }),
+            "{raw}: {err}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------

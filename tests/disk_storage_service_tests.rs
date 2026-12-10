@@ -1,0 +1,252 @@
+//! A database opened with values on disk (`DREVO_STORAGE=disk`) answers
+//! every query as one in memory does, and holds less memory: the values of
+//! its records stay in the write-ahead log and are read back through a
+//! cache shared by every database of the server.
+//!
+//! The data is a transit timetable loaded through Cypher: stops, hops that
+//! carry lists of departure and arrival times, and walking links. A
+//! counting allocator measures the heap of the whole process.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::Mutex;
+
+use drevo::cypher::executor::{ExecResult, Value};
+use drevo::cypher::parser::parse;
+use drevo::native_service::NativeService;
+use drevo_core::native::{Storage, ValueCache};
+
+/// The system allocator, counting the bytes currently allocated.
+struct Counting;
+
+static LIVE: AtomicIsize = AtomicIsize::new(0);
+
+// SAFETY: every call is forwarded to `System` unchanged; the counter is
+// bookkeeping only.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: forwarded with the caller's layout.
+        let p = unsafe { System.alloc(layout) };
+        if !p.is_null() {
+            LIVE.fetch_add(layout.size() as isize, Ordering::Relaxed);
+        }
+        p
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr` came from this allocator with this layout.
+        unsafe { System.dealloc(ptr, layout) };
+        LIVE.fetch_sub(layout.size() as isize, Ordering::Relaxed);
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: forwarded with the caller's arguments.
+        let p = unsafe { System.realloc(ptr, layout, new_size) };
+        if !p.is_null() {
+            LIVE.fetch_add(
+                new_size as isize - layout.size() as isize,
+                Ordering::Relaxed,
+            );
+        }
+        p
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// One test at a time: the counter and the server's storage setting are
+/// shared by the whole process.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn live() -> isize {
+    LIVE.load(Ordering::Relaxed)
+}
+
+fn mb(bytes: isize) -> f64 {
+    bytes as f64 / 1_048_576.0
+}
+
+const STOPS: i64 = 800;
+const HOPS: i64 = 5_000;
+const RUNS: i64 = 12;
+const CACHE: usize = 512 * 1024;
+
+fn run(db: &NativeService, q: &str, rows: Vec<Value>) -> ExecResult {
+    let params = HashMap::from([("rows".to_string(), Value::List(rows))]);
+    db.execute(&parse(q).unwrap(), params)
+        .unwrap_or_else(|e| panic!("`{q}`: {e}"))
+}
+
+fn map(entries: Vec<(&str, Value)>) -> Value {
+    Value::Map(
+        entries
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect(),
+    )
+}
+
+fn ints(values: impl Iterator<Item = i64>) -> Value {
+    Value::List(values.map(Value::Integer).collect())
+}
+
+/// Writes the timetable through Cypher, in batches as an importer would.
+fn load(db: &NativeService) {
+    let stops: Vec<Value> = (0..STOPS)
+        .map(|i| {
+            map(vec![
+                ("stop", Value::Integer(i)),
+                ("title", Value::String(format!("Stop {i} Bahnhof"))),
+            ])
+        })
+        .collect();
+    for chunk in stops.chunks(400) {
+        run(
+            db,
+            "UNWIND $rows AS r CREATE (:Stop {c: 1, stop: r.stop, title: r.title})",
+            chunk.to_vec(),
+        );
+    }
+    let hops: Vec<Value> = (0..HOPS)
+        .map(|h| {
+            let start = 18_000 + h * 7;
+            map(vec![
+                ("a", Value::Integer(h % STOPS)),
+                ("b", Value::Integer((h * 7 + 1) % STOPS)),
+                ("h", Value::Integer(h)),
+                ("dep", ints((0..RUNS).map(|r| start + r * 60))),
+                ("arr", ints((0..RUNS).map(|r| start + r * 60 + 300))),
+            ])
+        })
+        .collect();
+    for chunk in hops.chunks(500) {
+        run(
+            db,
+            "UNWIND $rows AS r \
+             MATCH (a:Stop {stop: r.a}), (b:Stop {stop: r.b}) \
+             CREATE (a)-[:HOP {h: r.h, dep: r.dep, arr: r.arr}]->(b)",
+            chunk.to_vec(),
+        );
+    }
+}
+
+/// What a routing client asks: rows that must come out the same whatever
+/// the storage.
+fn answers(db: &NativeService) -> Vec<Vec<Value>> {
+    let queries = [
+        "MATCH (n:Stop) RETURN count(n)",
+        "MATCH ()-[h:HOP]->() RETURN count(h), sum(size(h.dep))",
+        "MATCH (a:Stop {stop: 1})-[h:HOP]->(b)-[h2:HOP]->(c) RETURN count(*)",
+        "MATCH (a:Stop {stop: 3})-[h:HOP]->(b) RETURN b.title, h.dep[0], h.arr[11] ORDER BY h.h LIMIT 5",
+        "MATCH (n:Stop) WHERE n.title = 'Stop 42 Bahnhof' RETURN n.stop",
+        "MATCH ()-[h:HOP]->() WHERE h.h = 4321 RETURN h.dep",
+    ];
+    queries
+        .iter()
+        .flat_map(|q| run(db, q, vec![]).rows)
+        .collect()
+}
+
+fn open(dir: &Path, storage: Storage) -> NativeService {
+    NativeService::set_default_storage(storage);
+    let db = NativeService::open(dir.join("native.wal")).unwrap();
+    NativeService::set_default_storage(Storage::Memory);
+    db
+}
+
+/// The heap of a database once loaded, compacted, with its change feed
+/// trimmed (the feed holds the latest writes for readers that follow it,
+/// whatever the storage).
+fn loaded(dir: &Path, storage: Storage) -> (NativeService, isize) {
+    let base = live();
+    let db = open(dir, storage);
+    load(&db);
+    db.graph().compact_wal().unwrap();
+    db.set_event_history(0);
+    answers(&db);
+    (db, live() - base)
+}
+
+#[test]
+fn a_database_on_disk_answers_as_one_in_memory() {
+    let _one = serial();
+    let (m, d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (memory, _) = loaded(m.path(), Storage::Memory);
+    let (disk, _) = loaded(d.path(), Storage::Disk(ValueCache::new(CACHE)));
+    assert_eq!(answers(&disk), answers(&memory));
+    assert!(disk.graph().value_cache_stats().misses > 0);
+    // And again after a reopen.
+    drop(disk);
+    let disk = open(d.path(), Storage::Disk(ValueCache::new(CACHE)));
+    assert_eq!(answers(&disk), answers(&memory));
+}
+
+#[test]
+fn a_database_on_disk_holds_less_memory() {
+    let _one = serial();
+    let (m, d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (memory, in_memory) = loaded(m.path(), Storage::Memory);
+    drop(memory);
+    let (disk, on_disk) = loaded(d.path(), Storage::Disk(ValueCache::new(CACHE)));
+    eprintln!(
+        "loaded: memory {:.2} MB, disk {:.2} MB, {:?}",
+        mb(in_memory),
+        mb(on_disk),
+        disk.graph().value_cache_stats()
+    );
+    assert!(
+        on_disk * 2 < in_memory,
+        "on disk {:.2} MB, in memory {:.2} MB",
+        mb(on_disk),
+        mb(in_memory)
+    );
+}
+
+#[test]
+fn reopening_a_database_on_disk_leaves_the_values_on_disk() {
+    let _one = serial();
+    let d = tempfile::tempdir().unwrap();
+    drop(loaded(d.path(), Storage::Memory));
+    let base = live();
+    let in_memory = {
+        let _db = open(d.path(), Storage::Memory);
+        live() - base
+    };
+    let base = live();
+    let db = open(d.path(), Storage::Disk(ValueCache::new(CACHE)));
+    let on_disk = live() - base;
+    eprintln!(
+        "reopened: memory {:.2} MB, disk {:.2} MB",
+        mb(in_memory),
+        mb(on_disk)
+    );
+    assert!(
+        on_disk * 2 < in_memory,
+        "reopened on disk {:.2} MB, in memory {:.2} MB",
+        mb(on_disk),
+        mb(in_memory)
+    );
+    assert_eq!(
+        run(&db, "MATCH ()-[h:HOP]->() RETURN count(h)", vec![]).rows,
+        vec![vec![Value::Integer(HOPS)]]
+    );
+}
+
+#[test]
+fn every_database_of_the_server_shares_one_cache() {
+    let _one = serial();
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let cache = ValueCache::new(CACHE);
+    let (da, _) = loaded(a.path(), Storage::Disk(cache.clone()));
+    let (db, _) = loaded(b.path(), Storage::Disk(cache.clone()));
+    assert_eq!(da.graph().value_cache_stats(), cache.stats());
+    assert_eq!(db.graph().value_cache_stats(), cache.stats());
+    assert!(cache.stats().bytes <= CACHE, "{:?}", cache.stats());
+}

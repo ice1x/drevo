@@ -8,6 +8,17 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Added
 
+- **Record values on disk: `DREVO_STORAGE=disk`** (issue #927). A
+  database keeps its ids, kinds, links and indexes in memory and leaves the
+  values of its records (properties, titles, bodies) in its write-ahead log,
+  read back through one cache shared by every database
+  (`DREVO_VALUE_CACHE_MB`, 64 by default). On a 99,000-hop timetable the
+  heap after writing goes from 256 MB to 75 MB, and after a restart from
+  261 MB to 147 MB with the cache full. In drevo-core:
+  `NativeGraph::open_durable_with_storage` and `Storage::Disk(ValueCache)`.
+  A transaction no longer fails with a conflict when the only change since
+  it began was a compaction of the log.
+
 - **Entity extraction without a chat model: `engine: 'local'`** (issue
   #902). `drevo.extract.entities`, `drevo.extract.ingest` and ingest jobs
   take `engine: 'local'`: the entity mentions are found by a GLiNER span

@@ -45,6 +45,8 @@ redb file, so it never contends for redb's single-process lock).
 | `DREVO_PREPARED_TX_TIMEOUT_SECS` | unset (never) | Opt-in **heuristic rollback** of a two-phase-commit transaction that has stayed prepared this long. This unblocks writes but overrides the coordinator: its late commit is refused with a heuristic-rollback error, and an ERROR is logged. Leave it off unless writes being blocked is worse than cross-store inconsistency. |
 | `DREVO_HTTP_FORMATS` | `json` | Body formats the HTTP API offers next to JSON: a comma list of `json`, `cbor`, `msgpack`. See [Binary HTTP bodies](#binary-http-bodies-cbor-messagepack-opt-in). A format the binary was built without is rejected at startup. |
 | `DREVO_WAL_FORMAT` | `json` | Encoding of the write-ahead log: `json`, `cbor`, `msgpack`, `cbor-compact` (CBOR with the built-in field names as small integers), `cbor-zstd` or `cbor-compact-zstd` (the same, each record compressed with zstd). See [Write-ahead-log format](#write-ahead-log-format-opt-in). |
+| `DREVO_STORAGE` | `memory` | Where databases keep the values of their records (properties, titles, bodies): `memory`, or `disk` to keep them in the write-ahead log and read them back through a cache. See [Record values on disk](#record-values-on-disk-opt-in). |
+| `DREVO_VALUE_CACHE_MB` | `64` | With `DREVO_STORAGE=disk`: the size in megabytes of the one cache every database reads its values through. |
 | `DREVO_READ_ONLY` | `false` | Serve every database read-only. See [Read-only databases](#read-only-databases). |
 | `DREVO_AUDIT_LOG` | `off` | Security audit log: `off`, `stdout`, or a file path. See [Audit log](#audit-log). Needs the `auth` feature. |
 | `DREVO_AUDIT_QUERY_TEXT` | `false` | Add a refused statement's text to its audit event. |
@@ -761,6 +763,44 @@ Where to start when a graph has to fit a small box:
 The log on disk is a separate matter: the same graph is 127 MB as JSON and
 59 MB as `cbor-compact` (see *Write-ahead-log format*), and the format has
 no effect on the memory above.
+
+### Record values on disk (opt-in)
+
+With `DREVO_STORAGE=disk`, a database keeps in memory only what traversal
+needs - ids, kinds, links, the indexes - and leaves the values of its
+records (properties, titles, bodies) in its write-ahead log. A statement that
+reads a value reads it back through one cache, shared by every database of
+the server, of `DREVO_VALUE_CACHE_MB` megabytes (64 by default):
+
+```bash
+DREVO_STORAGE=disk DREVO_VALUE_CACHE_MB=32 drevo-server
+```
+
+On a transit timetable of 16,000 stops and 99,000 hops carrying 990,000
+departure times in list properties (17 MB of numbers), the heap of the
+server:
+
+| | `memory` | `disk`, 64 MB cache |
+|---|---:|---:|
+| after writing the timetable | 256 MB | 75 MB |
+| after deleting and writing it again, three times | 258 MB | 86 MB |
+| after a restart, the cache full | 261 MB | 147 MB |
+
+What stays in memory with `disk`:
+
+- the records' ids, kinds and links, and every index (the full-text and
+  property-value indexes take most of it; *Memory footprint* above shows how
+  to turn them off);
+- the values written since the last compaction of the log, which runs every
+  4,096 writes and when a database opens;
+- the cache, up to its size.
+
+Queries answer the same in both modes. A value not in the cache costs one
+read of its record from the log, so a query that reads values of many
+records that are not cached is slower than in memory; traversal that only
+follows links is not. An encrypted database keeps its values encrypted on
+disk. The setting applies to every database the server opens, and can be
+changed between restarts: the log is the same in both modes.
 
 ### Upgrading a server
 
