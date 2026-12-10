@@ -70,6 +70,9 @@ struct ServiceIndexes {
     /// Whether the secondary indexes - `props`, `values`, `fts`, `fts_rel` -
     /// are kept. Off, they stay empty and statements scan instead.
     secondary: bool,
+    /// Whether `values` is kept at all: not for a graph that keeps the
+    /// values of its records on disk, where it would hold every node.
+    memo: bool,
 }
 
 impl ServiceIndexes {
@@ -80,7 +83,7 @@ impl ServiceIndexes {
 
     /// The value cache, when secondary indexes are kept.
     fn values(&self) -> Option<&NativeValueCache> {
-        self.secondary.then_some(&self.values)
+        (self.secondary && self.memo).then_some(&self.values)
     }
 
     /// The node full-text index, when secondary indexes are kept.
@@ -106,7 +109,9 @@ impl ServiceIndexes {
         self.secondary = on;
         if on {
             self.props.sync(graph);
-            self.values.sync(graph);
+            if self.memo {
+                self.values.sync(graph);
+            }
             self.fts.sync(graph);
             self.fts_rel.sync(graph);
         }
@@ -131,6 +136,7 @@ impl ServiceIndexes {
             fts_rel: NativeFtsRelIndex::new(),
             synced_head: 0,
             secondary,
+            memo: graph.storage() == drevo_core::native::Storage::Memory,
         };
         idx.catch_up(graph);
         idx
@@ -147,7 +153,9 @@ impl ServiceIndexes {
         self.points.sync(graph);
         if self.secondary {
             self.props.sync(graph);
-            self.values.sync(graph);
+            if self.memo {
+                self.values.sync(graph);
+            }
             self.fts.sync(graph);
             self.fts_rel.sync(graph);
         }
@@ -566,7 +574,34 @@ static ENCRYPTION_KEY: RwLock<Option<std::sync::Arc<drevo_core::encryption::Key>
 #[cfg(not(target_arch = "wasm32"))]
 static DEFAULT_WAL_FORMAT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+/// Where stores keep the values of their records (issue #927). Process-wide
+/// like the WAL format, so every database the registry opens follows
+/// `DREVO_STORAGE` and shares its one cache.
+#[cfg(not(target_arch = "wasm32"))]
+static DEFAULT_STORAGE: RwLock<drevo_core::native::Storage> =
+    RwLock::new(drevo_core::native::Storage::Memory);
+
 impl NativeService {
+    /// Keep the values of records in every store opened from now on as
+    /// `storage` says ([`Storage`](drevo_core::native::Storage)): in memory
+    /// (the default) or on disk behind a cache. Process-wide, like the WAL
+    /// format; with one cache, every database shares its budget.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_default_storage(storage: drevo_core::native::Storage) {
+        *DEFAULT_STORAGE.write().unwrap_or_else(|e| e.into_inner()) = storage;
+    }
+
+    /// Where stores opened from now on keep the values of their records
+    /// (see [`Self::set_default_storage`]); in memory unless changed.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn default_storage() -> drevo_core::native::Storage {
+        DEFAULT_STORAGE
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// Set the write-ahead-log format every store opened from now on uses
     /// (issue #582). A store whose log is in another format is read as it is
     /// and rewritten in this one by the compaction [`Self::open`] runs.
@@ -681,10 +716,11 @@ impl NativeService {
         #[cfg(feature = "encryption")]
         let graph = match (key, read_only) {
             (Some(key), true) => Some(NativeGraph::open_read_only_encrypted(path, (*key).clone())?),
-            (Some(key), false) => Some(NativeGraph::open_durable_encrypted(
+            (Some(key), false) => Some(NativeGraph::open_durable_encrypted_with_storage(
                 path,
                 Self::default_wal_format(),
                 (*key).clone(),
+                Self::default_storage(),
             )?),
             (None, _) => None,
         };
@@ -698,7 +734,11 @@ impl NativeService {
         } else if read_only {
             NativeGraph::open_read_only(path)?
         } else {
-            let graph = NativeGraph::open_durable_with(path, Self::default_wal_format())?;
+            let graph = NativeGraph::open_durable_with_storage(
+                path,
+                Self::default_wal_format(),
+                Self::default_storage(),
+            )?;
             // Compaction also rewrites a log written in another format in the
             // configured one (issue #582).
             graph.compact_wal()?;

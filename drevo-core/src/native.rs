@@ -6,6 +6,10 @@
 //! nodes and edges are held directly in Rust maps.
 //! [`open_durable`](crate::native::NativeGraph::open_durable) adds a
 //! write-ahead log, so acknowledged writes survive a restart.
+//! [`open_durable_with_storage`](crate::native::NativeGraph::open_durable_with_storage)
+//! with [`Storage::Disk`] keeps only the records' ids, kinds and links in
+//! memory and reads their values back from the log through a
+//! [`ValueCache`].
 //!
 //! Adjacency is **denormalized**: each entry carries the neighbour node id and
 //! the edge's kind (interned to a `u32`) inline alongside the edge id, so a
@@ -59,6 +63,11 @@ use crate::hlc::HlcClock;
 use crate::lww::{OriginId, Stamp};
 use crate::model::{now_ms, Direction, Edge, EdgePatch, NewEdge, NewNode, Node, NodePatch};
 
+use crate::disk_values::{DiskValues, ReadMemo, Rec, Stored};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::disk_values::{Loc, LogFile};
+pub use crate::disk_values::{Storage, ValueCache, ValueCacheStats};
+
 /// A denormalized adjacency entry: the incident edge, the node at its other
 /// end, and that edge's kind interned to a `u32`. Storing the neighbour id and
 /// kind inline is what lets a fan-out avoid a second map lookup per edge.
@@ -102,8 +111,11 @@ struct Inner {
     // pointer-bump handle (`get_node_arc`/`neighbors_arc`) instead of deep-
     // cloning the record, and so copy-on-write of `Inner` for a snapshot clones
     // `Arc`s rather than every node body/property map.
-    nodes: crate::dense_map::DenseMap<Arc<Node>>,
-    edges: crate::dense_map::DenseMap<Arc<Edge>>,
+    nodes: crate::dense_map::DenseMap<Rec<Node>>,
+    edges: crate::dense_map::DenseMap<Rec<Edge>>,
+    /// Where records kept on disk are read back from, for a graph opened
+    /// with [`Storage::Disk`]. Shared by every copy of this state.
+    disk: Option<Arc<DiskValues>>,
     /// `from_id → entries` (neighbour = the edge's `to_id`), insertion order.
     out_adj: crate::dense_map::DenseMap<Vec<AdjEntry>>,
     /// `to_id → entries` (neighbour = the edge's `from_id`), insertion order.
@@ -331,21 +343,88 @@ impl Inner {
     // ----- read operations (shared by the engine and by GraphSnapshot) -------
 
     fn get_node(&self, id: u64) -> Option<Node> {
-        self.nodes.get(&id).map(|a| (**a).clone())
+        self.node(id).map(|a| (*a).clone())
     }
 
     fn get_edge(&self, id: u64) -> Option<Edge> {
-        self.edges.get(&id).map(|a| (**a).clone())
+        self.edge(id).map(|a| (*a).clone())
     }
 
     /// Zero-copy node fetch: clones the `Arc` (a refcount bump), not the record.
     fn get_node_arc(&self, id: u64) -> Option<Arc<Node>> {
-        self.nodes.get(&id).cloned()
+        self.node(id)
     }
 
     /// Zero-copy edge fetch: clones the `Arc`, not the record.
     fn get_edge_arc(&self, id: u64) -> Option<Arc<Edge>> {
-        self.edges.get(&id).cloned()
+        self.edge(id)
+    }
+
+    /// The node `id`: the record in memory, or its values read back from
+    /// disk through the value cache ([`Storage::Disk`]).
+    fn node(&self, id: u64) -> Option<Arc<Node>> {
+        self.load(self.nodes.get(&id)?)
+    }
+
+    /// The relationship `id`, as [`node`](Self::node).
+    fn edge(&self, id: u64) -> Option<Arc<Edge>> {
+        self.load(self.edges.get(&id)?)
+    }
+
+    fn load<T: Stored>(&self, rec: &Rec<T>) -> Option<Arc<T>> {
+        match rec {
+            Rec::Mem(a) => Some(Arc::clone(a)),
+            Rec::Disk(loc, _) => match &self.disk {
+                Some(disk) => disk.get(loc),
+                None => None,
+            },
+        }
+    }
+
+    /// A record whole, read from disk without passing through the cache:
+    /// for a pass over every record, which would only push out what
+    /// readers use.
+    fn load_uncached<T: Stored + Clone>(&self, rec: &Rec<T>, memo: &mut ReadMemo) -> Option<T> {
+        match rec {
+            Rec::Mem(a) => Some((**a).clone()),
+            Rec::Disk(loc, _) => {
+                let disk = self.disk.as_ref()?;
+                let found = disk.read(loc, memo);
+                if found.is_none() {
+                    disk.note_read_error();
+                }
+                found
+            }
+        }
+    }
+
+    /// Every node, id-ascending.
+    fn node_arcs(&self) -> impl Iterator<Item = Arc<Node>> + '_ {
+        self.nodes.values().filter_map(|r| self.load(r))
+    }
+
+    /// Every relationship, id-ascending.
+    fn edge_arcs(&self) -> impl Iterator<Item = Arc<Edge>> + '_ {
+        self.edges.values().filter_map(|r| self.load(r))
+    }
+
+    /// Keep only where the record `target` is on disk, dropping its values
+    /// from memory. A record already on disk moves to `loc` too.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spill(&mut self, target: StampTarget, loc: Loc) {
+        match target {
+            StampTarget::Node(id) => {
+                if let Some(rec) = self.nodes.get_mut(&id) {
+                    // A node keeps nothing next to its location.
+                    *rec = Rec::Disk(loc, ());
+                }
+            }
+            StampTarget::Edge(id) => {
+                if let Some(rec) = self.edges.get_mut(&id) {
+                    *rec = Rec::Disk(loc, rec.pin());
+                }
+            }
+        }
     }
 
     fn neighbor_ids(&self, node_id: u64, direction: Direction, kind: Option<&str>) -> Vec<u64> {
@@ -377,7 +456,7 @@ impl Inner {
     fn neighbors(&self, node_id: u64, direction: Direction, kind: Option<&str>) -> Vec<Node> {
         self.neighbor_ids(node_id, direction, kind)
             .into_iter()
-            .filter_map(|id| self.nodes.get(&id).map(|a| (**a).clone()))
+            .filter_map(|id| self.node(id).map(|a| (*a).clone()))
             .collect()
     }
 
@@ -392,7 +471,7 @@ impl Inner {
     ) -> Vec<Arc<Node>> {
         self.neighbor_ids(node_id, direction, kind)
             .into_iter()
-            .filter_map(|id| self.nodes.get(&id).cloned())
+            .filter_map(|id| self.node(id))
             .collect()
     }
 
@@ -406,8 +485,8 @@ impl Inner {
     /// reference, in [`edges_of`](Self::edges_of) order.
     fn for_each_edge_of(&self, node_id: u64, direction: Direction, f: &mut dyn FnMut(&Edge)) {
         self.for_each_incident(node_id, direction, |e| {
-            if let Some(edge) = self.edges.get(&e.edge_id) {
-                f(edge);
+            if let Some(edge) = self.edge(e.edge_id) {
+                f(&edge);
             }
         });
     }
@@ -417,7 +496,7 @@ impl Inner {
         // enumerate deterministically (and identically to the KV engine's
         // `collect_all_nodes`) so an unordered Cypher `MATCH` produces the
         // same row order on both engines.
-        let mut nodes: Vec<Node> = self.nodes.values().map(|a| (**a).clone()).collect();
+        let mut nodes: Vec<Node> = self.node_arcs().map(|a| (*a).clone()).collect();
         nodes.sort_unstable_by_key(|n| n.id);
         nodes
     }
@@ -425,14 +504,14 @@ impl Inner {
     /// Zero-copy full scan: id-ascending `Arc<Node>` handles (refcount bumps
     /// only), so enumerating the whole graph never deep-clones node bodies.
     fn all_nodes_arc(&self) -> Vec<Arc<Node>> {
-        let mut nodes: Vec<Arc<Node>> = self.nodes.values().cloned().collect();
+        let mut nodes: Vec<Arc<Node>> = self.node_arcs().collect();
         nodes.sort_unstable_by_key(|n| n.id);
         nodes
     }
 
     fn all_edges(&self) -> Vec<Edge> {
         // Id-ascending, for the same determinism contract as `all_nodes`.
-        let mut edges: Vec<Edge> = self.edges.values().map(|a| (**a).clone()).collect();
+        let mut edges: Vec<Edge> = self.edge_arcs().map(|a| (*a).clone()).collect();
         edges.sort_unstable_by_key(|e| e.id);
         edges
     }
@@ -447,7 +526,7 @@ impl Inner {
         ids.iter()
             .skip(offset)
             .take(limit)
-            .filter_map(|id| self.nodes.get(id).map(|a| (**a).clone()))
+            .filter_map(|id| self.node(*id).map(|a| (*a).clone()))
             .collect()
     }
 
@@ -456,8 +535,8 @@ impl Inner {
         self.titles
             .get(title)
             .and_then(|ids| ids.first())
-            .and_then(|id| self.nodes.get(id))
-            .map(|a| (**a).clone())
+            .and_then(|id| self.node(*id))
+            .map(|a| (*a).clone())
     }
 
     /// Every node with `title`, id-ascending.
@@ -467,7 +546,7 @@ impl Inner {
             .map(|ids| &**ids)
             .into_iter()
             .flatten()
-            .filter_map(|id| self.nodes.get(id).map(|a| (**a).clone()))
+            .filter_map(|id| self.node(*id).map(|a| (*a).clone()))
             .collect()
     }
 
@@ -568,8 +647,8 @@ impl Inner {
     /// Build the lookup for a unique property tuple from the current nodes.
     fn build_unique(&self, label: &str, properties: &[String]) -> HashMap<String, BTreeSet<u64>> {
         let mut values: HashMap<String, BTreeSet<u64>> = HashMap::new();
-        for node in self.nodes.values().filter(|n| has_label(n, label)) {
-            if let Some(key) = tuple_key(node, properties) {
+        for node in self.node_arcs().filter(|n| has_label(n, label)) {
+            if let Some(key) = tuple_key(&node, properties) {
                 values.entry(key).or_default().insert(node.id);
             }
         }
@@ -604,7 +683,7 @@ impl Inner {
         if limit == 0 {
             return Vec::new();
         }
-        let mut nodes: Vec<Node> = self.nodes.values().map(|a| (**a).clone()).collect();
+        let mut nodes: Vec<Node> = self.node_arcs().map(|a| (*a).clone()).collect();
         nodes.sort_unstable_by(|a, b| {
             b.updated_at
                 .cmp(&a.updated_at)
@@ -619,10 +698,9 @@ impl Inner {
     /// scans; `all_edges` is already id-sorted for the pagination contract.
     fn list_edges_by_kind(&self, kind: &str, limit: usize, offset: usize) -> Vec<Edge> {
         let mut edges: Vec<Edge> = self
-            .edges
-            .values()
+            .edge_arcs()
             .filter(|e| e.kind == kind)
-            .map(|a| (**a).clone())
+            .map(|a| (*a).clone())
             .collect();
         edges.sort_unstable_by_key(|e| e.id);
         edges.into_iter().skip(offset).take(limit).collect()
@@ -637,7 +715,7 @@ impl Inner {
         ids.iter()
             .skip(offset)
             .take(limit)
-            .filter_map(|id| self.nodes.get(id).cloned())
+            .filter_map(|id| self.node(*id))
             .collect()
     }
 
@@ -663,7 +741,7 @@ impl Inner {
         self.index_title(id, &node.title);
         self.index_node_kind(id, &node.kind);
         self.index_unique(&node);
-        self.nodes.insert(id, Arc::new(node.clone()));
+        self.nodes.insert(id, Rec::Mem(Arc::new(node.clone())));
         Ok(node)
     }
 
@@ -674,9 +752,8 @@ impl Inner {
     /// Update a node; `require` as in [`Inner::create_node_checked`].
     fn update_node_checked(&mut self, id: u64, patch: NodePatch, require: bool) -> Result<Node> {
         let old = self
-            .nodes
-            .get(&id)
-            .map(|a| (**a).clone())
+            .node(id)
+            .map(|a| (*a).clone())
             .ok_or(CoreError::NodeNotFound(id))?;
         let mut node = old.clone();
         if let Some(ref new_title) = patch.title {
@@ -718,15 +795,14 @@ impl Inner {
         // A per-graph monotonic clock keeps the ordering strict even when two
         // in-memory writes land in the same wall-clock millisecond.
         node.updated_at = self.next_updated_at();
-        self.nodes.insert(id, Arc::new(node.clone()));
+        self.nodes.insert(id, Rec::Mem(Arc::new(node.clone())));
         Ok(node)
     }
 
     fn delete_node(&mut self, id: u64) -> Result<()> {
         let node = self
-            .nodes
-            .get(&id)
-            .map(|a| (**a).clone())
+            .node(id)
+            .map(|a| (*a).clone())
             .ok_or(CoreError::NodeNotFound(id))?;
         let edge_ids: Vec<u64> = self
             .incident_entries(id, Direction::Both)
@@ -779,7 +855,7 @@ impl Inner {
                 kind_id,
             },
         );
-        self.edges.insert(id, Arc::new(edge.clone()));
+        self.edges.insert(id, Rec::Mem(Arc::new(edge.clone())));
         Ok(edge)
     }
 
@@ -792,9 +868,8 @@ impl Inner {
         }
         let kind_changed = patch.kind.is_some();
         let mut edge = self
-            .edges
-            .get(&id)
-            .map(|a| (**a).clone())
+            .edge(id)
+            .map(|a| (*a).clone())
             .ok_or(CoreError::EdgeNotFound(id))?;
         if let Some(kind) = patch.kind {
             edge.kind = kind;
@@ -822,7 +897,7 @@ impl Inner {
                 list.sort_unstable_by_key(adj_sort_key);
             }
         }
-        self.edges.insert(id, Arc::new(edge.clone()));
+        self.edges.insert(id, Rec::Mem(Arc::new(edge.clone())));
         Ok(edge)
     }
 
@@ -851,15 +926,24 @@ impl Inner {
     /// writes them out (compaction) never holds a copy of the whole graph.
     /// Stops at the first error `f` returns.
     fn for_each_wal_op(&self, mut f: impl FnMut(WalOp) -> Result<()>) -> Result<()> {
-        let mut nodes: Vec<&Arc<Node>> = self.nodes.values().collect();
-        nodes.sort_by_key(|n| n.id);
-        for n in nodes {
-            f(WalOp::UpsertNode((**n).clone()))?;
+        let mut memo = ReadMemo::default();
+        let mut nodes: Vec<(u64, &Rec<Node>)> = self.nodes.iter().collect();
+        nodes.sort_unstable_by_key(|(id, _)| *id);
+        for (id, rec) in nodes {
+            // A record that cannot be read back stops the pass: a compaction
+            // must never write a log without it.
+            let node = self
+                .load_uncached(rec, &mut memo)
+                .ok_or_else(|| unreadable("node", id))?;
+            f(WalOp::UpsertNode(node))?;
         }
-        let mut edges: Vec<&Arc<Edge>> = self.edges.values().collect();
-        edges.sort_by_key(|e| e.id);
-        for e in edges {
-            f(WalOp::UpsertEdge((**e).clone()))?;
+        let mut edges: Vec<(u64, &Rec<Edge>)> = self.edges.iter().collect();
+        edges.sort_unstable_by_key(|(id, _)| *id);
+        for (id, rec) in edges {
+            let edge = self
+                .load_uncached(rec, &mut memo)
+                .ok_or_else(|| unreadable("relationship", id))?;
+            f(WalOp::UpsertEdge(edge))?;
         }
         // Embeddings last, id-ascending, so compaction/dump preserves the
         // durable embedding store (issue #446).
@@ -899,7 +983,7 @@ impl Inner {
                 // A replacing upsert may change the record's title and/or kind;
                 // clone the previous record so the derived indexes can be moved
                 // off the old values before the new record lands.
-                let old = self.nodes.get(&node.id).map(|a| (**a).clone());
+                let old = self.node(node.id).map(|a| (*a).clone());
                 if let Some(ref old) = old {
                     self.unindex_title(node.id, &old.title);
                     self.unindex_node_kind(node.id, &old.kind);
@@ -910,10 +994,10 @@ impl Inner {
                 self.index_node_kind(node.id, &node.kind);
                 self.ids.observe_node(node.id);
                 self.observe_updated_at(node.updated_at);
-                self.nodes.insert(node.id, Arc::new(node));
+                self.nodes.insert(node.id, Rec::Mem(Arc::new(node)));
             }
             WalOp::DeleteNode(id) => {
-                if let Some(node) = self.nodes.get(&id).map(|a| (**a).clone()) {
+                if let Some(node) = self.node(id).map(|a| (*a).clone()) {
                     let edge_ids: Vec<u64> = self
                         .incident_entries(id, Direction::Both)
                         .into_iter()
@@ -955,7 +1039,7 @@ impl Inner {
                     },
                 );
                 self.ids.observe_edge(edge.id);
-                self.edges.insert(edge.id, Arc::new(edge));
+                self.edges.insert(edge.id, Rec::Mem(Arc::new(edge)));
             }
             WalOp::DeleteEdge(id) => self.remove_edge(id),
             WalOp::SetEmbedding(id, vector) => {
@@ -1005,10 +1089,11 @@ impl Inner {
         let Some(edge) = self.edges.remove(&id) else {
             return;
         };
-        if let Some(v) = self.out_adj.get_mut(&edge.from_id) {
+        let (from_id, to_id) = edge.pin();
+        if let Some(v) = self.out_adj.get_mut(&from_id) {
             v.retain(|e| e.edge_id != id);
         }
-        if let Some(v) = self.in_adj.get_mut(&edge.to_id) {
+        if let Some(v) = self.in_adj.get_mut(&to_id) {
             v.retain(|e| e.edge_id != id);
         }
     }
@@ -1019,16 +1104,16 @@ impl Inner {
     /// secondary labels; nodes without (all of) a unique tuple are not
     /// constrained by it.
     fn validate_constraints(&self) -> std::result::Result<(), ConstraintViolation> {
-        for node in self.nodes.values() {
-            self.check_exists(node)?;
+        for node in self.node_arcs() {
+            self.check_exists(&node)?;
         }
         for c in &self.constraints {
             let Some((kind, properties)) = c.unique_tuple() else {
                 continue;
             };
             let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-            for n in self.nodes.values().filter(|n| has_label(n, kind)) {
-                if let Some(key) = tuple_key(n, properties) {
+            for n in self.node_arcs().filter(|n| has_label(n, kind)) {
+                if let Some(key) = tuple_key(&n, properties) {
                     if !seen.insert(key.clone()) {
                         return Err(ConstraintViolation {
                             kind: kind.to_string(),
@@ -1047,6 +1132,15 @@ impl Inner {
 }
 
 /// Whether `node` carries `label` as its primary kind or a secondary label.
+/// The error for a record whose values on disk cannot be read back.
+fn unreadable(what: &str, id: u64) -> CoreError {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("the values of {what} {id} cannot be read back from the write-ahead log"),
+    )
+    .into()
+}
+
 fn has_label(node: &Node, label: &str) -> bool {
     node.kind == label
         || crate::labels::secondary_labels(node)
@@ -1551,6 +1645,11 @@ pub struct NativeGraph {
     isolation: std::sync::atomic::AtomicU8,
     /// How many writes an explicit transaction may buffer; 0 is no limit.
     max_tx_writes: std::sync::atomic::AtomicUsize,
+    /// Where the values of records are kept.
+    storage: Storage,
+    /// Opened on disk from a log whose records hold more than one entity.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // no file system there
+    batched_on_disk: bool,
 }
 
 /// Rejected and merged commits - see [`NativeGraph::conflict_stats`].
@@ -2752,8 +2851,8 @@ impl NativeGraph {
             let edge;
             {
                 let inner = read(&self.inner);
-                node = inner.nodes.values().map(|n| (n.uuid, n.id)).collect();
-                edge = inner.edges.values().map(|e| (e.uuid, e.id)).collect();
+                node = inner.node_arcs().map(|n| (n.uuid, n.id)).collect();
+                edge = inner.edge_arcs().map(|e| (e.uuid, e.id)).collect();
             }
             let tomb = self
                 .tombstones
@@ -3005,8 +3104,7 @@ impl NativeGraph {
     /// address an entity across replicas by its stable `uuid`.
     pub fn node_id_of_uuid(&self, uuid: [u8; 16]) -> Option<u64> {
         read(&self.inner)
-            .nodes
-            .values()
+            .node_arcs()
             .find(|n| n.uuid == uuid)
             .map(|n| n.id)
     }
@@ -3015,8 +3113,7 @@ impl NativeGraph {
     /// edge counterpart to [`node_id_of_uuid`](Self::node_id_of_uuid).
     pub fn edge_id_of_uuid(&self, uuid: [u8; 16]) -> Option<u64> {
         read(&self.inner)
-            .edges
-            .values()
+            .edge_arcs()
             .find(|e| e.uuid == uuid)
             .map(|e| e.id)
     }
@@ -3025,10 +3122,9 @@ impl NativeGraph {
     pub fn get_node_by_uuid(&self, uuid: [u8; 16]) -> Option<Node> {
         let inner = read(&self.inner);
         let found = inner
-            .nodes
-            .values()
+            .node_arcs()
             .find(|n| n.uuid == uuid)
-            .map(|a| (**a).clone());
+            .map(|a| (*a).clone());
         found
     }
 
@@ -4053,15 +4149,20 @@ impl NativeGraph {
             *live = working;
             return Ok(());
         }
-        // Others committed. Did any of them touch what this one touched?
-        let reason = self
-            .history
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .classify(base.commit_seq, &mine);
-        if reason != ConflictReason::WouldPass || isolation == Isolation::Serializable {
-            self.count_conflict(reason);
-            return Err(CommitError::Conflict);
+        // The live state changed. When no commit came in between (only a
+        // change that is not a commit, such as a compaction moving values to
+        // disk), there is nothing to conflict with. Otherwise: did any of
+        // the commits touch what this one touched?
+        if live.commit_seq != base.commit_seq {
+            let reason = self
+                .history
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .classify(base.commit_seq, &mine);
+            if reason != ConflictReason::WouldPass || isolation == Isolation::Serializable {
+                self.count_conflict(reason);
+                return Err(CommitError::Conflict);
+            }
         }
         // No overlap: replay this transaction's writes on top of what the
         // others committed. A constraint the transaction broke on its own
@@ -4234,6 +4335,8 @@ impl NativeGraph {
             conflicts: ConflictCounters::default(),
             isolation: std::sync::atomic::AtomicU8::new(0),
             max_tx_writes: std::sync::atomic::AtomicUsize::new(0),
+            storage: Storage::Memory,
+            batched_on_disk: false,
         }
     }
 
@@ -4282,7 +4385,64 @@ impl NativeGraph {
         path: impl AsRef<std::path::Path>,
         format: crate::wal_format::WalFormat,
     ) -> Result<Self> {
-        Self::open_log(path.as_ref(), format, false, None)
+        Self::open_log(path.as_ref(), format, false, None, Storage::Memory)
+    }
+
+    /// [`open_durable_with`](Self::open_durable_with), choosing where the
+    /// values of records are kept ([`Storage`]).
+    ///
+    /// # Errors
+    /// As [`open_durable_with`](Self::open_durable_with).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_durable_with_storage(
+        path: impl AsRef<std::path::Path>,
+        format: crate::wal_format::WalFormat,
+        storage: Storage,
+    ) -> Result<Self> {
+        Self::open_log(path.as_ref(), format, false, None, storage)?.one_record_per_entity()
+    }
+
+    /// On disk, a log record a commit wrote holds every record of the
+    /// commit, and reading one of them decodes them all. A log with such
+    /// records is compacted once on open, so each record is read alone.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn one_record_per_entity(self) -> Result<Self> {
+        if self.batched_on_disk {
+            self.compact_wal()?;
+        }
+        Ok(self)
+    }
+
+    /// [`open_durable_encrypted`](Self::open_durable_encrypted), choosing
+    /// where the values of records are kept ([`Storage`]).
+    ///
+    /// # Errors
+    /// As [`open_durable_encrypted`](Self::open_durable_encrypted).
+    #[cfg(all(not(target_arch = "wasm32"), feature = "encryption"))]
+    pub fn open_durable_encrypted_with_storage(
+        path: impl AsRef<std::path::Path>,
+        format: crate::wal_format::WalFormat,
+        key: crate::encryption::Key,
+        storage: Storage,
+    ) -> Result<Self> {
+        Self::open_log(path.as_ref(), format, false, Some(Arc::new(key)), storage)?
+            .one_record_per_entity()
+    }
+
+    /// Where this graph keeps the values of its records.
+    #[must_use]
+    pub fn storage(&self) -> Storage {
+        self.storage.clone()
+    }
+
+    /// The value cache of a [`Storage::Disk`] graph (shared with every
+    /// graph opened with the same cache); all zero otherwise.
+    #[must_use]
+    pub fn value_cache_stats(&self) -> ValueCacheStats {
+        match &self.storage {
+            Storage::Disk(cache) => cache.stats(),
+            Storage::Memory => ValueCacheStats::default(),
+        }
     }
 
     /// Open (or create) a durable store whose log is encrypted with `key`
@@ -4315,7 +4475,13 @@ impl NativeGraph {
         format: crate::wal_format::WalFormat,
         key: crate::encryption::Key,
     ) -> Result<Self> {
-        Self::open_log(path.as_ref(), format, false, Some(Arc::new(key)))
+        Self::open_log(
+            path.as_ref(),
+            format,
+            false,
+            Some(Arc::new(key)),
+            Storage::Memory,
+        )
     }
 
     /// Rewrite the store at `path` under another key: `from` is the key it
@@ -4355,7 +4521,7 @@ impl NativeGraph {
         to: Option<crate::encryption::Key>,
     ) -> Result<()> {
         let path = path.as_ref();
-        let mut g = Self::open_log(path, format, false, from.map(Arc::new))?;
+        let mut g = Self::open_log(path, format, false, from.map(Arc::new), Storage::Memory)?;
         let to: Option<Arc<crate::wal_format::SealKey>> = to.map(Arc::new);
         g.seal_key = to.clone();
         if let Some(log) = g
@@ -4391,6 +4557,7 @@ impl NativeGraph {
             crate::wal_format::WalFormat::Json,
             true,
             Some(Arc::new(key)),
+            Storage::Memory,
         )
     }
 
@@ -4423,6 +4590,7 @@ impl NativeGraph {
             crate::wal_format::WalFormat::Json,
             true,
             None,
+            Storage::Memory,
         )
     }
 
@@ -4432,6 +4600,7 @@ impl NativeGraph {
         format: crate::wal_format::WalFormat,
         read_only: bool,
         seal_key: Option<Arc<crate::wal_format::SealKey>>,
+        storage: Storage,
     ) -> Result<Self> {
         use crate::wal_format::Replayed;
         use std::io::Write;
@@ -4458,15 +4627,40 @@ impl NativeGraph {
         let [origin_path, stamps_path, tombstones_path, sequences_path] =
             adopt_engine_sidecars(path, read_only)?;
         let mut inner = Inner::default();
+        if let Storage::Disk(cache) = &storage {
+            inner.disk = Some(Arc::clone(&cache.0));
+        }
         // Replay the log record by record, a chunk at a time, so opening a
-        // store never holds the whole log in memory.
+        // store never holds the whole log in memory. On disk, each record
+        // read keeps only where it is in the log, not its values.
+        let mut batched = false;
         let replayed = if read_only || path.exists() {
+            let mut log_file: Option<Arc<LogFile>> = None;
+            let batched = &mut batched;
             crate::wal_format::replay(
                 std::fs::File::open(path)?,
                 crate::wal_format::REPLAY_CHUNK,
                 path,
                 seal_key.as_deref(),
-                |op| inner.apply_wal_op(op),
+                |op, at| {
+                    let target = match &op {
+                        WalOp::UpsertNode(n) => Some(StampTarget::Node(n.id)),
+                        WalOp::UpsertEdge(e) => Some(StampTarget::Edge(e.id)),
+                        _ => None,
+                    };
+                    inner.apply_wal_op(op);
+                    let (Some(target), Some(disk)) = (target, &inner.disk) else {
+                        return;
+                    };
+                    if log_file.is_none() {
+                        // Unreadable: the record stays in memory whole.
+                        log_file = LogFile::open(path, at.format, seal_key.clone(), disk).ok();
+                    }
+                    if let Some(file) = &log_file {
+                        inner.spill(target, Loc::new(file, at.offset, at.len, at.index));
+                        *batched |= at.index > 0;
+                    }
+                },
             )?
         } else {
             Replayed::Empty
@@ -4595,6 +4789,8 @@ impl NativeGraph {
             conflicts: ConflictCounters::default(),
             isolation: std::sync::atomic::AtomicU8::new(0),
             max_tx_writes: std::sync::atomic::AtomicUsize::new(0),
+            storage,
+            batched_on_disk: batched && !read_only,
         })
     }
 
@@ -4635,23 +4831,39 @@ impl NativeGraph {
             return Ok(CompactWalStats::default());
         };
         // Hold the write lock so no mutation appends to the log mid-compaction.
-        let inner = self.write_unless_read_only()?;
+        let mut inner = self.write_unless_read_only()?;
         let mut sink = wal.lock().unwrap_or_else(|e| e.into_inner());
         let bytes_before = std::fs::metadata(&sink.path).ok().map(|m| m.len());
 
         let tmp = sink.path.with_extension("wal.tmp");
         let target = self.wal_target;
+        // On disk, where each record lands in the new log: the records then
+        // keep only that, not their values.
+        let on_disk = inner.disk.is_some();
+        let mut landed: Vec<(StampTarget, u64, u64)> = Vec::new();
         {
             let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
             let key = self.seal_key.as_deref();
-            f.write_all(&crate::wal_format::log_header(target, key)?)?;
+            let header = crate::wal_format::log_header(target, key)?;
+            f.write_all(&header)?;
+            let mut pos = header.len() as u64;
             // One record at a time: the snapshot is never held in full.
             inner.for_each_wal_op(|op| {
-                f.write_all(&crate::wal_format::encode_record_with(
-                    target,
-                    key,
-                    std::slice::from_ref(&op),
-                )?)?;
+                let record =
+                    crate::wal_format::encode_record_with(target, key, std::slice::from_ref(&op))?;
+                f.write_all(&record)?;
+                if on_disk {
+                    match &op {
+                        WalOp::UpsertNode(n) => {
+                            landed.push((StampTarget::Node(n.id), pos, record.len() as u64));
+                        }
+                        WalOp::UpsertEdge(e) => {
+                            landed.push((StampTarget::Edge(e.id), pos, record.len() as u64));
+                        }
+                        _ => {}
+                    }
+                }
+                pos += record.len() as u64;
                 Ok(())
             })?;
             f.into_inner()
@@ -4659,6 +4871,20 @@ impl NativeGraph {
                 .sync_all()?;
         }
         std::fs::rename(&tmp, &sink.path)?;
+        if on_disk {
+            // Unreadable: the records stay as they are, in memory or in the
+            // old log, which stays open while they point into it.
+            let opened = match &inner.disk {
+                Some(disk) => LogFile::open(&sink.path, target, self.seal_key.clone(), disk).ok(),
+                None => None,
+            };
+            if let Some(file) = opened {
+                let state = Arc::make_mut(&mut inner);
+                for (rec, offset, len) in landed {
+                    state.spill(rec, Loc::new(&file, offset, len, 0));
+                }
+            }
+        }
         sink.file = std::fs::OpenOptions::new().append(true).open(&sink.path)?;
         // From here on the log is in the target format.
         sink.format = target;
@@ -6036,7 +6262,7 @@ mod kind_index_tests {
 
     fn ground_truth(inner: &Inner) -> HashMap<String, BTreeSet<u64>> {
         let mut truth: HashMap<String, BTreeSet<u64>> = HashMap::new();
-        for node in inner.nodes.values() {
+        for node in inner.node_arcs() {
             truth.entry(node.kind.clone()).or_default().insert(node.id);
         }
         truth

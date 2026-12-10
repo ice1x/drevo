@@ -1,0 +1,544 @@
+//! Keeping record values on disk: [`Storage::Disk`] and its [`ValueCache`].
+
+use std::sync::Arc;
+
+/// Where a durable [`NativeGraph`](crate::native::NativeGraph) keeps the
+/// values of its records: properties, titles and bodies.
+///
+/// ```
+/// use drevo_core::native::{Storage, ValueCache};
+///
+/// assert_eq!(Storage::default(), Storage::Memory);
+/// // One cache of 64 MB, shared by every graph opened with it.
+/// let cache = ValueCache::new(64 << 20);
+/// let small_host = Storage::Disk(cache.clone());
+/// assert_eq!(small_host, Storage::Disk(cache));
+/// assert_ne!(small_host, Storage::Memory);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Storage {
+    /// Every record is held in memory whole. Reads never touch the disk.
+    #[default]
+    Memory,
+    /// A record keeps in memory its id, kind and links; its values stay in
+    /// the write-ahead log and are read back through the cache. Values
+    /// written since the last compaction stay in memory until the next one.
+    Disk(ValueCache),
+}
+
+/// A cache of record values read back from disk, within a byte budget,
+/// least recently used out first. Cloning it shares it: graphs opened with
+/// the same cache share one budget.
+#[derive(Clone)]
+pub struct ValueCache(pub(crate) Arc<DiskValues>);
+
+impl ValueCache {
+    /// A cache that holds at most `capacity_bytes` of records, by estimate.
+    #[must_use]
+    pub fn new(capacity_bytes: usize) -> Self {
+        ValueCache(Arc::new(DiskValues::new(capacity_bytes)))
+    }
+
+    /// What the cache holds and how often it served a read.
+    #[must_use]
+    pub fn stats(&self) -> ValueCacheStats {
+        self.0.stats()
+    }
+}
+
+impl PartialEq for ValueCache {
+    /// The same cache, not an equal one.
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ValueCache {}
+
+impl std::fmt::Debug for ValueCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("ValueCache").field(&self.0.stats()).finish()
+    }
+}
+
+/// What a [`ValueCache`] holds and how often it served a read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ValueCacheStats {
+    /// The configured budget in bytes.
+    pub capacity: usize,
+    /// The bytes the cached records take, by estimate.
+    pub bytes: usize,
+    /// The records in the cache.
+    pub entries: usize,
+    /// Reads served from the cache.
+    pub hits: u64,
+    /// Reads that went to disk.
+    pub misses: u64,
+    /// Reads that failed (the bytes on disk could not be read or decoded).
+    pub read_errors: u64,
+}
+
+pub(crate) use on_disk::*;
+
+mod on_disk {
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::Value;
+
+    use super::ValueCacheStats;
+    use crate::model::{Edge, Node};
+    use crate::native::WalOp;
+    use crate::wal_format::{SealKey, WalFormat};
+
+    /// Numbers the log files of every graph, so cache keys never collide.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // no file system there
+    static NEXT_FILE: AtomicU64 = AtomicU64::new(1);
+
+    /// A log file that records point into: a read handle on it, kept open
+    /// while any record refers to it. A compaction renames a new log over
+    /// the path; the old file stays readable through this handle until the
+    /// last record that points into it is gone.
+    pub(crate) struct LogFile {
+        id: u64,
+        file: std::fs::File,
+        format: WalFormat,
+        key: Option<Arc<SealKey>>,
+        /// The cache its records are read through: once no record points
+        /// into this file any more, its records leave the cache.
+        cache: std::sync::Weak<DiskValues>,
+    }
+
+    impl LogFile {
+        /// Open `path` for reading records of `format`, sealed with `key`,
+        /// through `cache`.
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // no file system there
+        pub(crate) fn open(
+            path: &std::path::Path,
+            format: WalFormat,
+            key: Option<Arc<SealKey>>,
+            cache: &Arc<DiskValues>,
+        ) -> std::io::Result<Arc<Self>> {
+            Ok(Arc::new(LogFile {
+                id: NEXT_FILE.fetch_add(1, Ordering::Relaxed),
+                file: std::fs::File::open(path)?,
+                format,
+                key,
+                cache: Arc::downgrade(cache),
+            }))
+        }
+
+        fn read(&self, offset: u64, len: u32) -> std::io::Result<Vec<u8>> {
+            let mut buf = vec![0u8; len as usize];
+            read_exact_at(&self.file, &mut buf, offset)?;
+            Ok(buf)
+        }
+
+        /// Every op of the record at `at`.
+        fn ops(&self, at: &Loc) -> Option<Vec<WalOp>> {
+            let bytes = self.read(at.offset, at.len).ok()?;
+            crate::wal_format::decode_record_with(self.format, self.key.as_deref(), &bytes).ok()
+        }
+
+        /// The op at `index` of the record at `at`.
+        fn op(&self, at: &Loc) -> Option<WalOp> {
+            let mut ops = self.ops(at)?;
+            let i = at.index as usize;
+            (i < ops.len()).then(|| ops.swap_remove(i))
+        }
+    }
+
+    impl Drop for LogFile {
+        fn drop(&mut self) {
+            if let Some(cache) = self.cache.upgrade() {
+                cache.forget_file(self.id);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn read_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn read_exact_at(_file: &std::fs::File, _buf: &mut [u8], _offset: u64) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "records on disk are not read on this platform",
+        ))
+    }
+
+    #[cfg(windows)]
+    fn read_exact_at(
+        file: &std::fs::File,
+        mut buf: &mut [u8],
+        mut offset: u64,
+    ) -> std::io::Result<()> {
+        while !buf.is_empty() {
+            match std::os::windows::fs::FileExt::seek_read(file, buf, offset) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "the record ends past the end of the log",
+                    ))
+                }
+                Ok(n) => {
+                    buf = &mut buf[n..];
+                    offset += n as u64;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Where a record's values are: the op at `index` of the log record of
+    /// `len` bytes at `offset` in `file`.
+    #[derive(Clone)]
+    pub(crate) struct Loc {
+        pub(crate) file: Arc<LogFile>,
+        pub(crate) offset: u64,
+        pub(crate) len: u32,
+        pub(crate) index: u32,
+    }
+
+    impl Loc {
+        /// The op at `index` of the record of `len` bytes at `offset`.
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // no file system there
+        pub(crate) fn new(file: &Arc<LogFile>, offset: u64, len: u64, index: usize) -> Self {
+            Loc {
+                file: Arc::clone(file),
+                offset,
+                len: u32::try_from(len).unwrap_or(u32::MAX),
+                index: u32::try_from(index).unwrap_or(u32::MAX),
+            }
+        }
+
+        fn key(&self) -> (u64, u64, u32) {
+            (self.file.id, self.offset, self.index)
+        }
+    }
+
+    /// A record kind whose values can live on disk.
+    pub(crate) trait Stored: Sized {
+        /// What stays in memory next to the location: what the graph needs
+        /// without reading the record (an edge's endpoints).
+        type Pin: Copy;
+        fn pin(&self) -> Self::Pin;
+        fn from_op(op: WalOp) -> Option<Self>;
+        fn from_cached(c: &Cached) -> Option<Arc<Self>>;
+        fn heap_bytes(&self) -> usize;
+    }
+
+    impl Stored for Node {
+        type Pin = ();
+        fn pin(&self) {}
+        fn from_op(op: WalOp) -> Option<Self> {
+            match op {
+                WalOp::UpsertNode(n) => Some(n),
+                _ => None,
+            }
+        }
+        fn from_cached(c: &Cached) -> Option<Arc<Self>> {
+            match c {
+                Cached::Node(n) => Some(Arc::clone(n)),
+                Cached::Edge(_) => None,
+            }
+        }
+        fn heap_bytes(&self) -> usize {
+            std::mem::size_of::<Node>()
+                + self.kind.capacity()
+                + self.title.capacity()
+                + self.body.capacity()
+                + self.body_html.capacity()
+                + properties_bytes(&self.properties)
+        }
+    }
+
+    impl Stored for Edge {
+        type Pin = (u64, u64);
+        fn pin(&self) -> (u64, u64) {
+            (self.from_id, self.to_id)
+        }
+        fn from_op(op: WalOp) -> Option<Self> {
+            match op {
+                WalOp::UpsertEdge(e) => Some(e),
+                _ => None,
+            }
+        }
+        fn from_cached(c: &Cached) -> Option<Arc<Self>> {
+            match c {
+                Cached::Edge(e) => Some(Arc::clone(e)),
+                Cached::Node(_) => None,
+            }
+        }
+        fn heap_bytes(&self) -> usize {
+            std::mem::size_of::<Edge>() + self.kind.capacity() + properties_bytes(&self.properties)
+        }
+    }
+
+    fn properties_bytes(p: &crate::model::Properties) -> usize {
+        p.iter()
+            .map(|(k, v)| k.len() + value_bytes(v) + 16)
+            .sum::<usize>()
+            + 32
+    }
+
+    fn value_bytes(v: &Value) -> usize {
+        std::mem::size_of::<Value>()
+            + match v {
+                Value::String(s) => s.capacity(),
+                Value::Array(a) => {
+                    a.iter().map(value_bytes).sum::<usize>()
+                        + (a.capacity() - a.len()) * std::mem::size_of::<Value>()
+                }
+                Value::Object(m) => m
+                    .iter()
+                    .map(|(k, v)| k.capacity() + value_bytes(v) + 32)
+                    .sum(),
+                _ => 0,
+            }
+    }
+
+    /// A record in the graph: whole in memory, or its location on disk.
+    pub(crate) enum Rec<T: Stored> {
+        Mem(Arc<T>),
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // no file system there
+        Disk(Loc, T::Pin),
+    }
+
+    impl<T: Stored> Clone for Rec<T> {
+        fn clone(&self) -> Self {
+            match self {
+                Rec::Mem(a) => Rec::Mem(Arc::clone(a)),
+                Rec::Disk(loc, pin) => Rec::Disk(loc.clone(), *pin),
+            }
+        }
+    }
+
+    impl<T: Stored> Rec<T> {
+        /// What stays in memory for the record, without reading it.
+        pub(crate) fn pin(&self) -> T::Pin {
+            match self {
+                Rec::Mem(a) => a.pin(),
+                Rec::Disk(_, pin) => *pin,
+            }
+        }
+    }
+
+    /// The last log record a pass over every record decoded
+    /// ([`DiskValues::read`]).
+    #[derive(Default)]
+    pub(crate) struct ReadMemo {
+        key: Option<(u64, u64)>,
+        ops: Vec<Option<WalOp>>,
+    }
+
+    /// A cached record.
+    pub(crate) enum Cached {
+        Node(Arc<Node>),
+        Edge(Arc<Edge>),
+    }
+
+    impl Cached {
+        fn from_op(op: WalOp) -> Option<Self> {
+            match op {
+                WalOp::UpsertNode(n) => Some(Cached::Node(Arc::new(n))),
+                WalOp::UpsertEdge(e) => Some(Cached::Edge(Arc::new(e))),
+                _ => None,
+            }
+        }
+
+        fn heap_bytes(&self) -> usize {
+            match self {
+                Cached::Node(n) => n.heap_bytes(),
+                Cached::Edge(e) => e.heap_bytes(),
+            }
+        }
+    }
+
+    struct Entry {
+        value: Cached,
+        bytes: usize,
+        tick: u64,
+    }
+
+    /// What the cache spends to keep one record, next to the record: its
+    /// slot in the lookup table and in the recency order, and the `Arc`.
+    const ENTRY_OVERHEAD: usize = 128;
+
+    #[derive(Default)]
+    struct Lru {
+        entries: HashMap<(u64, u64, u32), Entry>,
+        order: BTreeMap<u64, (u64, u64, u32)>,
+        bytes: usize,
+        tick: u64,
+    }
+
+    /// The records of a [`super::Storage::Disk`] graph read back from disk,
+    /// least recently used first out, within a byte budget.
+    pub(crate) struct DiskValues {
+        capacity: usize,
+        lru: Mutex<Lru>,
+        hits: AtomicU64,
+        misses: AtomicU64,
+        read_errors: AtomicU64,
+    }
+
+    impl DiskValues {
+        pub(crate) fn new(capacity: usize) -> Self {
+            DiskValues {
+                capacity,
+                lru: Mutex::new(Lru::default()),
+                hits: AtomicU64::new(0),
+                misses: AtomicU64::new(0),
+                read_errors: AtomicU64::new(0),
+            }
+        }
+
+        /// The record at `loc`, from the cache or from disk. `None` only
+        /// when the bytes cannot be read or decoded (counted).
+        ///
+        /// A log record written by one commit holds many records; reading
+        /// one decodes them all, so they all go into the cache (as the
+        /// budget allows): the next read of a neighbour is a hit.
+        pub(crate) fn get<T: Stored>(&self, loc: &Loc) -> Option<Arc<T>> {
+            let key = loc.key();
+            {
+                let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+                lru.tick += 1;
+                let tick = lru.tick;
+                if let Some(entry) = lru.entries.get_mut(&key) {
+                    let found = T::from_cached(&entry.value);
+                    let old = std::mem::replace(&mut entry.tick, tick);
+                    lru.order.remove(&old);
+                    lru.order.insert(tick, key);
+                    if found.is_some() {
+                        self.hits.fetch_add(1, Ordering::Relaxed);
+                        return found;
+                    }
+                }
+            }
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            let Some(ops) = loc.file.ops(loc) else {
+                self.read_errors.fetch_add(1, Ordering::Relaxed);
+                return None;
+            };
+            let wanted = loc.index as usize;
+            let mut found = None;
+            let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+            // The wanted record last, so it is the most recently used.
+            let mut records: Vec<(usize, Cached)> = ops
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, op)| Cached::from_op(op).map(|c| (i, c)))
+                .collect();
+            if let Some(at) = records.iter().position(|(i, _)| *i == wanted) {
+                let last = records.len() - 1;
+                records.swap(at, last);
+            }
+            for (i, record) in records {
+                if i == wanted {
+                    found = T::from_cached(&record);
+                }
+                let bytes = record.heap_bytes() + ENTRY_OVERHEAD;
+                if bytes > self.capacity {
+                    continue;
+                }
+                lru.tick += 1;
+                let tick = lru.tick;
+                let k = (key.0, key.1, i as u32);
+                if let Some(old) = lru.entries.insert(
+                    k,
+                    Entry {
+                        value: record,
+                        bytes,
+                        tick,
+                    },
+                ) {
+                    lru.order.remove(&old.tick);
+                    lru.bytes -= old.bytes;
+                }
+                lru.order.insert(tick, k);
+                lru.bytes += bytes;
+                while lru.bytes > self.capacity {
+                    let Some((_, oldest)) = lru.order.pop_first() else {
+                        break;
+                    };
+                    if let Some(gone) = lru.entries.remove(&oldest) {
+                        lru.bytes -= gone.bytes;
+                    }
+                }
+            }
+            crate::map_room::shrink_if_sparse(&mut lru.entries);
+            drop(lru);
+            if found.is_none() {
+                self.read_errors.fetch_add(1, Ordering::Relaxed);
+            }
+            found
+        }
+
+        /// The record at `loc` read from disk, not cached: for a pass over
+        /// every record (a compaction) that would only push out what readers
+        /// use. `memo` keeps the last log record decoded, so a pass in id
+        /// order decodes a log record that holds many entities once.
+        pub(crate) fn read<T: Stored>(&self, loc: &Loc, memo: &mut ReadMemo) -> Option<T> {
+            let key = (loc.file.id, loc.offset);
+            if memo.key != Some(key) {
+                memo.ops = loc.file.ops(loc)?.into_iter().map(Some).collect();
+                memo.key = Some(key);
+            }
+            let op = match memo.ops.get_mut(loc.index as usize) {
+                Some(slot) => slot.take(),
+                None => None,
+            };
+            // Asked for twice: decode again.
+            let op = match op {
+                Some(op) => Some(op),
+                None => loc.file.op(loc),
+            };
+            op.and_then(T::from_op)
+        }
+
+        /// Drop every record read from log file `file`: nothing points
+        /// into it any more.
+        fn forget_file(&self, file: u64) {
+            let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+            let Lru {
+                entries,
+                order,
+                bytes,
+                ..
+            } = &mut *lru;
+            entries.retain(|key, entry| {
+                let keep = key.0 != file;
+                if !keep {
+                    order.remove(&entry.tick);
+                    *bytes -= entry.bytes;
+                }
+                keep
+            });
+            crate::map_room::shrink_if_sparse(entries);
+        }
+
+        /// Count a read that failed.
+        pub(crate) fn note_read_error(&self) {
+            self.read_errors.fetch_add(1, Ordering::Relaxed);
+        }
+
+        pub(crate) fn stats(&self) -> ValueCacheStats {
+            let lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+            ValueCacheStats {
+                capacity: self.capacity,
+                bytes: lru.bytes,
+                entries: lru.entries.len(),
+                hits: self.hits.load(Ordering::Relaxed),
+                misses: self.misses.load(Ordering::Relaxed),
+                read_errors: self.read_errors.load(Ordering::Relaxed),
+            }
+        }
+    }
+}

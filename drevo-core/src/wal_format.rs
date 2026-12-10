@@ -647,8 +647,24 @@ pub(crate) enum Replayed {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const REPLAY_CHUNK: usize = 4 << 20;
 
+/// Where an op was read from in a log: the record's first byte, its length,
+/// the op's position among the record's ops, and the log's format.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OpAt {
+    /// Byte offset of the record in the log.
+    pub(crate) offset: u64,
+    /// The record's length in bytes.
+    pub(crate) len: u64,
+    /// The op's index among the record's ops.
+    pub(crate) index: usize,
+    /// The log's format.
+    pub(crate) format: WalFormat,
+}
+
 /// Read a log from `reader` record by record, `chunk` bytes at a time, and
-/// hand every op of every valid record to `apply`, in order. Memory stays
+/// hand every op of every valid record to `apply`, in order, with where it
+/// was read from. Memory stays
 /// at about one chunk plus the largest record, whatever the size of the log.
 ///
 /// The recovery rule is that of reading the whole log at once: an incomplete
@@ -664,7 +680,7 @@ pub(crate) fn replay<R: std::io::Read>(
     chunk: usize,
     path: &std::path::Path,
     key: Option<&SealKey>,
-    mut apply: impl FnMut(WalOp),
+    mut apply: impl FnMut(WalOp, OpAt),
 ) -> Result<Replayed> {
     let chunk = chunk.max(1);
     let mut buf: Vec<u8> = Vec::new();
@@ -776,8 +792,18 @@ pub(crate) fn replay<R: std::io::Read>(
         }
         match read_any(format, seal, &buf, pos) {
             Record::Ops { ops, next } => {
-                for op in ops {
-                    apply(op);
+                let offset = base + pos as u64;
+                let len = (next - pos) as u64;
+                for (index, op) in ops.into_iter().enumerate() {
+                    apply(
+                        op,
+                        OpAt {
+                            offset,
+                            len,
+                            index,
+                            format,
+                        },
+                    );
                 }
                 valid_end = base + next as u64;
                 pos = next;
@@ -1403,6 +1429,45 @@ mod tests {
         bytes
     }
 
+    #[test]
+    fn replay_tells_where_each_op_was_read_from() {
+        let one = WalFormat::Json
+            .encode_record(&[WalOp::DeleteNode(1)])
+            .unwrap();
+        let two = WalFormat::Json
+            .encode_record(&[WalOp::DeleteNode(2), WalOp::DeleteEdge(3)])
+            .unwrap();
+        let mut bytes = WalFormat::Json.header();
+        let first = bytes.len() as u64;
+        bytes.extend_from_slice(&one);
+        let second = bytes.len() as u64;
+        bytes.extend_from_slice(&two);
+        // A small chunk, so records straddle the reads.
+        let mut seen = Vec::new();
+        replay(
+            std::io::Cursor::new(&bytes),
+            5,
+            std::path::Path::new("test.wal"),
+            None,
+            |op, at| seen.push((op, at.offset, at.len, at.index)),
+        )
+        .unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                (WalOp::DeleteNode(1), first, one.len() as u64, 0),
+                (WalOp::DeleteNode(2), second, two.len() as u64, 0),
+                (WalOp::DeleteEdge(3), second, two.len() as u64, 1),
+            ]
+        );
+        // The bytes at a location decode to the record's ops.
+        let at = second as usize;
+        assert_eq!(
+            decode_record_with(WalFormat::Json, None, &bytes[at..at + two.len()]).unwrap(),
+            vec![WalOp::DeleteNode(2), WalOp::DeleteEdge(3)]
+        );
+    }
+
     fn replay_all(bytes: &[u8], chunk: usize) -> Result<(Replayed, Vec<WalOp>)> {
         let mut ops = Vec::new();
         let r = replay(
@@ -1410,7 +1475,7 @@ mod tests {
             chunk,
             std::path::Path::new("test.wal"),
             None,
-            |o| ops.push(o),
+            |o, _| ops.push(o),
         )?;
         Ok((r, ops))
     }
@@ -1723,7 +1788,7 @@ mod tests {
                 chunk,
                 std::path::Path::new("test.wal"),
                 k,
-                |o| ops.push(o),
+                |o, _| ops.push(o),
             )?;
             Ok((r, ops))
         }

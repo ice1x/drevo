@@ -96,6 +96,26 @@ const DEFAULT_DATA_DIR: &str = "/data";
 /// binary can emit an explicit warning.
 const PRIVILEGED_PORT_CEILING: u16 = 1024;
 
+/// Where databases keep the values of their records (`DREVO_STORAGE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StorageConfig {
+    /// Every record whole in memory (`DREVO_STORAGE=memory`, the default).
+    #[default]
+    Memory,
+    /// Values in the write-ahead log, read back through one cache of
+    /// `cache_mb` megabytes shared by every database (`DREVO_STORAGE=disk`,
+    /// `DREVO_VALUE_CACHE_MB`).
+    Disk {
+        /// The cache budget in megabytes.
+        cache_mb: u64,
+    },
+}
+
+impl StorageConfig {
+    /// The cache budget when `DREVO_VALUE_CACHE_MB` is not set.
+    pub const DEFAULT_CACHE_MB: u64 = 64;
+}
+
 /// Server-binary configuration parsed from environment variables.
 ///
 /// Construct with [`Config::from_env`]; consume via [`run`].
@@ -197,6 +217,9 @@ pub struct Config {
     /// Write-ahead-log encoding from `DREVO_WAL_FORMAT` (issue #582; default
     /// `json`). Applied to every store at open, by compaction.
     pub wal_format: crate::wal_format::WalFormat,
+    /// Where databases keep the values of their records, from
+    /// `DREVO_STORAGE` and `DREVO_VALUE_CACHE_MB` (default: in memory).
+    pub storage: StorageConfig,
     /// Port of the gRPC API from `DREVO_GRPC_PORT` (issue #583); `None`
     /// (unset) serves no gRPC. Needs a build with the `grpc` feature.
     pub grpc_port: Option<u16>,
@@ -483,6 +506,18 @@ pub enum ConfigError {
         "invalid DREVO_WAL_FORMAT: {0}; rebuild with the matching `format-*` feature if needed"
     )]
     InvalidWalFormat(#[from] crate::wal_format::WalFormatError),
+    /// `DREVO_STORAGE` is neither `memory` nor `disk`.
+    #[error("invalid DREVO_STORAGE `{value}`: expected memory or disk")]
+    InvalidStorage {
+        /// The value as given.
+        value: String,
+    },
+    /// `DREVO_VALUE_CACHE_MB` is not a positive number of megabytes.
+    #[error("invalid DREVO_VALUE_CACHE_MB `{value}`: expected a positive number of megabytes")]
+    InvalidValueCache {
+        /// The value as given.
+        value: String,
+    },
     /// Only one of `DREVO_TLS_CERT` / `DREVO_TLS_KEY` was set, or the build
     /// has no TLS.
     #[error("invalid audit settings: {reason}")]
@@ -739,6 +774,23 @@ impl Config {
             Some(raw) => raw.parse()?,
         };
 
+        let storage = match getter("DREVO_STORAGE") {
+            None => StorageConfig::Memory,
+            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "memory" => StorageConfig::Memory,
+                "disk" => StorageConfig::Disk {
+                    cache_mb: match getter("DREVO_VALUE_CACHE_MB") {
+                        None => StorageConfig::DEFAULT_CACHE_MB,
+                        Some(raw) => match raw.trim().parse::<u64>() {
+                            Ok(mb) if mb > 0 => mb,
+                            _ => return Err(ConfigError::InvalidValueCache { value: raw }),
+                        },
+                    },
+                },
+                _ => return Err(ConfigError::InvalidStorage { value: raw }),
+            },
+        };
+
         let grpc_port = match getter("DREVO_GRPC_PORT") {
             None => None,
             Some(raw) => {
@@ -897,6 +949,7 @@ impl Config {
             prepared_tx_timeout,
             http_formats,
             wal_format,
+            storage,
             grpc_port,
             flight_port,
             bolt_port,
@@ -1598,6 +1651,18 @@ async fn serve(
     // the configured log format; compaction on open converts older logs.
     crate::native_service::NativeService::set_default_wal_format(cfg.wal_format);
     tracing::info!(wal_format = cfg.wal_format.name(), "write-ahead log format");
+    // Every store opened from here on keeps its values where configured;
+    // on disk, all of them share one cache.
+    match cfg.storage {
+        StorageConfig::Memory => tracing::info!(storage = "memory", "record values"),
+        StorageConfig::Disk { cache_mb } => {
+            tracing::info!(storage = "disk", value_cache_mb = cache_mb, "record values");
+            let bytes = usize::try_from(cache_mb.saturating_mul(1 << 20)).unwrap_or(usize::MAX);
+            crate::native_service::NativeService::set_default_storage(
+                drevo_core::native::Storage::Disk(drevo_core::native::ValueCache::new(bytes)),
+            );
+        }
+    }
     // Every store opened from here on is encrypted with the configured key.
     #[cfg(feature = "encryption")]
     {
