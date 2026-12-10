@@ -557,6 +557,15 @@ history and the in-repo issue tracker; format loosely follows
   began, and none when no transaction is open; `DREVO_TX_CONFLICT_HISTORY`
   is the most it keeps.
 
+- **Indexes give their room back when records are deleted** (issue #932).
+  The full-text indexes on nodes and relationships, the property, label and
+  path indexes and the executor's value cache kept the room of the most
+  records they ever held: a map keeps its capacity when entries are removed,
+  and an index rebuilt after a large batch was cleared rather than replaced.
+  Deleting the #927 timetable graph left about 6 MB of empty index room
+  behind. A map now shrinks once fewer than a quarter of its room is used,
+  and a rebuild starts from fresh maps.
+
 - **Deleting a node drops its relationships from the full-text index on
   relationships** (issue #934). A node delete removed the node's
   relationships, but the change feed only said that the node was gone, so
