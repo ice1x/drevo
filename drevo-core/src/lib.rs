@@ -73,6 +73,7 @@ pub mod conflict;
 pub mod csr;
 pub mod delta;
 mod dense_map;
+mod disk_values;
 pub mod dump;
 #[cfg(feature = "encryption")]
 pub mod encryption;
