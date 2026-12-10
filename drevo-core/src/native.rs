@@ -63,7 +63,9 @@ use crate::hlc::HlcClock;
 use crate::lww::{OriginId, Stamp};
 use crate::model::{now_ms, Direction, Edge, EdgePatch, NewEdge, NewNode, Node, NodePatch};
 
-use crate::disk_values::{DiskValues, Loc, LogFile, ReadMemo, Rec, Stored};
+use crate::disk_values::{DiskValues, ReadMemo, Rec, Stored};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::disk_values::{Loc, LogFile};
 pub use crate::disk_values::{Storage, ValueCache, ValueCacheStats};
 
 /// A denormalized adjacency entry: the incident edge, the node at its other
@@ -1646,6 +1648,7 @@ pub struct NativeGraph {
     /// Where the values of records are kept.
     storage: Storage,
     /// Opened on disk from a log whose records hold more than one entity.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // no file system there
     batched_on_disk: bool,
 }
 

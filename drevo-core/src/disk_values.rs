@@ -93,6 +93,7 @@ mod on_disk {
     use crate::wal_format::{SealKey, WalFormat};
 
     /// Numbers the log files of every graph, so cache keys never collide.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // no file system there
     static NEXT_FILE: AtomicU64 = AtomicU64::new(1);
 
     /// A log file that records point into: a read handle on it, kept open
@@ -112,6 +113,7 @@ mod on_disk {
     impl LogFile {
         /// Open `path` for reading records of `format`, sealed with `key`,
         /// through `cache`.
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // no file system there
         pub(crate) fn open(
             path: &std::path::Path,
             format: WalFormat,
@@ -205,6 +207,7 @@ mod on_disk {
 
     impl Loc {
         /// The op at `index` of the record of `len` bytes at `offset`.
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // no file system there
         pub(crate) fn new(file: &Arc<LogFile>, offset: u64, len: u64, index: usize) -> Self {
             Loc {
                 file: Arc::clone(file),
@@ -303,6 +306,7 @@ mod on_disk {
     /// A record in the graph: whole in memory, or its location on disk.
     pub(crate) enum Rec<T: Stored> {
         Mem(Arc<T>),
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // no file system there
         Disk(Loc, T::Pin),
     }
 
