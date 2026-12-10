@@ -42,6 +42,8 @@
 
 use std::collections::HashMap;
 
+use crate::map_room::shrink_if_sparse;
+
 use crate::bm25::bm25_idf;
 use crate::engine::GraphEngine;
 use crate::model::{Edge, Node, Properties};
@@ -345,9 +347,10 @@ impl NativeFtsIndex {
 
     /// Discard everything and re-index every node in `graph`.
     fn rebuild_from(&mut self, graph: &NativeGraph) {
-        self.postings.clear();
-        self.docs.clear();
-        self.doc_len.clear();
+        // Fresh maps, not `clear()`: a cleared map keeps its old room.
+        self.postings = HashMap::new();
+        self.docs = HashMap::new();
+        self.doc_len = HashMap::new();
         self.total_len = 0;
         if let Ok(nodes) = graph.all_nodes() {
             for node in &nodes {
@@ -403,12 +406,17 @@ impl NativeFtsIndex {
                 posting.remove(&id);
                 if posting.is_empty() {
                     self.postings.remove(trigram);
+                } else {
+                    shrink_if_sparse(posting);
                 }
             }
         }
         if let Some(dl) = self.doc_len.remove(&id) {
             self.total_len -= u64::from(dl);
         }
+        shrink_if_sparse(&mut self.docs);
+        shrink_if_sparse(&mut self.doc_len);
+        shrink_if_sparse(&mut self.postings);
     }
 }
 
@@ -545,9 +553,10 @@ impl NativeFtsRelIndex {
 
     /// Discard everything and re-index every edge in `graph`.
     fn rebuild_from(&mut self, graph: &NativeGraph) {
-        self.postings.clear();
-        self.docs.clear();
-        self.doc_len.clear();
+        // Fresh maps, not `clear()`: a cleared map keeps its old room.
+        self.postings = HashMap::new();
+        self.docs = HashMap::new();
+        self.doc_len = HashMap::new();
         self.total_len = 0;
         if let Ok(edges) = graph.all_edges() {
             for edge in &edges {
@@ -596,12 +605,17 @@ impl NativeFtsRelIndex {
                 posting.remove(&id);
                 if posting.is_empty() {
                     self.postings.remove(trigram);
+                } else {
+                    shrink_if_sparse(posting);
                 }
             }
         }
         if let Some(dl) = self.doc_len.remove(&id) {
             self.total_len -= u64::from(dl);
         }
+        shrink_if_sparse(&mut self.docs);
+        shrink_if_sparse(&mut self.doc_len);
+        shrink_if_sparse(&mut self.postings);
     }
 }
 
@@ -902,5 +916,142 @@ mod rel_tests {
         GraphEngine::delete_edge(&g, e).expect("delete");
         fts.sync(&g);
         assert!(fts.search("zebra", 10).is_empty(), "removed after delete");
+    }
+}
+
+#[cfg(test)]
+mod freed_capacity_tests {
+    //! An index whose records are deleted gives the room they took back: a
+    //! map keeps its peak capacity when entries are removed, so without this
+    //! an index stays as large as the most it ever held.
+    use super::{NativeFtsIndex, NativeFtsRelIndex};
+    use crate::engine::GraphEngine;
+    use crate::model::{NewEdge, NewNode, Properties};
+    use crate::native::NativeGraph;
+
+    const N: u64 = 4_000;
+
+    fn nodes(g: &NativeGraph) -> Vec<u64> {
+        (0..N)
+            .map(|i| {
+                g.create_node(NewNode {
+                    kind: "n".into(),
+                    title: format!("stop number {i}"),
+                    body: String::new(),
+                    body_html: String::new(),
+                    properties: Properties::default(),
+                })
+                .expect("node")
+                .id
+            })
+            .collect()
+    }
+
+    #[test]
+    fn deleting_every_node_gives_the_node_index_its_room_back() {
+        let g = NativeGraph::new();
+        let ids = nodes(&g);
+        let mut fts = NativeFtsIndex::new();
+        fts.sync(&g);
+        assert_eq!(fts.docs.len(), ids.len());
+        g.delete_nodes(&ids).expect("delete");
+        fts.sync(&g);
+        assert!(fts.docs.is_empty());
+        assert!(
+            fts.docs.capacity() < 64 && fts.doc_len.capacity() < 64,
+            "docs keep room for {} and doc_len for {} nodes",
+            fts.docs.capacity(),
+            fts.doc_len.capacity()
+        );
+    }
+
+    #[test]
+    fn deleting_every_relationship_gives_the_relationship_index_its_room_back() {
+        let g = NativeGraph::new();
+        let ids = nodes(&g);
+        let edges: Vec<u64> = ids
+            .windows(2)
+            .enumerate()
+            .map(|(i, w)| {
+                let mut props = Properties::default();
+                if i % 2 == 0 {
+                    props.insert("note", serde_json::Value::String(format!("hop {i}")));
+                }
+                g.create_edge(NewEdge {
+                    from_id: w[0],
+                    to_id: w[1],
+                    kind: "HOP".into(),
+                    weight: 1.0,
+                    properties: props,
+                })
+                .expect("edge")
+                .id
+            })
+            .collect();
+        let mut fts = NativeFtsRelIndex::new();
+        fts.sync(&g);
+        assert_eq!(fts.len(), edges.len());
+        for id in edges {
+            g.delete_edge(id).expect("delete");
+        }
+        fts.sync(&g);
+        assert!(fts.is_empty());
+        assert!(
+            fts.docs.capacity() < 64 && fts.doc_len.capacity() < 64,
+            "docs keep room for {} and doc_len for {} relationships",
+            fts.docs.capacity(),
+            fts.doc_len.capacity()
+        );
+    }
+
+    #[test]
+    fn a_rebuild_after_the_feed_moved_on_gives_the_room_back() {
+        // A batch larger than the change feed keeps makes the index rebuild
+        // from the graph instead of replaying the deletes.
+        let g = NativeGraph::new();
+        let ids = nodes(&g);
+        let edges: Vec<u64> = ids
+            .windows(2)
+            .map(|w| {
+                g.create_edge(NewEdge {
+                    from_id: w[0],
+                    to_id: w[1],
+                    kind: "HOP".into(),
+                    weight: 1.0,
+                    properties: Properties::default(),
+                })
+                .expect("edge")
+                .id
+            })
+            .collect();
+        let mut by_node = NativeFtsIndex::new();
+        let mut by_rel = NativeFtsRelIndex::new();
+        by_node.sync(&g);
+        by_rel.sync(&g);
+        assert_eq!(by_rel.len(), edges.len());
+        g.delete_nodes(&ids).expect("delete");
+        g.trim_before(g.change_head());
+        by_node.sync(&g);
+        by_rel.sync(&g);
+        assert!(by_node.docs.is_empty() && by_rel.is_empty());
+        assert!(
+            by_node.docs.capacity() < 64 && by_rel.docs.capacity() < 64,
+            "after the rebuild docs keep room for {} nodes and {} relationships",
+            by_node.docs.capacity(),
+            by_rel.docs.capacity()
+        );
+    }
+
+    #[test]
+    fn a_shrunk_index_still_finds_what_is_left() {
+        let g = NativeGraph::new();
+        let ids = nodes(&g);
+        let mut fts = NativeFtsIndex::new();
+        fts.sync(&g);
+        g.delete_nodes(&ids[..ids.len() - 3]).expect("delete");
+        fts.sync(&g);
+        assert_eq!(fts.docs.len(), 3);
+        let hits = fts.search("number 3998", 10);
+        assert_eq!(hits.first().map(|h| h.0), Some(ids[3998]));
     }
 }

@@ -557,6 +557,15 @@ history and the in-repo issue tracker; format loosely follows
   began, and none when no transaction is open; `DREVO_TX_CONFLICT_HISTORY`
   is the most it keeps.
 
+- **Indexes give their room back when records are deleted** (issue #932).
+  The full-text indexes on nodes and relationships, the property, label and
+  path indexes and the executor's value cache kept the room of the most
+  records they ever held: a map keeps its capacity when entries are removed,
+  and an index rebuilt after a large batch was cleared rather than replaced.
+  Deleting the #927 timetable graph left about 6 MB of empty index room
+  behind. A map now shrinks once fewer than a quarter of its room is used,
+  and a rebuild starts from fresh maps.
+
 - **HTTP: `POST /cypher` runs on the database its body names** (issue #896).
   A body such as `{"database": "languages", "query": "CREATE ..."}` was
   accepted and the statement ran on the default database: the field was
