@@ -272,15 +272,42 @@ impl Serialize for Properties {
 
 impl<'de> Deserialize<'de> for Properties {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        if deserializer.is_human_readable() {
-            let map = BTreeMap::<String, Value>::deserialize(deserializer)?;
-            Ok(map.into())
+        let map = if deserializer.is_human_readable() {
+            BTreeMap::<String, Value>::deserialize(deserializer)?
         } else {
             let json = Vec::<u8>::deserialize(deserializer)?;
-            let map: BTreeMap<String, Value> =
-                serde_json::from_slice(&json).map_err(serde::de::Error::custom)?;
-            Ok(map.into())
+            serde_json::from_slice(&json).map_err(serde::de::Error::custom)?
+        };
+        Ok(Self::read_back(map))
+    }
+}
+
+impl Properties {
+    /// The properties of a stored record read back: the keys are sorted and
+    /// unique already, and every vector is fitted to what it holds. A JSON
+    /// decoder grows a list as it reads it and keeps the room, so a list of
+    /// 9 numbers would keep room for 16.
+    fn read_back(map: BTreeMap<String, Value>) -> Self {
+        let entries = map
+            .into_iter()
+            .map(|(k, mut v)| {
+                fit(&mut v);
+                (intern(&k), v)
+            })
+            .collect();
+        Self { entries }
+    }
+}
+
+/// Fit every list in `v`, nested ones included, to its length.
+fn fit(v: &mut Value) {
+    match v {
+        Value::Array(items) => {
+            items.iter_mut().for_each(fit);
+            items.shrink_to_fit();
         }
+        Value::Object(map) => map.values_mut().for_each(fit),
+        _ => {}
     }
 }
 
@@ -288,6 +315,48 @@ impl<'de> Deserialize<'de> for Properties {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The unused room of every array in `v`, in elements.
+    fn array_slack(v: &Value) -> usize {
+        match v {
+            Value::Array(items) => {
+                items.capacity() - items.len() + items.iter().map(array_slack).sum::<usize>()
+            }
+            Value::Object(map) => map.values().map(array_slack).sum(),
+            _ => 0,
+        }
+    }
+
+    fn slack(p: &Properties) -> (usize, usize) {
+        let arrays = p.entries.iter().map(|(_, v)| array_slack(v)).sum();
+        (p.entries.capacity() - p.entries.len(), arrays)
+    }
+
+    const STORED: &str = r#"{"arr":[1,2,3,4,5,6,7,8,9],"dep":[1,2,3,4,5],
+        "nested":{"x":[[1,2,3,4,5],[6,7,8,9,10,11,12,13,14]]},"svc":[1],"trip":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]}"#;
+
+    #[test]
+    fn properties_read_back_take_no_more_room_than_they_hold() {
+        // A stored record read back (the log on reopen, a snapshot, a dump)
+        // must not keep the room the decoder grew while it read: a list of
+        // 9 numbers kept room for 16, at 32 bytes each.
+        let p: Properties = serde_json::from_str(STORED).unwrap();
+        assert_eq!(slack(&p), (0, 0), "(unused entries, unused array elements)");
+    }
+
+    #[test]
+    fn properties_read_back_through_bincode_take_no_more_room_than_they_hold() {
+        let p: Properties = serde_json::from_str(STORED).unwrap();
+        let bytes = bincode::serde::encode_to_vec(&p, bincode::config::standard()).unwrap();
+        let (back, _): (Properties, usize) =
+            bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+        assert_eq!(back, p);
+        assert_eq!(
+            slack(&back),
+            (0, 0),
+            "(unused entries, unused array elements)"
+        );
+    }
 
     #[test]
     fn behaves_like_a_map() {
