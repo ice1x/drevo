@@ -566,6 +566,14 @@ history and the in-repo issue tracker; format loosely follows
   behind. A map now shrinks once fewer than a quarter of its room is used,
   and a rebuild starts from fresh maps.
 
+- **Reopening a store takes no more memory than writing it** (issue #936).
+  Property values read back from the log were decoded into lists that kept
+  the room the decoder grew while reading (a list of 9 numbers kept room
+  for 16, at 32 bytes each), and the property map kept unused entries the
+  same way. The #927 timetable graph took 299 MB reopened against 256 MB
+  written; it now takes 261 MB. Lists read back, nested ones included, and
+  the property map are fitted to what they hold.
+
 - **Deleting a node drops its relationships from the full-text index on
   relationships** (issue #934). A node delete removed the node's
   relationships, but the change feed only said that the node was gone, so
