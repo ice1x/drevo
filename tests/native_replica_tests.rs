@@ -62,10 +62,18 @@ fn wal_tailer_replicates_a_durable_primary_across_handles() {
     let c = primary.create_node(nn("n", "c")).unwrap();
     primary.delete_node(b.id).unwrap();
     let ops = tailer.poll().unwrap();
-    assert_eq!(ops.len(), 2, "1 upsert + 1 delete");
+    assert_eq!(
+        ops.len(),
+        3,
+        "1 upsert + the delete of b's relationship + the delete of b"
+    );
     replica.apply_wal_ops(&ops).unwrap();
     assert!(replica.get_node(c.id).unwrap().is_some());
     assert!(replica.get_node(b.id).unwrap().is_none(), "delete shipped");
+    assert!(
+        replica.get_edge(e.id).unwrap().is_none(),
+        "its relationship too"
+    );
 
     // Nothing new → an empty poll, and the cursor holds.
     let off = tailer.offset();

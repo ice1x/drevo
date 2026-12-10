@@ -310,6 +310,24 @@ impl Inner {
         entries
     }
 
+    /// The log ops that delete node `id`: a `DeleteEdge` per relationship it
+    /// has (a self-loop once), then the `DeleteNode`. Deleting the node alone
+    /// would drop those relationships too, but the change feed has to say
+    /// so for the readers that follow it, such as the full-text index on
+    /// relationships.
+    fn delete_node_ops(&self, id: u64) -> Vec<WalOp> {
+        let mut edges: Vec<u64> = self
+            .incident_entries(id, Direction::Both)
+            .into_iter()
+            .map(|e| e.edge_id)
+            .collect();
+        edges.sort_unstable();
+        edges.dedup();
+        let mut ops: Vec<WalOp> = edges.into_iter().map(WalOp::DeleteEdge).collect();
+        ops.push(WalOp::DeleteNode(id));
+        ops
+    }
+
     // ----- read operations (shared by the engine and by GraphSnapshot) -------
 
     fn get_node(&self, id: u64) -> Option<Node> {
@@ -2917,18 +2935,21 @@ impl NativeGraph {
                 // A live entity is removed (nodes cascade to incident edges); a
                 // known-but-already-tombstoned target only bumps its stamp.
                 if let Some(id) = live {
-                    let op = if is_node {
-                        WalOp::DeleteNode(id)
-                    } else {
-                        WalOp::DeleteEdge(id)
-                    };
-                    {
+                    let ops = {
                         let mut guard = self.write_for_commit()?;
                         let inner = Arc::make_mut(&mut guard);
-                        inner.apply_wal_op(op.clone());
-                        self.note_commit(inner, ConflictSet::from_ops(std::slice::from_ref(&op)));
-                    }
-                    self.record(&[op])?;
+                        let ops = if is_node {
+                            inner.delete_node_ops(id)
+                        } else {
+                            vec![WalOp::DeleteEdge(id)]
+                        };
+                        for op in &ops {
+                            inner.apply_wal_op(op.clone());
+                        }
+                        self.note_commit(inner, ConflictSet::from_ops(&ops));
+                        ops
+                    };
+                    self.record(&ops)?;
                 }
                 t
             }
@@ -4992,8 +5013,9 @@ impl GraphEngine for NativeTxEngine<'_> {
             if slot.limited {
                 self.graph.check_tx_room(slot.ops.len())?;
             }
+            let ops = slot.working.delete_node_ops(id);
             Arc::make_mut(&mut slot.working).delete_node(id)?;
-            slot.ops.push(WalOp::DeleteNode(id));
+            slot.ops.extend(ops);
             Ok(())
         })
     }
@@ -5214,8 +5236,9 @@ impl NativeTx<'_> {
     /// absent in the transaction's view.
     pub fn delete_node(&mut self, id: u64) -> Result<()> {
         self.engine.check_tx_room(self.ops.len())?;
+        let ops = self.working.delete_node_ops(id);
         Arc::make_mut(&mut self.working).delete_node(id)?;
-        self.ops.push(WalOp::DeleteNode(id));
+        self.ops.extend(ops);
         Ok(())
     }
 
@@ -5618,13 +5641,15 @@ impl GraphEngine for NativeGraph {
         // Capture the uuid before removal so the tombstone can be remapped by a
         // peer (issue #389).
         let uuid = read(&self.inner).get_node_arc(id).map(|n| n.uuid);
-        {
+        let ops = {
             let mut guard = self.write_for_commit()?;
             let inner = Arc::make_mut(&mut guard);
+            let ops = inner.delete_node_ops(id);
             inner.delete_node(id)?;
             self.note_commit(inner, ConflictSet::deleted_node(id));
-        }
-        self.record(&[WalOp::DeleteNode(id)])?;
+            ops
+        };
+        self.record(&ops)?;
         if let Some(uuid) = uuid {
             self.stamp_tombstone(StampTarget::Node(id), uuid);
             self.checkpoint_tombstones();
@@ -5653,8 +5678,8 @@ impl GraphEngine for NativeGraph {
             let Some(uuid) = w.get_node_arc(id).map(|n| n.uuid) else {
                 continue; // already absent - skip, not an error
             };
+            ops.extend(w.delete_node_ops(id));
             w.delete_node(id)?;
-            ops.push(WalOp::DeleteNode(id));
             tombs.push((StampTarget::Node(id), uuid));
         }
         if ops.is_empty() {
@@ -5668,7 +5693,7 @@ impl GraphEngine for NativeGraph {
             self.stamp_tombstone(*target, *uuid);
         }
         self.checkpoint_tombstones();
-        Ok(ops.len())
+        Ok(tombs.len())
     }
 
     fn create_edge(&self, new_edge: NewEdge) -> Result<Edge> {
