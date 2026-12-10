@@ -83,6 +83,7 @@ mod id_set;
 pub mod labels;
 pub mod levenshtein;
 pub mod lww;
+mod map_room;
 pub mod model;
 pub mod native;
 pub mod native_fts;
