@@ -412,11 +412,21 @@ jobs:
       - name: Run server encryption tests (nextest)
         run: cargo nextest run --no-fail-fast --features encryption,auth --lib --test encryption_server_tests --test server_config_tests -E 'binary(encryption_server_tests) | binary(server_config_tests) | (kind(lib) & test(encryption))'
       - name: Free disk before doctests
-        # Incremental caches left by earlier runs of this persistent target
-        # dir are not used with CARGO_INCREMENTAL=0; drop them and log the
-        # space left.
+        # The feature steps above linked their own test executables (about
+        # 80 GB); the doctests use none of them, and with them on the runner
+        # the doctest linker ran out of disk (`ld terminated with signal 7`,
+        # #946). Free them as `Free disk after the full suite` does. Also
+        # drop incremental caches left by earlier runs of this persistent
+        # target dir: they are not used with CARGO_INCREMENTAL=0.
         run: |
+          df -h "$CARGO_TARGET_DIR"
           rm -rf "$CARGO_TARGET_DIR/debug/incremental"
+          shopt -s nullglob
+          for dir in "$CARGO_TARGET_DIR"/debug/deps "$CARGO_TARGET_DIR"/debug/build/*/*/out; do
+            [ -d "$dir" ] || continue
+            find "$dir" -maxdepth 1 -type f -perm -u+x -name '*-*' ! -name '*.*' \
+              ! -name 'build_script_*' ! -name 'build-script-*' -delete
+          done
           df -h "$CARGO_TARGET_DIR"
       - name: Run doctests
         run: cargo test --doc --all-features
