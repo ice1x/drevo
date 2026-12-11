@@ -8,6 +8,14 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Added
 
+- **Opening a database on disk reads one record at a time** (issue #927).
+  Every index built on open (labels, properties, full-text, text, path and
+  point indexes) now visits the records one at a time instead of taking
+  them all at once, so a database on disk no longer holds every value in
+  memory while it opens: on the timetable of #927 the process peaks at
+  84 MB while opening, against 354 MB in memory. In drevo-core:
+  `NativeGraph::for_each_node` and `NativeGraph::for_each_edge`.
+
 - **Full-text indexes on disk with `DREVO_STORAGE=disk`** (issue #927).
   The node and relationship full-text indexes of a database on disk keep
   their postings in a file next to the log, rebuilt on open and removed on
