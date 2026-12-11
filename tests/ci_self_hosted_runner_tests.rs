@@ -1077,6 +1077,13 @@ fn ci_yml_step_script(name: &str) -> String {
 /// `files` (path under the target dir, executable or not); the paths left.
 #[cfg(unix)]
 fn after_free_disk_step(case: &str, files: &[(&str, bool)]) -> Vec<String> {
+    after_step("Free disk after the full suite", case, files)
+}
+
+/// Run the ci.yml step `step` on a target dir holding `files` (path under
+/// the target dir, executable or not); the paths left.
+#[cfg(unix)]
+fn after_step(step: &str, case: &str, files: &[(&str, bool)]) -> Vec<String> {
     use std::os::unix::fs::PermissionsExt;
     let target =
         std::env::temp_dir().join(format!("drevo_ci_free_disk_{}_{case}", std::process::id()));
@@ -1093,7 +1100,7 @@ fn after_free_disk_step(case: &str, files: &[(&str, bool)]) -> Vec<String> {
     let out = std::process::Command::new("bash")
         .arg("-e")
         .arg("-c")
-        .arg(ci_yml_step_script("Free disk after the full suite"))
+        .arg(ci_yml_step_script(step))
         .env("CARGO_TARGET_DIR", &target)
         .output()
         .expect("bash runs");
@@ -1205,6 +1212,49 @@ fn the_free_disk_step_still_frees_test_executables_in_debug_deps() {
             "debug/deps/libdrevo-43f151343986fab3.rmeta",
             "debug/deps/libserde_derive-0123456789abcdef.so",
             "debug/deps/smoke_tests-b64e05888a4ceed6.d",
+        ]
+    );
+}
+
+/// The feature steps link their own test executables after the suite's
+/// were freed; the doctests link one more executable per example, and with
+/// those left on the runner the linker ran out of disk (`ld terminated with
+/// signal 7 [Bus error]`, 2.3 GB free of 145 GB).
+#[cfg(unix)]
+#[test]
+fn the_step_before_the_doctests_frees_the_feature_steps_test_executables() {
+    let left = after_step(
+        "Free disk before doctests",
+        "before_doctests",
+        &[
+            (
+                "debug/build/drevo/43f151343986fab3/out/drevo-43f151343986fab3",
+                true,
+            ),
+            (
+                "debug/build/drevo/b64e05888a4ceed6/out/rpc_tls_tests-b64e05888a4ceed6",
+                true,
+            ),
+            (
+                "debug/build/drevo-core/0d39511f7096b903/out/wal_formats-0d39511f7096b903",
+                true,
+            ),
+            ("debug/incremental/drevo-1x2y/s-abc/dep-graph.bin", false),
+            (
+                "debug/build/drevo/43f151343986fab3/out/libdrevo-43f151343986fab3.rlib",
+                false,
+            ),
+            (
+                "debug/build/quote/29ddd80bdc05a35a/out/build_script_build",
+                true,
+            ),
+        ],
+    );
+    assert_eq!(
+        left,
+        [
+            "debug/build/drevo/43f151343986fab3/out/libdrevo-43f151343986fab3.rlib",
+            "debug/build/quote/29ddd80bdc05a35a/out/build_script_build",
         ]
     );
 }
