@@ -68,7 +68,6 @@ use std::fmt;
 
 use serde_json::Value as JsonValue;
 
-use crate::engine::GraphEngine;
 use crate::labels::secondary_labels;
 use crate::model::Node;
 use crate::native::{NativeGraph, WalOp};
@@ -384,11 +383,7 @@ impl NativeTextIndex {
         if self.specs.is_empty() {
             return;
         }
-        if let Ok(nodes) = graph.all_nodes() {
-            for node in &nodes {
-                self.index_node(node);
-            }
-        }
+        graph.for_each_node(|node| self.index_node(node));
     }
 
     /// Replace `node`'s postings in every store.

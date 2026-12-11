@@ -808,6 +808,14 @@ On a knowledge graph of 4,696 notes and 10,943 links with long texts, the
 heap after opening goes from 258 MB to 92 MB with the full-text indexes on
 disk, 64 MB of which is the cache.
 
+Opening a database on disk builds its indexes one record at a time, so it
+does not read every value into memory at once: on the timetable above the
+process peaks at 84 MB while opening (354 MB with `memory`). A statement
+that scans every record of a label, such as `MATCH (n) WHERE n.title
+CONTAINS 'x' RETURN n`, still holds the records it reads until it answers;
+an index (full-text, text or property) answers the same question without
+reading them all.
+
 Queries answer the same in both modes. A value not in the cache costs one
 read of its record from the log, so a query that reads values of many
 records that are not cached is slower than in memory; traversal that only

@@ -64,7 +64,6 @@ use std::ops::Bound;
 
 use serde_json::Value as JsonValue;
 
-use crate::engine::GraphEngine;
 use crate::model::Node;
 use crate::native::{NativeGraph, WalOp};
 use crate::value_encoding::encode_value;
@@ -307,11 +306,7 @@ impl NativePropertyIndex {
     /// Discard everything and re-index every node in `graph`.
     fn rebuild_from(&mut self, graph: &NativeGraph) {
         self.clear();
-        if let Ok(nodes) = graph.all_nodes() {
-            for node in &nodes {
-                self.index_node(node);
-            }
-        }
+        graph.for_each_node(|node| self.index_node(node));
     }
 
     /// Insert or replace a node's property postings - exact (string / bool /
@@ -550,6 +545,7 @@ fn float_map_bounds(
 #[cfg(test)]
 mod alias_tests {
     use super::*;
+    use crate::engine::GraphEngine;
     use crate::model::{NewNode, Properties};
 
     fn node(title: &str, body: &str, props: Properties) -> NativeGraph {
@@ -635,6 +631,7 @@ mod freed_capacity_tests {
     //! An index whose nodes are deleted gives the room they took back: a map
     //! keeps its peak capacity when entries are removed.
     use super::*;
+    use crate::engine::GraphEngine;
     use crate::model::{NewNode, Properties};
 
     #[test]

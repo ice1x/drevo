@@ -22,6 +22,8 @@ use drevo_core::native::{Storage, ValueCache};
 struct Counting;
 
 static LIVE: AtomicIsize = AtomicIsize::new(0);
+/// The most `LIVE` has been since [`reset_peak`].
+static PEAK: AtomicIsize = AtomicIsize::new(0);
 
 // SAFETY: every call is forwarded to `System` unchanged; the counter is
 // bookkeeping only.
@@ -30,7 +32,8 @@ unsafe impl GlobalAlloc for Counting {
         // SAFETY: forwarded with the caller's layout.
         let p = unsafe { System.alloc(layout) };
         if !p.is_null() {
-            LIVE.fetch_add(layout.size() as isize, Ordering::Relaxed);
+            let now = LIVE.fetch_add(layout.size() as isize, Ordering::Relaxed);
+            PEAK.fetch_max(now + layout.size() as isize, Ordering::Relaxed);
         }
         p
     }
@@ -45,10 +48,9 @@ unsafe impl GlobalAlloc for Counting {
         // SAFETY: forwarded with the caller's arguments.
         let p = unsafe { System.realloc(ptr, layout, new_size) };
         if !p.is_null() {
-            LIVE.fetch_add(
-                new_size as isize - layout.size() as isize,
-                Ordering::Relaxed,
-            );
+            let grow = new_size as isize - layout.size() as isize;
+            let now = LIVE.fetch_add(grow, Ordering::Relaxed);
+            PEAK.fetch_max(now + grow, Ordering::Relaxed);
         }
         p
     }
@@ -67,6 +69,15 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 
 fn live() -> isize {
     LIVE.load(Ordering::Relaxed)
+}
+
+/// Start measuring the peak from the current heap.
+fn reset_peak() {
+    PEAK.store(live(), Ordering::Relaxed);
+}
+
+fn peak() -> isize {
+    PEAK.load(Ordering::Relaxed)
 }
 
 fn mb(bytes: isize) -> f64 {
@@ -374,5 +385,39 @@ fn on_disk_the_full_text_indexes_stay_off_the_heap() {
         "on disk the secondary indexes take {:.2} MB, in memory {:.2} MB",
         mb(on_disk),
         mb(in_memory)
+    );
+}
+
+#[test]
+fn reopening_a_database_on_disk_never_holds_all_its_values() {
+    let _one = serial();
+    let d = tempfile::tempdir().unwrap();
+    drop(loaded(d.path(), Storage::Memory));
+    let base = live();
+    reset_peak();
+    let in_memory = {
+        let _db = open(d.path(), Storage::Memory);
+        peak() - base
+    };
+    let base = live();
+    reset_peak();
+    let db = open(d.path(), Storage::Disk(ValueCache::new(CACHE)));
+    let (on_disk, after) = (peak() - base, live() - base);
+    eprintln!(
+        "reopening: memory peaks at {:.2} MB; disk peaks at {:.2} MB and keeps {:.2} MB",
+        mb(in_memory),
+        mb(on_disk),
+        mb(after)
+    );
+    // Reading every value together would add their size to what stays.
+    assert!(
+        (on_disk - after) * 4 < in_memory,
+        "reopening on disk peaks {:.2} MB above what it keeps ({:.2} MB in memory)",
+        mb(on_disk - after),
+        mb(in_memory)
+    );
+    assert_eq!(
+        run(&db, "MATCH ()-[h:HOP]->() RETURN count(h)", vec![]).rows,
+        vec![vec![Value::Integer(HOPS)]]
     );
 }

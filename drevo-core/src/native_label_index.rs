@@ -51,7 +51,6 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use crate::engine::GraphEngine;
 use crate::labels::secondary_labels;
 use crate::map_room::shrink_if_sparse;
 use crate::model::Node;
@@ -147,11 +146,7 @@ impl NativeLabelIndex {
         // Fresh maps, not `clear()`: a cleared map keeps its old room.
         self.postings = HashMap::new();
         self.docs = HashMap::new();
-        if let Ok(nodes) = graph.all_nodes() {
-            for node in &nodes {
-                self.index_node(node);
-            }
-        }
+        graph.for_each_node(|node| self.index_node(node));
     }
 
     /// Insert or replace a node's secondary-label postings (create and update
@@ -190,6 +185,7 @@ impl NativeLabelIndex {
 mod freed_capacity_tests {
     //! An index whose nodes are deleted gives the room they took back.
     use super::*;
+    use crate::engine::GraphEngine;
     use crate::model::{NewNode, Properties};
 
     fn labelled(g: &NativeGraph) -> Vec<u64> {

@@ -61,7 +61,6 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
 use std::fmt;
 
-use crate::engine::GraphEngine;
 use crate::labels::secondary_labels;
 use crate::model::Node;
 use crate::native::{NativeGraph, WalOp};
@@ -487,11 +486,7 @@ impl NativePointIndex {
         if self.specs.is_empty() {
             return;
         }
-        if let Ok(nodes) = graph.all_nodes() {
-            for node in &nodes {
-                self.index_node(node);
-            }
-        }
+        graph.for_each_node(|node| self.index_node(node));
     }
 
     /// Replace `node`'s entry in every grid.

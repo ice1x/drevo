@@ -4457,6 +4457,40 @@ impl NativeGraph {
             .one_record_per_entity()
     }
 
+    /// Call `f` with every node, id-ascending, one at a time.
+    ///
+    /// Unlike [`all_nodes`](crate::engine::GraphEngine::all_nodes), which
+    /// returns every node together, a graph that keeps its values on disk
+    /// reads each node when its turn comes and lets it go after `f`, so
+    /// visiting holds one node in memory at a time. It sees the graph as of
+    /// the call; writes during the visit are not seen.
+    ///
+    /// ```
+    /// # use drevo_core::engine::GraphEngine;
+    /// # use drevo_core::model::{NewNode, Properties};
+    /// # use drevo_core::native::NativeGraph;
+    /// let g = NativeGraph::new();
+    /// for title in ["rye bread", "sourdough"] {
+    ///     g.create_node(NewNode { kind: "Recipe".into(), title: title.into(),
+    ///         body: String::new(), body_html: String::new(),
+    ///         properties: Properties::default() }).unwrap();
+    /// }
+    /// let mut titles = Vec::new();
+    /// g.for_each_node(|n| titles.push(n.title.clone()));
+    /// assert_eq!(titles, ["rye bread", "sourdough"]);
+    /// ```
+    pub fn for_each_node(&self, f: impl FnMut(&Node)) {
+        let inner = Arc::clone(&read(&self.inner));
+        visit(&inner, inner.nodes.values(), f);
+    }
+
+    /// Call `f` with every relationship, id-ascending, one at a time, as
+    /// [`for_each_node`](Self::for_each_node) does with nodes.
+    pub fn for_each_edge(&self, f: impl FnMut(&Edge)) {
+        let inner = Arc::clone(&read(&self.inner));
+        visit(&inner, inner.edges.values(), f);
+    }
+
     /// A file next to the log where an index of this graph may keep its
     /// data on disk, named after `name`; a new file on every call, so two
     /// indexes never share one. `None` keeps the index in memory: for a
@@ -5600,6 +5634,26 @@ fn prepared_pending(live: &Inner) -> CommitError {
 /// Recover a poisoned lock rather than propagating the panic - matches the
 /// library-wide policy (no `unwrap`/`expect` in non-test code; a poisoned
 /// graph lock still holds valid data).
+/// Call `f` with each of `records` of `inner`, reading one kept on disk
+/// when its turn comes, past the cache, and letting it go after `f`.
+fn visit<'a, T: Stored + Clone + 'a>(
+    inner: &Inner,
+    records: impl Iterator<Item = &'a Rec<T>>,
+    mut f: impl FnMut(&T),
+) {
+    let mut memo = ReadMemo::default();
+    for rec in records {
+        match rec {
+            Rec::Mem(record) => f(record),
+            Rec::Disk(..) => {
+                if let Some(record) = inner.load_uncached(rec, &mut memo) {
+                    f(&record);
+                }
+            }
+        }
+    }
+}
+
 fn read(inner: &RwLock<Arc<Inner>>) -> std::sync::RwLockReadGuard<'_, Arc<Inner>> {
     inner.read().unwrap_or_else(|e| e.into_inner())
 }
