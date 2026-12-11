@@ -79,6 +79,7 @@ pub mod dump;
 pub mod encryption;
 pub mod engine;
 pub mod error;
+mod fts_store;
 pub mod hlc;
 mod id_set;
 pub mod labels;
