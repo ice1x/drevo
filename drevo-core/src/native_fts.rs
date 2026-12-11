@@ -42,18 +42,11 @@
 
 use std::collections::HashMap;
 
-use crate::map_room::shrink_if_sparse;
-
-use crate::bm25::bm25_idf;
 use crate::engine::GraphEngine;
+use crate::fts_store::{ChangedDoc, TrigramStore};
 use crate::model::{Edge, Node, Properties};
 use crate::native::{Change, NativeGraph, WalOp};
 use crate::tokenizer;
-
-/// BM25 term-frequency saturation, as in [`FtsRanking::default`](crate::model::FtsRanking::default).
-const K1: f32 = 1.2;
-/// BM25 length-normalisation, as in [`FtsRanking::default`](crate::model::FtsRanking::default).
-const B: f32 = 0.75;
 
 /// Which documents a query selects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -69,15 +62,8 @@ pub enum FtsMatch {
 /// change-feed. See the module docs.
 #[derive(Default)]
 pub struct NativeFtsIndex {
-    /// trigram → (node id → term frequency in that node).
-    postings: HashMap<String, HashMap<u64, u32>>,
-    /// node id → its trigram frequencies (the forward index, so a node can be
-    /// removed or re-indexed without scanning every posting list).
-    docs: HashMap<u64, HashMap<String, u32>>,
-    /// node id → document length (total trigram occurrences), for BM25.
-    doc_len: HashMap<u64, u32>,
-    /// Sum of every document length, so `avgdl = total_len / docs.len()`.
-    total_len: u64,
+    /// Every node's trigram frequencies and length, in memory or on disk.
+    store: TrigramStore,
     /// The change-feed cursor this index has consumed up to.
     cursor: u64,
     /// A node carrying one of these labels is left out
@@ -130,6 +116,18 @@ impl NativeFtsIndex {
         }
     }
 
+    /// Keep the postings in a file at `path` instead of in memory (see
+    /// [`NativeGraph::disk_index_path`]).
+    ///
+    /// # Errors
+    ///
+    /// When the file cannot be created.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn on_disk(mut self, path: impl Into<std::path::PathBuf>) -> std::io::Result<Self> {
+        self.store = TrigramStore::on_disk(path.into())?;
+        Ok(self)
+    }
+
     /// Whether `node` carries a label this index leaves out.
     fn skips(&self, node: &Node) -> bool {
         !self.skipped_labels.is_empty()
@@ -146,18 +144,18 @@ impl NativeFtsIndex {
 
     /// The number of nodes currently indexed.
     pub fn len(&self) -> usize {
-        self.docs.len()
+        self.store.len()
     }
 
     /// Whether the index holds no documents.
     pub fn is_empty(&self) -> bool {
-        self.docs.is_empty()
+        self.store.len() == 0
     }
 
     /// The number of indexed documents (corpus `N`) - the IDF denominator for
     /// keyword extraction (`drevo.keywords`).
     pub fn doc_count(&self) -> u64 {
-        self.docs.len() as u64
+        self.store.len() as u64
     }
 
     /// Estimate a term's document frequency from its trigrams: the number of
@@ -165,27 +163,7 @@ impl NativeFtsIndex {
     /// An empty
     /// trigram set, or any trigram absent from the corpus, yields 0.
     pub fn trigram_df(&self, term_trigrams: &[String]) -> u64 {
-        if term_trigrams.is_empty() {
-            return 0;
-        }
-        // Gather each trigram's posting list; a missing trigram means no doc can
-        // contain all of them.
-        let mut lists: Vec<&HashMap<u64, u32>> = Vec::with_capacity(term_trigrams.len());
-        for tg in term_trigrams {
-            match self.postings.get(tg) {
-                Some(list) => lists.push(list),
-                None => return 0,
-            }
-        }
-        // Intersect from the rarest list outward.
-        lists.sort_by_key(|l| l.len());
-        let Some((first, rest)) = lists.split_first() else {
-            return 0;
-        };
-        first
-            .keys()
-            .filter(|id| rest.iter().all(|l| l.contains_key(*id)))
-            .count() as u64
+        self.store.trigram_df(term_trigrams)
     }
 
     /// Bring the index up to date with `graph` by consuming its change-feed
@@ -232,7 +210,7 @@ impl NativeFtsIndex {
     /// contains it - so a longer, more specific query concentrates score on the
     /// nodes that match the most of it.
     pub fn search(&self, query: &str, limit: usize) -> Vec<(u64, f32)> {
-        self.corpus()
+        self.store
             .rank(query, limit, FtsMatch::All, &HashMap::new())
     }
 
@@ -282,7 +260,7 @@ impl NativeFtsIndex {
         changes: &[Change<Node>],
     ) -> Vec<(u64, f32)> {
         let changed = changed_docs(changes, |n| n.id, |n| !self.skips(n), Self::node_trigrams);
-        self.corpus().rank(query, limit, FtsMatch::All, &changed)
+        self.store.rank(query, limit, FtsMatch::All, &changed)
     }
 
     /// [`search`](Self::search) with the choice of which nodes match:
@@ -317,7 +295,7 @@ impl NativeFtsIndex {
     /// assert_eq!(hits[0].0, storm.id);
     /// ```
     pub fn search_matching(&self, query: &str, limit: usize, mode: FtsMatch) -> Vec<(u64, f32)> {
-        self.corpus().rank(query, limit, mode, &HashMap::new())
+        self.store.rank(query, limit, mode, &HashMap::new())
     }
 
     /// [`search_with_changes`](Self::search_with_changes) with the choice of
@@ -330,28 +308,14 @@ impl NativeFtsIndex {
         changes: &[Change<Node>],
     ) -> Vec<(u64, f32)> {
         let changed = changed_docs(changes, |n| n.id, |n| !self.skips(n), Self::node_trigrams);
-        self.corpus().rank(query, limit, mode, &changed)
-    }
-
-    /// The indexed documents, for ranking.
-    fn corpus(&self) -> Corpus<'_> {
-        Corpus {
-            postings: &self.postings,
-            docs: &self.docs,
-            doc_len: &self.doc_len,
-            total_len: self.total_len,
-        }
+        self.store.rank(query, limit, mode, &changed)
     }
 
     // ----- maintenance -------------------------------------------------------
 
     /// Discard everything and re-index every node in `graph`.
     fn rebuild_from(&mut self, graph: &NativeGraph) {
-        // Fresh maps, not `clear()`: a cleared map keeps its old room.
-        self.postings = HashMap::new();
-        self.docs = HashMap::new();
-        self.doc_len = HashMap::new();
-        self.total_len = 0;
+        self.store.emptied();
         if let Ok(nodes) = graph.all_nodes() {
             for node in &nodes {
                 self.index_node(node);
@@ -373,50 +337,17 @@ impl NativeFtsIndex {
 
     /// Insert or replace a node's postings (create and update both route here).
     fn index_node(&mut self, node: &Node) {
-        self.remove_node(node.id);
         if self.skips(node) {
+            self.store.remove(node.id);
             return;
         }
         let trigrams = Self::node_trigrams(node);
-        if trigrams.is_empty() {
-            // Still track the (empty) document so counts stay consistent.
-            self.docs.insert(node.id, HashMap::new());
-            self.doc_len.insert(node.id, 0);
-            return;
-        }
-        let (freqs, dl) = term_frequencies(&trigrams);
-        for (t, &tf) in &freqs {
-            self.postings
-                .entry(t.clone())
-                .or_default()
-                .insert(node.id, tf);
-        }
-        self.total_len += u64::from(dl);
-        self.doc_len.insert(node.id, dl);
-        self.docs.insert(node.id, freqs);
+        self.store.insert(node.id, term_frequencies(&trigrams));
     }
 
     /// Remove a node's postings, if present.
     fn remove_node(&mut self, id: u64) {
-        let Some(freqs) = self.docs.remove(&id) else {
-            return;
-        };
-        for trigram in freqs.keys() {
-            if let Some(posting) = self.postings.get_mut(trigram) {
-                posting.remove(&id);
-                if posting.is_empty() {
-                    self.postings.remove(trigram);
-                } else {
-                    shrink_if_sparse(posting);
-                }
-            }
-        }
-        if let Some(dl) = self.doc_len.remove(&id) {
-            self.total_len -= u64::from(dl);
-        }
-        shrink_if_sparse(&mut self.docs);
-        shrink_if_sparse(&mut self.doc_len);
-        shrink_if_sparse(&mut self.postings);
+        self.store.remove(id);
     }
 }
 
@@ -429,14 +360,9 @@ impl NativeFtsIndex {
 /// only properties contribute.
 #[derive(Default)]
 pub struct NativeFtsRelIndex {
-    /// trigram → (edge id → term frequency in that edge).
-    postings: HashMap<String, HashMap<u64, u32>>,
-    /// edge id → its trigram frequencies (the forward index).
-    docs: HashMap<u64, HashMap<String, u32>>,
-    /// edge id → document length (total trigram occurrences), for BM25.
-    doc_len: HashMap<u64, u32>,
-    /// Sum of every document length, so `avgdl = total_len / docs.len()`.
-    total_len: u64,
+    /// Every relationship's trigram frequencies and length, in memory or
+    /// on disk.
+    store: TrigramStore,
     /// The change-feed cursor this index has consumed up to.
     cursor: u64,
 }
@@ -447,6 +373,18 @@ impl NativeFtsRelIndex {
         Self::default()
     }
 
+    /// Keep the postings in a file at `path` instead of in memory (see
+    /// [`NativeGraph::disk_index_path`]).
+    ///
+    /// # Errors
+    ///
+    /// When the file cannot be created.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn on_disk(mut self, path: impl Into<std::path::PathBuf>) -> std::io::Result<Self> {
+        self.store = TrigramStore::on_disk(path.into())?;
+        Ok(self)
+    }
+
     /// The change-feed cursor this index has consumed up to.
     pub fn cursor(&self) -> u64 {
         self.cursor
@@ -454,12 +392,12 @@ impl NativeFtsRelIndex {
 
     /// The number of relationships currently indexed.
     pub fn len(&self) -> usize {
-        self.docs.len()
+        self.store.len()
     }
 
     /// Whether the index holds no relationships.
     pub fn is_empty(&self) -> bool {
-        self.docs.is_empty()
+        self.store.len() == 0
     }
 
     /// Bring the index up to date with `graph` by consuming its change-feed
@@ -499,7 +437,7 @@ impl NativeFtsRelIndex {
     /// ranked by descending BM25 score. Identical ranking to
     /// [`NativeFtsIndex::search`], over the edge corpus.
     pub fn search(&self, query: &str, limit: usize) -> Vec<(u64, f32)> {
-        self.corpus()
+        self.store
             .rank(query, limit, FtsMatch::All, &HashMap::new())
     }
 
@@ -516,13 +454,13 @@ impl NativeFtsRelIndex {
         changes: &[Change<Edge>],
     ) -> Vec<(u64, f32)> {
         let changed = changed_docs(changes, |e| e.id, |_| true, Self::edge_trigrams);
-        self.corpus().rank(query, limit, FtsMatch::All, &changed)
+        self.store.rank(query, limit, FtsMatch::All, &changed)
     }
 
     /// [`search`](Self::search) with the choice of which relationships
     /// match, as in [`NativeFtsIndex::search_matching`].
     pub fn search_matching(&self, query: &str, limit: usize, mode: FtsMatch) -> Vec<(u64, f32)> {
-        self.corpus().rank(query, limit, mode, &HashMap::new())
+        self.store.rank(query, limit, mode, &HashMap::new())
     }
 
     /// [`search_with_changes`](Self::search_with_changes) with the choice of
@@ -536,28 +474,14 @@ impl NativeFtsRelIndex {
         changes: &[Change<Edge>],
     ) -> Vec<(u64, f32)> {
         let changed = changed_docs(changes, |e| e.id, |_| true, Self::edge_trigrams);
-        self.corpus().rank(query, limit, mode, &changed)
-    }
-
-    /// The indexed documents, for ranking.
-    fn corpus(&self) -> Corpus<'_> {
-        Corpus {
-            postings: &self.postings,
-            docs: &self.docs,
-            doc_len: &self.doc_len,
-            total_len: self.total_len,
-        }
+        self.store.rank(query, limit, mode, &changed)
     }
 
     // ----- maintenance -------------------------------------------------------
 
     /// Discard everything and re-index every edge in `graph`.
     fn rebuild_from(&mut self, graph: &NativeGraph) {
-        // Fresh maps, not `clear()`: a cleared map keeps its old room.
-        self.postings = HashMap::new();
-        self.docs = HashMap::new();
-        self.doc_len = HashMap::new();
-        self.total_len = 0;
+        self.store.emptied();
         if let Ok(edges) = graph.all_edges() {
             for edge in &edges {
                 self.index_edge(edge);
@@ -576,46 +500,13 @@ impl NativeFtsRelIndex {
 
     /// Insert or replace an edge's postings (create and update both route here).
     fn index_edge(&mut self, edge: &Edge) {
-        self.remove_edge(edge.id);
         let trigrams = Self::edge_trigrams(edge);
-        if trigrams.is_empty() {
-            self.docs.insert(edge.id, HashMap::new());
-            self.doc_len.insert(edge.id, 0);
-            return;
-        }
-        let (freqs, dl) = term_frequencies(&trigrams);
-        for (t, &tf) in &freqs {
-            self.postings
-                .entry(t.clone())
-                .or_default()
-                .insert(edge.id, tf);
-        }
-        self.total_len += u64::from(dl);
-        self.doc_len.insert(edge.id, dl);
-        self.docs.insert(edge.id, freqs);
+        self.store.insert(edge.id, term_frequencies(&trigrams));
     }
 
     /// Remove an edge's postings, if present.
     fn remove_edge(&mut self, id: u64) {
-        let Some(freqs) = self.docs.remove(&id) else {
-            return;
-        };
-        for trigram in freqs.keys() {
-            if let Some(posting) = self.postings.get_mut(trigram) {
-                posting.remove(&id);
-                if posting.is_empty() {
-                    self.postings.remove(trigram);
-                } else {
-                    shrink_if_sparse(posting);
-                }
-            }
-        }
-        if let Some(dl) = self.doc_len.remove(&id) {
-            self.total_len -= u64::from(dl);
-        }
-        shrink_if_sparse(&mut self.docs);
-        shrink_if_sparse(&mut self.doc_len);
-        shrink_if_sparse(&mut self.postings);
+        self.store.remove(id);
     }
 }
 
@@ -628,10 +519,6 @@ fn term_frequencies(trigrams: &[String]) -> (HashMap<String, u32>, u32) {
     }
     (freqs, trigrams.len() as u32)
 }
-
-/// A document as a transaction left it: its trigram frequencies and length,
-/// or `None` once deleted.
-type ChangedDoc = Option<(HashMap<String, u32>, u32)>;
 
 /// The documents of the records in `changes`, by record id.
 fn changed_docs<T>(
@@ -657,161 +544,6 @@ fn changed_docs<T>(
         }
     }
     changed
-}
-
-/// The documents of one index, borrowed for a search.
-struct Corpus<'a> {
-    /// trigram → (document id → term frequency).
-    postings: &'a HashMap<String, HashMap<u64, u32>>,
-    /// document id → its trigram frequencies.
-    docs: &'a HashMap<u64, HashMap<String, u32>>,
-    /// document id → document length.
-    doc_len: &'a HashMap<u64, u32>,
-    /// Sum of every document length.
-    total_len: u64,
-}
-
-impl Corpus<'_> {
-    /// Up to `limit` `(id, score)` pairs for `query`, by descending BM25
-    /// score, over this corpus with every document in `changed` replaced by
-    /// its entry (or removed, for `None`).
-    ///
-    /// The query is trigram-tokenised the same way documents are. With
-    /// [`FtsMatch::All`] a document matches only if it contains *every*
-    /// query trigram - this approximates substring matching, so sharing a
-    /// single incidental trigram does not make a document match - and each
-    /// query trigram then contributes its BM25 weight to the document's
-    /// score. With [`FtsMatch::Any`] the same rule is applied to each word
-    /// of the query on its own, and a document's score is the sum over the
-    /// words it matches.
-    fn rank(
-        &self,
-        query: &str,
-        limit: usize,
-        mode: FtsMatch,
-        changed: &HashMap<u64, ChangedDoc>,
-    ) -> Vec<(u64, f32)> {
-        if limit == 0 {
-            return Vec::new();
-        }
-        // Corpus size and total length, each changed document counted as the
-        // transaction left it.
-        let mut n = self.docs.len() as u64;
-        let mut total_len = self.total_len;
-        for (id, doc) in changed {
-            if self.docs.contains_key(id) {
-                n -= 1;
-                total_len -= u64::from(self.doc_len.get(id).copied().unwrap_or(0));
-            }
-            if let Some((_, dl)) = doc {
-                n += 1;
-                total_len += u64::from(*dl);
-            }
-        }
-        if n == 0 {
-            return Vec::new();
-        }
-        let avgdl = total_len as f32 / n as f32;
-
-        // Query trigrams, normalised + deduped exactly as the KV store does
-        // (`extract_trigrams`), so candidate selection and scoring line up:
-        // one set for the whole query, or one per distinct word.
-        let terms: Vec<Vec<String>> = match mode {
-            FtsMatch::All => vec![tokenizer::extract_trigrams(query, "")],
-            FtsMatch::Any => {
-                let mut words = tokenizer::words(query);
-                words.sort_unstable();
-                words.dedup();
-                words.iter().map(|w| tokenizer::trigrams(w)).collect()
-            }
-        };
-        let mut scores: HashMap<u64, f32> = HashMap::new();
-        for q_trigrams in terms.iter().filter(|t| !t.is_empty()) {
-            self.score(q_trigrams, n, avgdl, changed, &mut scores);
-        }
-
-        let mut ranked: Vec<(u64, f32)> = scores.into_iter().collect();
-        // Highest score first; ties broken by ascending id for determinism.
-        ranked.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        });
-        ranked.truncate(limit);
-        ranked
-    }
-
-    /// Add to `scores` the BM25 weight of `q_trigrams` for every document
-    /// that holds all of them, in a corpus of `n` documents of average
-    /// length `avgdl` (both counted with `changed` applied).
-    fn score(
-        &self,
-        q_trigrams: &[String],
-        n: u64,
-        avgdl: f32,
-        changed: &HashMap<u64, ChangedDoc>,
-        scores: &mut HashMap<u64, f32>,
-    ) {
-        let postings: Vec<Option<&HashMap<u64, u32>>> =
-            q_trigrams.iter().map(|t| self.postings.get(t)).collect();
-
-        // Candidates: the indexed documents holding every query trigram (the
-        // intersection of the posting lists; a trigram with no list leaves
-        // none), less the changed ones, plus the changed documents that hold
-        // every query trigram.
-        let indexed: Option<Vec<&HashMap<u64, u32>>> = postings.iter().copied().collect();
-        let mut candidates: Vec<u64> = match indexed.as_deref().and_then(<[_]>::split_first) {
-            Some((first, rest)) => first
-                .keys()
-                .copied()
-                .filter(|id| rest.iter().all(|list| list.contains_key(id)))
-                .filter(|id| !changed.contains_key(id))
-                .collect(),
-            None => Vec::new(),
-        };
-        candidates.extend(changed.iter().filter_map(|(id, doc)| {
-            let (freqs, _) = doc.as_ref()?;
-            q_trigrams
-                .iter()
-                .all(|t| freqs.contains_key(t))
-                .then_some(*id)
-        }));
-        if candidates.is_empty() {
-            return;
-        }
-
-        // BM25 over the candidates, summing each query trigram's weight.
-        for (trigram, posting) in q_trigrams.iter().zip(&postings) {
-            // Documents holding the trigram: the indexed ones that did not
-            // change, plus the changed ones that hold it now.
-            let mut df = posting.map_or(0, |list| list.len() as u64);
-            for (id, doc) in changed {
-                if posting.is_some_and(|list| list.contains_key(id)) {
-                    df -= 1;
-                }
-                if doc
-                    .as_ref()
-                    .is_some_and(|(freqs, _)| freqs.contains_key(trigram))
-                {
-                    df += 1;
-                }
-            }
-            let idf = bm25_idf(n, df);
-            for &id in &candidates {
-                let (tf, dl) = match changed.get(&id) {
-                    Some(Some((freqs, dl))) => (freqs.get(trigram).copied().unwrap_or(0), *dl),
-                    _ => (
-                        posting.and_then(|list| list.get(&id)).copied().unwrap_or(0),
-                        self.doc_len.get(&id).copied().unwrap_or(0),
-                    ),
-                };
-                let (tf, dl) = (tf as f32, dl as f32);
-                let denom = tf + K1 * (1.0 - B + B * dl / avgdl.max(f32::MIN_POSITIVE));
-                let contribution = idf * (tf * (K1 + 1.0)) / denom.max(f32::MIN_POSITIVE);
-                *scores.entry(id).or_insert(0.0) += contribution;
-            }
-        }
-    }
 }
 
 /// Gather an edge's full-text source strings: string property values plus the
@@ -953,15 +685,15 @@ mod freed_capacity_tests {
         let ids = nodes(&g);
         let mut fts = NativeFtsIndex::new();
         fts.sync(&g);
-        assert_eq!(fts.docs.len(), ids.len());
+        assert_eq!(fts.len(), ids.len());
         g.delete_nodes(&ids).expect("delete");
         fts.sync(&g);
-        assert!(fts.docs.is_empty());
+        assert!(fts.is_empty());
         assert!(
-            fts.docs.capacity() < 64 && fts.doc_len.capacity() < 64,
+            fts.store.room().0 < 64 && fts.store.room().1 < 64,
             "docs keep room for {} and doc_len for {} nodes",
-            fts.docs.capacity(),
-            fts.doc_len.capacity()
+            fts.store.room().0,
+            fts.store.room().1
         );
     }
 
@@ -997,10 +729,10 @@ mod freed_capacity_tests {
         fts.sync(&g);
         assert!(fts.is_empty());
         assert!(
-            fts.docs.capacity() < 64 && fts.doc_len.capacity() < 64,
+            fts.store.room().0 < 64 && fts.store.room().1 < 64,
             "docs keep room for {} and doc_len for {} relationships",
-            fts.docs.capacity(),
-            fts.doc_len.capacity()
+            fts.store.room().0,
+            fts.store.room().1
         );
     }
 
@@ -1033,12 +765,12 @@ mod freed_capacity_tests {
         g.trim_before(g.change_head());
         by_node.sync(&g);
         by_rel.sync(&g);
-        assert!(by_node.docs.is_empty() && by_rel.is_empty());
+        assert!(by_node.is_empty() && by_rel.is_empty());
         assert!(
-            by_node.docs.capacity() < 64 && by_rel.docs.capacity() < 64,
+            by_node.store.room().0 < 64 && by_rel.store.room().0 < 64,
             "after the rebuild docs keep room for {} nodes and {} relationships",
-            by_node.docs.capacity(),
-            by_rel.docs.capacity()
+            by_node.store.room().0,
+            by_rel.store.room().0
         );
     }
 
@@ -1050,7 +782,7 @@ mod freed_capacity_tests {
         fts.sync(&g);
         g.delete_nodes(&ids[..ids.len() - 3]).expect("delete");
         fts.sync(&g);
-        assert_eq!(fts.docs.len(), 3);
+        assert_eq!(fts.len(), 3);
         let hits = fts.search("number 3998", 10);
         assert_eq!(hits.first().map(|h| h.0), Some(ids[3998]));
     }

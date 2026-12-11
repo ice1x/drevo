@@ -42,6 +42,44 @@ use crate::native_text_index::{NativeTextIndex, TextIndexSpec};
 use crate::native_value_cache::NativeValueCache;
 pub use crate::spatial::{Near, NearestOptions};
 
+/// The node full-text index of `graph`: its postings on disk where the
+/// graph keeps an index's data there, else in memory.
+fn node_fts(graph: &NativeGraph) -> NativeFtsIndex {
+    let fts = || NativeFtsIndex::without_labels(crate::rag::config::FULL_TEXT_SKIPPED_LABELS);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(path) = graph.disk_index_path("fts-nodes") {
+        match fts().on_disk(&path) {
+            Ok(on_disk) => return on_disk,
+            Err(e) => {
+                #[cfg(feature = "http")]
+                tracing::warn!(path = %path.display(), error = %e, "full-text index kept in memory");
+                #[cfg(not(feature = "http"))]
+                let _ = e;
+            }
+        }
+    }
+    let _ = graph;
+    fts()
+}
+
+/// The relationship full-text index of `graph`, placed as [`node_fts`].
+fn rel_fts(graph: &NativeGraph) -> NativeFtsRelIndex {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(path) = graph.disk_index_path("fts-rels") {
+        match NativeFtsRelIndex::new().on_disk(&path) {
+            Ok(on_disk) => return on_disk,
+            Err(e) => {
+                #[cfg(feature = "http")]
+                tracing::warn!(path = %path.display(), error = %e, "full-text index kept in memory");
+                #[cfg(not(feature = "http"))]
+                let _ = e;
+            }
+        }
+    }
+    let _ = graph;
+    NativeFtsRelIndex::new()
+}
+
 /// The index stack plus the change-feed head it is synced to.
 struct ServiceIndexes {
     /// Label index (secondary `_labels`).
@@ -104,8 +142,12 @@ impl ServiceIndexes {
         }
         self.props = NativePropertyIndex::new();
         self.values = NativeValueCache::new();
-        self.fts = NativeFtsIndex::without_labels(crate::rag::config::FULL_TEXT_SKIPPED_LABELS);
+        // The old indexes go first, so their files go before new ones are
+        // made.
+        self.fts = NativeFtsIndex::new();
         self.fts_rel = NativeFtsRelIndex::new();
+        self.fts = node_fts(graph);
+        self.fts_rel = rel_fts(graph);
         self.secondary = on;
         if on {
             self.props.sync(graph);
@@ -132,8 +174,8 @@ impl ServiceIndexes {
             points: NativePointIndex::new(point_specs),
             paths_version: 0,
             values: NativeValueCache::new(),
-            fts: NativeFtsIndex::without_labels(crate::rag::config::FULL_TEXT_SKIPPED_LABELS),
-            fts_rel: NativeFtsRelIndex::new(),
+            fts: node_fts(graph),
+            fts_rel: rel_fts(graph),
             synced_head: 0,
             secondary,
             memo: graph.storage() == drevo_core::native::Storage::Memory,

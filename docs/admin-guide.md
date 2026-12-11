@@ -788,12 +788,25 @@ server:
 
 What stays in memory with `disk`:
 
-- the records' ids, kinds and links, and every index (the full-text and
-  property-value indexes take most of it; *Memory footprint* above shows how
-  to turn them off);
+- the records' ids, kinds and links, and the indexes other than full-text
+  (the property-value index takes most of it; *Memory footprint* above shows
+  how to turn the secondary indexes off);
 - the values written since the last compaction of the log, which runs every
   4,096 writes and when a database opens;
-- the cache, up to its size.
+- the cache, up to its size;
+- for each full-text index, the list of its trigrams and up to 1 MB of
+  changes not yet merged into its file.
+
+The full-text indexes over nodes and relationships keep their postings in
+files next to the log (`native.wal.index-fts-*`). The files are rebuilt
+when the database opens and removed when it closes. A backup does not need
+them: a database opened from a copy that has them removes them and builds
+its own. An encrypted database keeps its full-text indexes in memory, since
+their files would hold its text in the clear.
+
+On a knowledge graph of 4,696 notes and 10,943 links with long texts, the
+heap after opening goes from 258 MB to 92 MB with the full-text indexes on
+disk, 64 MB of which is the cache.
 
 Queries answer the same in both modes. A value not in the cache costs one
 read of its record from the log, so a query that reads values of many
