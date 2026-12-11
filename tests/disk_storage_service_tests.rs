@@ -421,3 +421,45 @@ fn reopening_a_database_on_disk_never_holds_all_its_values() {
         vec![vec![Value::Integer(HOPS)]]
     );
 }
+
+/// The rows `q` answers and the most the heap grew while it ran.
+fn scan_peak(db: &NativeService, q: &str) -> (isize, Vec<Vec<Value>>) {
+    let base = live();
+    reset_peak();
+    let rows = run(db, q, vec![]).rows;
+    (peak() - base, rows)
+}
+
+#[test]
+fn a_scan_on_disk_holds_only_the_rows_it_keeps() {
+    let _one = serial();
+    let d = tempfile::tempdir().unwrap();
+    {
+        let db = open(d.path(), Storage::Memory);
+        write_journal(&db);
+        db.graph().compact_wal().unwrap();
+    }
+    let db = open(d.path(), Storage::Disk(ValueCache::new(CACHE)));
+    let (all, rows) = scan_peak(&db, "MATCH (e:Entry) RETURN e.body");
+    assert_eq!(rows.len(), 1_500);
+    // No index answers `size(...)`: each statement reads every entry.
+    for q in [
+        "MATCH (e) WHERE size(e.body) < 0 RETURN count(e)",
+        "MATCH (e:Entry) WHERE size(e.body) < 0 RETURN count(e)",
+        "MATCH (e:Entry)-[r:RECALLS]->(f) WHERE size(f.body) < 0 RETURN count(r)",
+        "MATCH (e:Entry) WHERE size(e.body) < 0 RETURN e.title LIMIT 3",
+    ] {
+        let (held, rows) = scan_peak(&db, q);
+        eprintln!("{q}: {:.2} MB (every body {:.2} MB)", mb(held), mb(all));
+        assert!(
+            rows.len() <= 1 && rows.iter().all(|r| r == &[Value::Integer(0)]),
+            "{q}: {rows:?}"
+        );
+        assert!(
+            held * 4 < all,
+            "{q} holds {:.2} MB while it reads, returning every body {:.2} MB",
+            mb(held),
+            mb(all)
+        );
+    }
+}

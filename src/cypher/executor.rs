@@ -4880,45 +4880,64 @@ impl<'a> Executor<'a> {
             if unique_rels {
                 current.iter_mut().for_each(track_used_rels);
             }
-            for pattern in &m.patterns {
-                let mut next = Vec::new();
-                for row in current.drain(..) {
-                    for produced in self.match_named_pattern(pattern, &row)? {
-                        next.push(produced);
-                    }
-                }
-                current = next;
-            }
-            if unique_rels {
-                // The record ends with the clause: WHERE, a later MATCH and
-                // the projection never see it.
-                for row in current.iter_mut() {
-                    row.remove(USED_RELS_KEY);
-                }
-            }
-
             // WHERE is applied *per input row* - for OPTIONAL MATCH
             // a row whose pattern matched but failed WHERE is treated
             // as "no match", which then triggers the null-row
             // synthesis below (Cypher spec: WHERE on OPTIONAL MATCH
             // is part of the pattern, not a post-join filter).
-            if let Some(expr) = &m.where_clause {
-                let mut filtered: Vec<Bindings> = Vec::with_capacity(current.len());
-                for row in current.drain(..) {
-                    let value = self.eval(expr, &row)?;
-                    match value {
-                        Value::Bool(true) => filtered.push(row),
-                        Value::Bool(false) | Value::Null => {}
-                        other => {
-                            return Err(ExecError::TypeMismatch {
-                                expected: "Boolean".into(),
-                                got: other.type_name().into(),
-                                span: expr.span(),
-                            });
+            let keeps = |row: &Bindings| -> ExecResultT<bool> {
+                let Some(expr) = &m.where_clause else {
+                    return Ok(true);
+                };
+                match self.eval(expr, row)? {
+                    Value::Bool(b) => Ok(b),
+                    Value::Null => Ok(false),
+                    other => Err(ExecError::TypeMismatch {
+                        expected: "Boolean".into(),
+                        got: other.type_name().into(),
+                        span: expr.span(),
+                    }),
+                }
+            };
+            if let [pattern] = m.patterns.as_slice() {
+                // One pattern: each row meets WHERE as soon as it is made,
+                // so only the rows WHERE keeps are held (#944).
+                let start = current.pop().unwrap_or_else(|| existing.clone());
+                let room = match (&top, cap) {
+                    (None, Some(cap)) => Some(cap.saturating_sub(new_bindings.len())),
+                    _ => None,
+                };
+                self.for_each_pattern_match(pattern, &start, &mut |mut row| {
+                    if unique_rels {
+                        row.remove(USED_RELS_KEY);
+                    }
+                    if keeps(&row)? {
+                        current.push(row);
+                    }
+                    Ok(room.is_none_or(|room| current.len() < room))
+                })?;
+            } else {
+                for pattern in &m.patterns {
+                    let mut next = Vec::new();
+                    for row in current.drain(..) {
+                        for produced in self.match_named_pattern(pattern, &row)? {
+                            next.push(produced);
                         }
                     }
+                    current = next;
                 }
-                current = filtered;
+                let mut kept: Vec<Bindings> = Vec::with_capacity(current.len());
+                for mut row in current.drain(..) {
+                    if unique_rels {
+                        // The record ends with the clause: WHERE, a later
+                        // MATCH and the projection never see it.
+                        row.remove(USED_RELS_KEY);
+                    }
+                    if keeps(&row)? {
+                        kept.push(row);
+                    }
+                }
+                current = kept;
             }
 
             if m.optional && current.is_empty() {
@@ -4971,6 +4990,60 @@ impl<'a> Executor<'a> {
             }
         }
         Ok(rows)
+    }
+
+    /// Call `f` with each row [`match_named_pattern`](Self::match_named_pattern)
+    /// returns, in the same order, until it returns `false`. The rows of one
+    /// head node are made together and handed over before the next head node
+    /// is read, so a caller that keeps few rows never holds them all (#944).
+    fn for_each_pattern_match(
+        &self,
+        pattern: &NamedPattern,
+        existing: &Bindings,
+        f: &mut dyn FnMut(Bindings) -> ExecResultT<bool>,
+    ) -> ExecResultT<()> {
+        let head = &pattern.path.head;
+        let bound = head
+            .variable
+            .as_ref()
+            .is_some_and(|v| existing.contains_key(v));
+        if pattern.shortest.is_some() || bound {
+            for row in self.match_named_pattern(pattern, existing)? {
+                if !f(row)? {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        let build_path = pattern.variable.is_some();
+        self.for_each_node_match(head, existing, |nv| {
+            let mut row = existing.clone();
+            if build_path {
+                seed_path(&mut row, nv.clone());
+            }
+            if let Some(name) = &head.variable {
+                row.insert(name.clone(), Value::Node(nv.clone()));
+            }
+            let mut rows = vec![(row, nv)];
+            for segment in &pattern.path.tail {
+                let mut next = Vec::new();
+                for (row, prev_node) in rows.drain(..) {
+                    next.extend(self.match_segment(&prev_node, segment, &row, build_path)?);
+                }
+                rows = next;
+            }
+            for (mut row, _) in rows {
+                if let Some(var) = &pattern.variable {
+                    if let Some(path) = row.remove(PATH_ACCUM_KEY) {
+                        row.insert(var.clone(), path);
+                    }
+                }
+                if !f(row)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })
     }
 
     /// Match a `shortestPath(...)` / `allShortestPaths(...)` pattern.
@@ -5535,31 +5608,68 @@ impl<'a> Executor<'a> {
         // to intersect would only cost time: O(label size) per query (#600).
         let label_cands = match (self.native_labels, first_label) {
             (Some(label_idx), Some(label)) if indexes_trusted && prop_cands.is_none() => {
-                Some(self.native_label_candidates(label_idx, label)?)
+                Some(self.native_label_candidate_ids(label_idx, label)?)
             }
             _ => None,
         };
-        let label_cands = label_cands.map(|c| self.with_tx_written(c)).transpose()?;
-        let prop_cands = prop_cands.map(|c| self.with_tx_written(c)).transpose()?;
-        let nodes: Vec<Arc<Node>> = match (label_cands, prop_cands) {
-            (Some(l), Some(p)) => intersect_nodes_by_id(l, p),
-            (Some(l), None) => l,
-            (None, Some(p)) => p,
-            (None, None) => self.engine().all_nodes()?,
-        };
-        for node in &nodes {
+        let mut visit = |node: &Arc<Node>| -> ExecResultT<bool> {
             deadline::tick()?;
             let Some(nv) = self.seen_node(node) else {
-                continue;
+                return Ok(true);
             };
             if !node_matches_pattern(&nv, pattern, row, self)? {
-                continue;
+                return Ok(true);
             }
-            if !f(nv)? {
-                break;
+            f(nv)
+        };
+        // Each source hands the nodes over one at a time, so a scan that
+        // keeps few of them never holds them all: on disk a node is read
+        // when its turn comes (#944).
+        if let Some(nodes) = prop_cands {
+            for node in &self.with_tx_written(nodes)? {
+                if !visit(node)? {
+                    break;
+                }
+            }
+        } else if let Some(ids) = label_cands {
+            for id in self.with_tx_written_ids(ids) {
+                if let Some(node) = self.engine().get_node(id)? {
+                    if !visit(&node)? {
+                        break;
+                    }
+                }
+            }
+        } else {
+            let mut failure = None;
+            self.engine().scan_nodes(&mut |node| match visit(&node) {
+                Ok(go_on) => go_on,
+                Err(e) => {
+                    failure = Some(e);
+                    false
+                }
+            })?;
+            if let Some(e) = failure {
+                return Err(e);
             }
         }
         Ok(())
+    }
+
+    /// Label candidate ids, completed with the nodes the explicit
+    /// transaction wrote in earlier statements, as
+    /// [`with_tx_written`](Self::with_tx_written) does with nodes.
+    fn with_tx_written_ids(&self, mut ids: Vec<u64>) -> Vec<u64> {
+        let Some(written) = self.native_tx_written.filter(|w| !w.is_empty()) else {
+            return ids;
+        };
+        let have: std::collections::HashSet<u64> = ids.iter().copied().collect();
+        let before = ids.len();
+        ids.extend(written.iter().copied().filter(|id| !have.contains(id)));
+        if ids.len() > before {
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        ids
     }
 
     /// Index candidates `nodes`, completed with the nodes the explicit
@@ -5614,18 +5724,18 @@ impl<'a> Executor<'a> {
     /// node with the label as its primary kind or a secondary label. A
     /// *complete* superset of the label matches (RFC `docs/rfc-native-core.md`,
     /// #307, Phase 6.6).
-    fn native_label_candidates(
+    ///
+    /// Ids only: the caller reads each node when its turn comes.
+    fn native_label_candidate_ids(
         &self,
         label_idx: &crate::native_label_index::NativeLabelIndex,
         label: &str,
-    ) -> ExecResultT<Vec<Arc<Node>>> {
-        let mut acc = self.engine().nodes_by_kind(label, usize::MAX, 0)?;
-        let mut seen: std::collections::HashSet<u64> = acc.iter().map(|n| n.id).collect();
+    ) -> ExecResultT<Vec<u64>> {
+        let mut acc = self.engine().node_ids_by_kind(label)?;
+        let mut seen: std::collections::HashSet<u64> = acc.iter().copied().collect();
         for id in label_idx.node_ids(label) {
             if seen.insert(id) {
-                if let Some(node) = self.engine().get_node(id)? {
-                    acc.push(node);
-                }
+                acc.push(id);
             }
         }
         Ok(acc)
@@ -16678,15 +16788,6 @@ fn value_as_string_for_alias(value: &Value, alias: &str) -> ExecResultT<String> 
             other.type_name()
         ))),
     }
-}
-
-/// Intersect two node candidate sets by id, preserving `a`'s order. Both inputs
-/// are supersets of the real matches, so their intersection is too - this is how
-/// the native label and property index candidates are combined for the tightest
-/// correct set for `MATCH (n:Label {key: value})`.
-fn intersect_nodes_by_id(a: Vec<Arc<Node>>, b: Vec<Arc<Node>>) -> Vec<Arc<Node>> {
-    let keep: std::collections::HashSet<u64> = b.iter().map(|n| n.id).collect();
-    a.into_iter().filter(|n| keep.contains(&n.id)).collect()
 }
 
 /// A single equality / membership constraint on a node variable's property,

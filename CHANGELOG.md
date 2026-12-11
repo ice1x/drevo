@@ -554,6 +554,15 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Fixed
 
+- **A scan holds only the rows it keeps** (issue #944). `MATCH` reads its
+  candidates one at a time (a full scan and a label scan no longer take
+  every node first) and applies `WHERE` to each row as soon as it is made,
+  so the rows `WHERE` drops are never held together. On a journal of 1,500
+  long entries kept on disk, `MATCH (e:Entry) WHERE size(e.body) < 0
+  RETURN count(e)` peaked at 3.96 MB above the open database and now at
+  0.03 MB. In drevo-core: `GraphEngine::scan_nodes` and
+  `GraphEngine::node_ids_by_kind`.
+
 - **Deleting data gives its memory back** (issue #928). A deleted node kept
   its own adjacency lists (empty, at their old capacity), and the engine kept
   a slot for every id ever handed out in its node, relationship, adjacency
