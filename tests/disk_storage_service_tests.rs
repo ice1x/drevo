@@ -463,3 +463,47 @@ fn a_scan_on_disk_holds_only_the_rows_it_keeps() {
         );
     }
 }
+
+#[test]
+fn an_aggregate_on_disk_holds_none_of_the_rows_it_folds() {
+    let _one = serial();
+    let d = tempfile::tempdir().unwrap();
+    drop(loaded(d.path(), Storage::Memory));
+    let db = open(d.path(), Storage::Disk(ValueCache::new(CACHE)));
+    let (all, rows) = scan_peak(&db, "MATCH ()-[h:HOP]->() RETURN h.dep");
+    assert_eq!(rows.len(), HOPS as usize);
+    // Every row passes the WHERE and is folded into one count or a few
+    // groups: none of them has to stay.
+    for (q, want) in [
+        (
+            "MATCH ()-[h:HOP]->() WHERE size(h.dep) = 12 RETURN count(h)",
+            vec![vec![Value::Integer(HOPS)]],
+        ),
+        (
+            "MATCH (a:Stop)-[h:HOP]->() RETURN count(*), sum(size(h.dep)), min(h.h), max(h.h)",
+            vec![vec![
+                Value::Integer(HOPS),
+                Value::Integer(HOPS * RUNS),
+                Value::Integer(0),
+                Value::Integer(HOPS - 1),
+            ]],
+        ),
+        (
+            "MATCH ()-[h:HOP]->() WITH h.h % 2 AS odd, count(h) AS n RETURN odd, n ORDER BY odd",
+            vec![
+                vec![Value::Integer(0), Value::Integer(HOPS / 2)],
+                vec![Value::Integer(1), Value::Integer(HOPS / 2)],
+            ],
+        ),
+    ] {
+        let (held, rows) = scan_peak(&db, q);
+        eprintln!("{q}: {:.2} MB (every list {:.2} MB)", mb(held), mb(all));
+        assert_eq!(rows, want, "{q}");
+        assert!(
+            held * 4 < all,
+            "{q} holds {:.2} MB, returning every list {:.2} MB",
+            mb(held),
+            mb(all)
+        );
+    }
+}

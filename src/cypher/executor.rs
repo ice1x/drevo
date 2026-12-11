@@ -2802,6 +2802,109 @@ fn misplaced_aggregate(name: &[String], span: Span) -> ExecError {
     }
 }
 
+/// Fold the non-null values of an aggregate's argument, in row order, into
+/// its answer: every aggregate but the percentiles, which also take a
+/// fraction ([`Executor::eval_aggregate`]).
+fn fold_values(func: &str, values: Vec<Value>, span: Span) -> ExecResultT<Value> {
+    match func {
+        "count" => Ok(Value::Integer(values.len() as i64)),
+        "sum" => {
+            if values.is_empty() {
+                return Ok(Value::Integer(0));
+            }
+            // Integers add up exactly, in 64 bits; the first float turns
+            // the total into a float, as `+` does.
+            let mut total = Value::Integer(0);
+            for v in &values {
+                total = match (total, v) {
+                    (Value::Integer(sum), Value::Integer(i)) => sum
+                        .checked_add(*i)
+                        .map(Value::Integer)
+                        .ok_or_else(|| fn_err("sum", "integer overflow", span))?,
+                    (Value::Integer(sum), Value::Float(f)) => Value::Float(sum as f64 + f),
+                    (Value::Float(sum), Value::Integer(i)) => Value::Float(sum + *i as f64),
+                    (Value::Float(sum), Value::Float(f)) => Value::Float(sum + f),
+                    (_, other) => {
+                        return Err(ExecError::TypeMismatch {
+                            expected: "Integer or Float".into(),
+                            got: other.type_name().into(),
+                            span,
+                        });
+                    }
+                };
+            }
+            Ok(total)
+        }
+        "avg" => {
+            if values.is_empty() {
+                return Ok(Value::Null);
+            }
+            let mut sum_f = 0.0f64;
+            for v in &values {
+                let n = v.as_number().ok_or_else(|| ExecError::TypeMismatch {
+                    expected: "Integer or Float".into(),
+                    got: v.type_name().into(),
+                    span,
+                })?;
+                sum_f += n;
+            }
+            Ok(Value::Float(sum_f / values.len() as f64))
+        }
+        "min" => {
+            let mut best: Option<Value> = None;
+            for v in values {
+                best = Some(match best {
+                    None => v,
+                    Some(prev) => {
+                        if matches!(compare_values(&prev, &v), std::cmp::Ordering::Greater) {
+                            v
+                        } else {
+                            prev
+                        }
+                    }
+                });
+            }
+            Ok(best.unwrap_or(Value::Null))
+        }
+        "max" => {
+            let mut best: Option<Value> = None;
+            for v in values {
+                best = Some(match best {
+                    None => v,
+                    Some(prev) => {
+                        if matches!(compare_values(&prev, &v), std::cmp::Ordering::Less) {
+                            v
+                        } else {
+                            prev
+                        }
+                    }
+                });
+            }
+            Ok(best.unwrap_or(Value::Null))
+        }
+        "collect" => Ok(Value::List(values)),
+        "stdev" | "stdevp" => {
+            let nums = numeric_fold_values(&values, span)?;
+            let n = nums.len();
+            // `stDev` (sample) divides by `n - 1`, which is special-cased
+            // to `0.0` for `n < 2`; `stDevP` (population) divides by `n`,
+            // `0.0` for the empty group. Both match Neo4j.
+            if n == 0 || (func == "stdev" && n < 2) {
+                return Ok(Value::Float(0.0));
+            }
+            let mean = nums.iter().sum::<f64>() / n as f64;
+            let ss: f64 = nums.iter().map(|x| (x - mean) * (x - mean)).sum();
+            let divisor = if func == "stdev" {
+                (n - 1) as f64
+            } else {
+                n as f64
+            };
+            Ok(Value::Float((ss / divisor).sqrt()))
+        }
+        _ => unreachable!("is_aggregation_name gated this call"),
+    }
+}
+
 fn is_aggregation_name(name: &[String]) -> bool {
     if name.len() != 1 {
         return false;
@@ -3547,6 +3650,68 @@ struct TopSpec {
     items: Vec<ProjectionItem>,
 }
 
+/// What the clause after a MATCH aggregates, when every aggregate in it can
+/// take the rows one at a time: the MATCH then folds each row into its group
+/// as it is made instead of keeping it (#944).
+#[derive(Clone)]
+struct FoldSpec {
+    /// The next clause's columns and projections, resolved.
+    columns: Vec<String>,
+    projections: Vec<Expression>,
+}
+
+/// The aggregates [`FoldSpec`] folds: each takes one argument and only the
+/// values of it (the percentiles also take a fraction).
+const FOLDED_AGGREGATES: &[&str] = &[
+    "count", "sum", "avg", "min", "max", "collect", "stdev", "stdevp",
+];
+
+/// One aggregate of one group, as rows are folded into it.
+enum Acc {
+    /// `count(*)` or `count(x)`: how many rows, or non-null values.
+    Count(i64),
+    /// Any other: the non-null values of its argument.
+    Values(Vec<Value>),
+}
+
+/// The groups of a [`FoldSpec`] so far, in the order rows first made them.
+struct Folder {
+    spec: FoldSpec,
+    group_indices: Vec<usize>,
+    agg_indices: Vec<usize>,
+    groups: Vec<(Vec<Value>, Vec<Acc>)>,
+    index: distinct::KeyIndex,
+}
+
+impl Folder {
+    fn new(spec: FoldSpec) -> Self {
+        let (agg_indices, group_indices) =
+            (0..spec.projections.len()).partition(|&i| contains_aggregation(&spec.projections[i]));
+        Folder {
+            spec,
+            group_indices,
+            agg_indices,
+            groups: Vec::new(),
+            index: distinct::KeyIndex::new(),
+        }
+    }
+
+    /// Empty aggregates for a new group.
+    fn fresh(&self) -> Vec<Acc> {
+        self.agg_indices
+            .iter()
+            .map(|&ai| match &self.spec.projections[ai] {
+                Expression::FunctionCall { name, distinct, .. }
+                    if !distinct && name[0].eq_ignore_ascii_case("count") =>
+                {
+                    Acc::Count(0)
+                }
+                _ => Acc::Values(Vec::new()),
+            })
+            .collect()
+    }
+}
+
 /// A row with its sort key and arrival number: ordered as the stable sort
 /// of the next clause orders rows, so the `keep` smallest are exactly the
 /// rows that sort first.
@@ -3694,6 +3859,11 @@ struct Executor<'a> {
     /// (`WITH … ORDER BY … LIMIT k`, see `top_cap`): the MATCH visits every
     /// candidate but holds only the `keep` best rows (#743).
     match_top: Option<TopSpec>,
+    /// What the clause after the current MATCH aggregates, when the MATCH
+    /// can fold its rows (see [`FoldSpec`]).
+    match_fold: Option<FoldSpec>,
+    /// The groups the last MATCH folded, for the aggregating clause after it.
+    folded: Option<KeyedRows>,
     /// A server-side text embedder for the native path (RFC #307 Phase
     /// 4/7): lets `drevo.semantic.embed` / `.query` / `.queryRel` run
     /// without a KV secondary store. `None` on the KV path (which uses the
@@ -3795,6 +3965,8 @@ impl<'a> Executor<'a> {
             pushdown: HashMap::new(),
             match_cap: None,
             match_top: None,
+            match_fold: None,
+            folded: None,
             params,
             bindings: vec![HashMap::new()],
             stats: ExecStats::default(),
@@ -4357,10 +4529,19 @@ impl<'a> Executor<'a> {
                 Clause::Match(_) => (self.limit_cap(next), self.top_cap(next)),
                 _ => (None, None),
             };
+            self.match_fold = match clause {
+                Clause::Match(_) => self.fold_spec(next),
+                _ => None,
+            };
             self.run_clause(clause)?;
+            if !matches!(clause, Clause::Match(_)) {
+                self.folded = None;
+            }
         }
         self.match_cap = None;
         self.match_top = None;
+        self.match_fold = None;
+        self.folded = None;
         Ok(())
     }
 
@@ -4705,6 +4886,125 @@ impl<'a> Executor<'a> {
     /// it does: a `WITH` / `RETURN` with an `ORDER BY` and a constant `LIMIT`
     /// (plus `SKIP`), no `DISTINCT`, aggregation or `WITH … WHERE`. The
     /// MATCH then keeps only the rows that will survive the cut.
+    fn fold_spec(&self, next: Option<&Clause>) -> Option<FoldSpec> {
+        let items = match next? {
+            Clause::With(w) => &w.items,
+            Clause::Return(r) => &r.items,
+            _ => return None,
+        };
+        // An invalid projection is the clause's to report.
+        let (columns, projections) = self.resolve_projections(items).ok()?;
+        let mut aggregates = false;
+        for p in &projections {
+            if !contains_aggregation(p) {
+                continue;
+            }
+            // Only a bare aggregate of one argument folds; an aggregate
+            // inside an expression is evaluated over the kept rows.
+            let Expression::FunctionCall { name, args, .. } = p else {
+                return None;
+            };
+            let folds = is_aggregation_name(name)
+                && FOLDED_AGGREGATES
+                    .iter()
+                    .any(|f| f.eq_ignore_ascii_case(&name[0]))
+                && args.len() == 1
+                && !contains_aggregation(&args[0]);
+            if !folds {
+                return None;
+            }
+            aggregates = true;
+        }
+        aggregates.then_some(FoldSpec {
+            columns,
+            projections,
+        })
+    }
+
+    /// Fold `row` into its group of `folder`, as
+    /// [`aggregate_rows`](Self::aggregate_rows) groups and
+    /// [`eval_aggregate`](Self::eval_aggregate) reads it.
+    fn fold_row(&self, folder: &mut Folder, row: &Bindings) -> ExecResultT<()> {
+        let mut key = Vec::with_capacity(folder.group_indices.len());
+        for &gi in &folder.group_indices {
+            key.push(self.eval(&folder.spec.projections[gi], row)?);
+        }
+        let groups = &folder.groups;
+        let pos = match folder
+            .index
+            .find_or_add(&key, |number| groups[number].0.as_slice())
+        {
+            Some(pos) => pos,
+            None => {
+                let fresh = folder.fresh();
+                folder.groups.push((key, fresh));
+                folder.groups.len() - 1
+            }
+        };
+        for (slot, &ai) in folder.agg_indices.iter().enumerate() {
+            let Expression::FunctionCall { args, .. } = &folder.spec.projections[ai] else {
+                continue;
+            };
+            let value = match &args[0] {
+                Expression::Star(_) => Value::Bool(true),
+                arg => self.eval(arg, row)?,
+            };
+            if matches!(value, Value::Null) {
+                continue;
+            }
+            match &mut folder.groups[pos].1[slot] {
+                Acc::Count(n) => *n += 1,
+                Acc::Values(values) => values.push(value),
+            }
+        }
+        Ok(())
+    }
+
+    /// The rows of the groups `folder` made, as
+    /// [`aggregate_rows`](Self::aggregate_rows) returns them.
+    fn finish_fold(&self, mut folder: Folder) -> ExecResultT<KeyedRows> {
+        let mut groups = std::mem::take(&mut folder.groups);
+        if folder.group_indices.is_empty() && groups.is_empty() {
+            // Over no rows a pure aggregation still answers one row.
+            groups.push((Vec::new(), folder.fresh()));
+        }
+        let projections = &folder.spec.projections;
+        let mut out: KeyedRows = Vec::with_capacity(groups.len());
+        for (key, accs) in groups {
+            let mut row = vec![Value::Null; projections.len()];
+            for (slot, &gi) in folder.group_indices.iter().enumerate() {
+                row[gi] = key[slot].clone();
+            }
+            for (acc, &ai) in accs.into_iter().zip(&folder.agg_indices) {
+                let Expression::FunctionCall {
+                    name,
+                    distinct,
+                    span,
+                    ..
+                } = &projections[ai]
+                else {
+                    continue;
+                };
+                row[ai] = match acc {
+                    Acc::Count(n) => Value::Integer(n),
+                    Acc::Values(mut values) => {
+                        if *distinct {
+                            dedup_values(&mut values);
+                        }
+                        fold_values(&name[0].to_ascii_lowercase(), values, *span)?
+                    }
+                };
+            }
+            let mut scope: Bindings = HashMap::new();
+            for (index, (col, val)) in folder.spec.columns.iter().zip(row.iter()).enumerate() {
+                scope.insert(col.clone(), val.clone());
+                scope.insert(projected_column_binding(index), val.clone());
+            }
+            out.push((row, scope));
+        }
+        Ok(out)
+    }
+
     fn top_cap(&self, next: Option<&Clause>) -> Option<TopSpec> {
         let (distinct, items, order_by, skip, limit, filtered) = match next? {
             Clause::With(w) => (
@@ -4803,6 +5103,9 @@ impl<'a> Executor<'a> {
             None => None,
         };
         let mut topk = top.as_ref().map(|spec| TopK::new(spec.keep));
+        // When the next clause aggregates, each row goes into its group as
+        // it is made and no row is kept (#944).
+        let mut folder = self.match_fold.take().map(Folder::new);
         for existing in prior.into_iter() {
             if cap.is_some_and(|cap| new_bindings.len() >= cap) {
                 break;
@@ -4810,7 +5113,9 @@ impl<'a> Executor<'a> {
             // One node, no path: stop enumerating at the cap instead of
             // projecting every candidate first; or, under a sort and cut,
             // hold only the rows that will survive it.
-            let cut = cap.or_else(|| top.as_ref().map(|_| usize::MAX));
+            let cut = cap
+                .or_else(|| top.as_ref().map(|_| usize::MAX))
+                .filter(|_| folder.is_none());
             if let (Some(cap), [pattern]) = (cut, m.patterns.as_slice()) {
                 let head = &pattern.path.head;
                 let bound = head
@@ -4899,6 +5204,7 @@ impl<'a> Executor<'a> {
                     }),
                 }
             };
+            let mut produced = 0usize;
             if let [pattern] = m.patterns.as_slice() {
                 // One pattern: each row meets WHERE as soon as it is made,
                 // so only the rows WHERE keeps are held (#944).
@@ -4912,7 +5218,11 @@ impl<'a> Executor<'a> {
                         row.remove(USED_RELS_KEY);
                     }
                     if keeps(&row)? {
-                        current.push(row);
+                        produced += 1;
+                        match folder.as_mut() {
+                            Some(folder) => self.fold_row(folder, &row)?,
+                            None => current.push(row),
+                        }
                     }
                     Ok(room.is_none_or(|room| current.len() < room))
                 })?;
@@ -4937,11 +5247,17 @@ impl<'a> Executor<'a> {
                         kept.push(row);
                     }
                 }
+                produced = kept.len();
                 current = kept;
             }
 
-            if m.optional && current.is_empty() {
+            if m.optional && produced == 0 {
                 current.push(synthesise_null_row(&existing, &new_variables));
+            }
+            if let Some(folder) = folder.as_mut() {
+                for row in current.drain(..) {
+                    self.fold_row(folder, &row)?;
+                }
             }
 
             match (&top, &projected, &mut topk) {
@@ -4959,6 +5275,9 @@ impl<'a> Executor<'a> {
         }
         if let Some(topk) = topk {
             new_bindings = topk.into_rows();
+        }
+        if let Some(folder) = folder {
+            self.folded = Some(self.finish_fold(folder)?);
         }
 
         self.bindings = new_bindings;
@@ -7308,7 +7627,11 @@ impl<'a> Executor<'a> {
         let (columns, projections) = self.resolve_projections(&r.items)?;
         let has_aggregation = projections.iter().any(contains_aggregation);
         let mut keyed: KeyedRows = if has_aggregation {
-            self.aggregate_rows(&columns, &projections)?
+            match self.folded.take() {
+                // The MATCH before folded its rows into these groups.
+                Some(groups) => groups,
+                None => self.aggregate_rows(&columns, &projections)?,
+            }
         } else {
             let mut keyed = Vec::with_capacity(self.bindings.len());
             for binding in &self.bindings {
@@ -7370,7 +7693,11 @@ impl<'a> Executor<'a> {
         let (columns, projections) = self.resolve_projections(&w.items)?;
         let has_aggregation = projections.iter().any(contains_aggregation);
         let mut keyed: KeyedRows = if has_aggregation {
-            self.aggregate_rows(&columns, &projections)?
+            match self.folded.take() {
+                // The MATCH before folded its rows into these groups.
+                Some(groups) => groups,
+                None => self.aggregate_rows(&columns, &projections)?,
+            }
         } else {
             let mut keyed = Vec::with_capacity(self.bindings.len());
             for binding in &self.bindings {
@@ -13766,100 +14093,6 @@ impl<'a> Executor<'a> {
             dedup_values(&mut values);
         }
         match func.as_str() {
-            "count" => Ok(Value::Integer(values.len() as i64)),
-            "sum" => {
-                if values.is_empty() {
-                    return Ok(Value::Integer(0));
-                }
-                // Integers add up exactly, in 64 bits; the first float turns
-                // the total into a float, as `+` does.
-                let mut total = Value::Integer(0);
-                for v in &values {
-                    total = match (total, v) {
-                        (Value::Integer(sum), Value::Integer(i)) => sum
-                            .checked_add(*i)
-                            .map(Value::Integer)
-                            .ok_or_else(|| fn_err("sum", "integer overflow", span))?,
-                        (Value::Integer(sum), Value::Float(f)) => Value::Float(sum as f64 + f),
-                        (Value::Float(sum), Value::Integer(i)) => Value::Float(sum + *i as f64),
-                        (Value::Float(sum), Value::Float(f)) => Value::Float(sum + f),
-                        (_, other) => {
-                            return Err(ExecError::TypeMismatch {
-                                expected: "Integer or Float".into(),
-                                got: other.type_name().into(),
-                                span,
-                            });
-                        }
-                    };
-                }
-                Ok(total)
-            }
-            "avg" => {
-                if values.is_empty() {
-                    return Ok(Value::Null);
-                }
-                let mut sum_f = 0.0f64;
-                for v in &values {
-                    let n = v.as_number().ok_or_else(|| ExecError::TypeMismatch {
-                        expected: "Integer or Float".into(),
-                        got: v.type_name().into(),
-                        span,
-                    })?;
-                    sum_f += n;
-                }
-                Ok(Value::Float(sum_f / values.len() as f64))
-            }
-            "min" => {
-                let mut best: Option<Value> = None;
-                for v in values {
-                    best = Some(match best {
-                        None => v,
-                        Some(prev) => {
-                            if matches!(compare_values(&prev, &v), std::cmp::Ordering::Greater) {
-                                v
-                            } else {
-                                prev
-                            }
-                        }
-                    });
-                }
-                Ok(best.unwrap_or(Value::Null))
-            }
-            "max" => {
-                let mut best: Option<Value> = None;
-                for v in values {
-                    best = Some(match best {
-                        None => v,
-                        Some(prev) => {
-                            if matches!(compare_values(&prev, &v), std::cmp::Ordering::Less) {
-                                v
-                            } else {
-                                prev
-                            }
-                        }
-                    });
-                }
-                Ok(best.unwrap_or(Value::Null))
-            }
-            "collect" => Ok(Value::List(values)),
-            "stdev" | "stdevp" => {
-                let nums = numeric_fold_values(&values, span)?;
-                let n = nums.len();
-                // `stDev` (sample) divides by `n - 1`, which is special-cased
-                // to `0.0` for `n < 2`; `stDevP` (population) divides by `n`,
-                // `0.0` for the empty group. Both match Neo4j.
-                if n == 0 || (func == "stdev" && n < 2) {
-                    return Ok(Value::Float(0.0));
-                }
-                let mean = nums.iter().sum::<f64>() / n as f64;
-                let ss: f64 = nums.iter().map(|x| (x - mean) * (x - mean)).sum();
-                let divisor = if func == "stdev" {
-                    (n - 1) as f64
-                } else {
-                    n as f64
-                };
-                Ok(Value::Float((ss / divisor).sqrt()))
-            }
             "percentilecont" | "percentiledisc" => {
                 let fraction = self.eval_percentile_fraction(&func, args, group_rows, span)?;
                 // Sort the (numeric) values ascending; an empty group is `null`.
@@ -13892,7 +14125,7 @@ impl<'a> Executor<'a> {
                     Ok(Value::Float(percentile_cont(&nums, fraction)))
                 }
             }
-            _ => unreachable!("is_aggregation_name gated this call"),
+            _ => fold_values(&func, values, span),
         }
     }
 

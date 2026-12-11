@@ -554,6 +554,16 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Fixed
 
+- **An aggregate folds the rows a `MATCH` makes as they come** (issue
+  #944). When the clause after a `MATCH` is a `RETURN` or `WITH` whose
+  aggregates are plain `count`, `sum`, `avg`, `min`, `max`, `collect` or
+  `stdev` / `stdevp` calls, each row goes into its group as soon as it is
+  made, keeping a count or the argument's values instead of the row. On
+  the timetable of #927 (5,000 relationships with departure lists, on
+  disk) `MATCH ()-[h:HOP]->() WHERE size(h.dep) = 12 RETURN count(h)` held
+  11.92 MB while it ran and now 0.03 MB; on the full #927 graph the same
+  count of 99,000 relationships took the server from 71 MB to 444 MB RSS.
+
 - **A scan holds only the rows it keeps** (issue #944). `MATCH` reads its
   candidates one at a time (a full scan and a label scan no longer take
   every node first) and applies `WHERE` to each row as soon as it is made,
