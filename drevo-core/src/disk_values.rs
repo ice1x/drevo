@@ -158,12 +158,20 @@ mod on_disk {
     }
 
     #[cfg(unix)]
-    fn read_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    pub(crate) fn read_exact_at(
+        file: &std::fs::File,
+        buf: &mut [u8],
+        offset: u64,
+    ) -> std::io::Result<()> {
         std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
     }
 
     #[cfg(not(any(unix, windows)))]
-    fn read_exact_at(_file: &std::fs::File, _buf: &mut [u8], _offset: u64) -> std::io::Result<()> {
+    pub(crate) fn read_exact_at(
+        _file: &std::fs::File,
+        _buf: &mut [u8],
+        _offset: u64,
+    ) -> std::io::Result<()> {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "records on disk are not read on this platform",
@@ -171,7 +179,7 @@ mod on_disk {
     }
 
     #[cfg(windows)]
-    fn read_exact_at(
+    pub(crate) fn read_exact_at(
         file: &std::fs::File,
         mut buf: &mut [u8],
         mut offset: u64,

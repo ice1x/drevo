@@ -250,3 +250,129 @@ fn every_database_of_the_server_shares_one_cache() {
     assert_eq!(db.graph().value_cache_stats(), cache.stats());
     assert!(cache.stats().bytes <= CACHE, "{:?}", cache.stats());
 }
+
+/// Words a journal is written in.
+const JOURNAL: &[&str] = &[
+    "anxious",
+    "thoughts",
+    "about",
+    "work",
+    "deadline",
+    "manager",
+    "evidence",
+    "against",
+    "balanced",
+    "reframe",
+    "morning",
+    "walk",
+    "coffee",
+    "lighthouse",
+    "storm",
+    "keeper",
+    "harbour",
+    "sleep",
+    "worry",
+    "catastrophizing",
+    "friend",
+    "called",
+    "dinner",
+    "relief",
+];
+
+/// A journal: entries with a long text, and links between them that say
+/// why, written through Cypher.
+fn write_journal(db: &NativeService) {
+    let words = |seed: i64, count: i64| -> String {
+        (0..count)
+            .map(|k| JOURNAL[((seed * 31 + k * 17 + k * k) % JOURNAL.len() as i64) as usize])
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let entries: Vec<Value> = (0..1_500)
+        .map(|i| {
+            map(vec![
+                ("i", Value::Integer(i)),
+                ("title", Value::String(format!("Entry {i} {}", words(i, 3)))),
+                ("body", Value::String(words(i, 40 + i % 160))),
+                ("mood", Value::String(words(i + 7, 2))),
+            ])
+        })
+        .collect();
+    for chunk in entries.chunks(300) {
+        run(
+            db,
+            "UNWIND $rows AS r CREATE (:Entry {i: r.i, title: r.title, body: r.body, mood: r.mood})",
+            chunk.to_vec(),
+        );
+    }
+    let links: Vec<Value> = (0..1_500)
+        .map(|i| {
+            map(vec![
+                ("a", Value::Integer(i)),
+                ("b", Value::Integer((i * 7 + 3) % 1_500)),
+                ("why", Value::String(words(i + 3, 6))),
+            ])
+        })
+        .collect();
+    for chunk in links.chunks(300) {
+        run(
+            db,
+            "UNWIND $rows AS r MATCH (a:Entry {i: r.a}), (b:Entry {i: r.b}) \
+             CREATE (a)-[:RECALLS {why: r.why}]->(b)",
+            chunk.to_vec(),
+        );
+    }
+}
+
+/// What a journal's search is asked.
+fn searches(db: &NativeService) -> Vec<Vec<Value>> {
+    let queries = [
+        "CALL fts.search('anxious thoughts', 20) YIELD node, score RETURN node.i, score",
+        "CALL fts.search('lighthouse storm keeper', 20) YIELD node, score RETURN node.i, score",
+        "CALL fts.search('who called about the deadline', 20, {ftsMode: 'any'}) YIELD node, score RETURN node.i, score",
+        "CALL fts.searchRelationships('reframe evidence', 20) YIELD rel, score RETURN rel.why, score",
+    ];
+    queries
+        .iter()
+        .flat_map(|q| run(db, q, vec![]).rows)
+        .collect()
+}
+
+/// The heap the secondary indexes of a journal take: with them, less
+/// without them.
+fn index_heap(dir: &Path, storage: Storage) -> (NativeService, isize) {
+    let db = open(dir, storage);
+    write_journal(&db);
+    db.graph().compact_wal().unwrap();
+    db.set_event_history(0);
+    run(&db, "CALL drevo.indexes.setSecondary(false)", vec![]);
+    answers_journal(&db);
+    let without = live();
+    run(&db, "CALL drevo.indexes.setSecondary(true)", vec![]);
+    answers_journal(&db);
+    (db, live() - without)
+}
+
+fn answers_journal(db: &NativeService) {
+    run(db, "MATCH (e:Entry) RETURN count(e)", vec![]);
+}
+
+#[test]
+fn on_disk_the_full_text_indexes_stay_off_the_heap() {
+    let _one = serial();
+    let (m, d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (memory, in_memory) = index_heap(m.path(), Storage::Memory);
+    let (disk, on_disk) = index_heap(d.path(), Storage::Disk(ValueCache::new(CACHE)));
+    eprintln!(
+        "secondary indexes of the journal: memory {:.2} MB, disk {:.2} MB",
+        mb(in_memory),
+        mb(on_disk)
+    );
+    assert_eq!(searches(&disk), searches(&memory));
+    assert!(
+        on_disk * 3 < in_memory,
+        "on disk the secondary indexes take {:.2} MB, in memory {:.2} MB",
+        mb(on_disk),
+        mb(in_memory)
+    );
+}

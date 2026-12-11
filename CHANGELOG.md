@@ -8,6 +8,15 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Added
 
+- **Full-text indexes on disk with `DREVO_STORAGE=disk`** (issue #927).
+  The node and relationship full-text indexes of a database on disk keep
+  their postings in a file next to the log, rebuilt on open and removed on
+  close, and hold only up to 1 MB of unmerged changes in memory. Searches
+  answer as before. On a knowledge graph of 4,696 notes with long texts the
+  heap after opening goes from 258 MB to 92 MB (64 MB of it the value
+  cache). In drevo-core: `NativeFtsIndex::on_disk`,
+  `NativeFtsRelIndex::on_disk` and `NativeGraph::disk_index_path`.
+
 - **Record values on disk: `DREVO_STORAGE=disk`** (issue #927). A
   database keeps its ids, kinds, links and indexes in memory and leaves the
   values of its records (properties, titles, bodies) in its write-ahead log,

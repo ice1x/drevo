@@ -1851,6 +1851,34 @@ fn mint_origin() -> OriginId {
     OriginId(u64::from_be_bytes(tail))
 }
 
+/// The prefix of the files indexes keep next to a log (see
+/// [`NativeGraph::disk_index_path`]).
+#[cfg(not(target_arch = "wasm32"))]
+const INDEX_FILE: &str = "index-";
+
+/// Remove every index file next to the log at `wal_path`.
+#[cfg(not(target_arch = "wasm32"))]
+fn remove_index_files(wal_path: &std::path::Path) {
+    let prefix = sidecar_path(wal_path, INDEX_FILE);
+    let (Some(dir), Some(prefix)) = (prefix.parent(), prefix.file_name()) else {
+        return;
+    };
+    let prefix = prefix.to_string_lossy().into_owned();
+    let dir = if dir.as_os_str().is_empty() {
+        std::path::Path::new(".")
+    } else {
+        dir
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// The sidecar `name` of the store whose log is `wal_path`: the log's file
 /// name, a dot and `name`, next to it (`a.gbk` → `a.gbk.origin.json`), as the
 /// lock (`a.gbk.lock`). Two stores whose logs share a directory therefore
@@ -4429,6 +4457,35 @@ impl NativeGraph {
             .one_record_per_entity()
     }
 
+    /// A file next to the log where an index of this graph may keep its
+    /// data on disk, named after `name`; a new file on every call, so two
+    /// indexes never share one. `None` keeps the index in memory: for a
+    /// graph without a log, one that keeps its values in memory, a
+    /// read-only one, or an encrypted one (an index would hold its text in
+    /// the clear).
+    #[must_use]
+    pub fn disk_index_path(&self, name: &str) -> Option<std::path::PathBuf> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = name;
+            None
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if self.storage == Storage::Memory || self.is_read_only() || self.seal_key.is_some() {
+                return None;
+            }
+            let wal = self.wal.as_ref()?;
+            let path = wal.lock().unwrap_or_else(|e| e.into_inner()).path.clone();
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(sidecar_path(
+                &path,
+                &format!("{INDEX_FILE}{name}-{}-{n}", std::process::id()),
+            ))
+        }
+    }
+
     /// Where this graph keeps the values of its records.
     #[must_use]
     pub fn storage(&self) -> Storage {
@@ -4619,7 +4676,11 @@ impl NativeGraph {
         let lock = if read_only {
             acquire_shared_lock(&lock_sidecar(path))?
         } else {
-            Some(acquire_exclusive_lock(&lock_sidecar(path))?)
+            let lock = acquire_exclusive_lock(&lock_sidecar(path))?;
+            // Index files a process that stopped without closing this store
+            // left behind: under the lock, no other opener uses them.
+            remove_index_files(path);
+            Some(lock)
         };
         // Sidecars under their old, fixed names move to their per-store
         // names (only now: under the lock, so no other opener of this log
