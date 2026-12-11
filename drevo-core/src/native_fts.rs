@@ -42,7 +42,6 @@
 
 use std::collections::HashMap;
 
-use crate::engine::GraphEngine;
 use crate::fts_store::{ChangedDoc, TrigramStore};
 use crate::model::{Edge, Node, Properties};
 use crate::native::{Change, NativeGraph, WalOp};
@@ -316,11 +315,7 @@ impl NativeFtsIndex {
     /// Discard everything and re-index every node in `graph`.
     fn rebuild_from(&mut self, graph: &NativeGraph) {
         self.store.emptied();
-        if let Ok(nodes) = graph.all_nodes() {
-            for node in &nodes {
-                self.index_node(node);
-            }
-        }
+        graph.for_each_node(|node| self.index_node(node));
     }
 
     /// The full-text fields of a node: title, body, and every string property
@@ -482,11 +477,7 @@ impl NativeFtsRelIndex {
     /// Discard everything and re-index every edge in `graph`.
     fn rebuild_from(&mut self, graph: &NativeGraph) {
         self.store.emptied();
-        if let Ok(edges) = graph.all_edges() {
-            for edge in &edges {
-                self.index_edge(edge);
-            }
-        }
+        graph.for_each_edge(|edge| self.index_edge(edge));
     }
 
     /// The full-text fields of an edge: its string property values and the

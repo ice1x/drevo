@@ -21,6 +21,8 @@ use serde_json::json;
 struct Counting;
 
 static LIVE: AtomicIsize = AtomicIsize::new(0);
+/// The most `LIVE` has been since [`reset_peak`].
+static PEAK: AtomicIsize = AtomicIsize::new(0);
 
 // SAFETY: every call is forwarded to `System` unchanged; the counter is
 // bookkeeping only.
@@ -29,7 +31,8 @@ unsafe impl GlobalAlloc for Counting {
         // SAFETY: forwarded with the caller's layout.
         let p = unsafe { System.alloc(layout) };
         if !p.is_null() {
-            LIVE.fetch_add(layout.size() as isize, Ordering::Relaxed);
+            let now = LIVE.fetch_add(layout.size() as isize, Ordering::Relaxed);
+            PEAK.fetch_max(now + layout.size() as isize, Ordering::Relaxed);
         }
         p
     }
@@ -44,10 +47,9 @@ unsafe impl GlobalAlloc for Counting {
         // SAFETY: forwarded with the caller's arguments.
         let p = unsafe { System.realloc(ptr, layout, new_size) };
         if !p.is_null() {
-            LIVE.fetch_add(
-                new_size as isize - layout.size() as isize,
-                Ordering::Relaxed,
-            );
+            let grow = new_size as isize - layout.size() as isize;
+            let now = LIVE.fetch_add(grow, Ordering::Relaxed);
+            PEAK.fetch_max(now + grow, Ordering::Relaxed);
         }
         p
     }
@@ -66,6 +68,15 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 
 fn live() -> isize {
     LIVE.load(Ordering::Relaxed)
+}
+
+/// Start measuring the peak from the current heap.
+fn reset_peak() {
+    PEAK.store(live(), Ordering::Relaxed);
+}
+
+fn peak() -> isize {
+    PEAK.load(Ordering::Relaxed)
 }
 
 fn mb(bytes: isize) -> f64 {
@@ -713,4 +724,51 @@ fn records_of_a_log_nothing_points_into_leave_the_cache() {
     drop(g);
     assert_eq!(cache.stats().entries, 0, "{:?}", cache.stats());
     assert_eq!(cache.stats().bytes, 0, "{:?}", cache.stats());
+}
+
+#[test]
+fn visiting_a_graph_on_disk_holds_one_record_at_a_time() {
+    let _one = serial();
+    let dir = TmpDir::new();
+    let g = open(dir.path(), disk());
+    write(&g);
+    g.compact_wal().unwrap();
+    g.trim_before(g.change_head());
+
+    let base = live();
+    reset_peak();
+    let all = drevo_core::engine::GraphEngine::all_edges(&g).unwrap();
+    let held = peak() - base;
+    drop(all);
+
+    let base = live();
+    reset_peak();
+    let (mut edges, mut departures) = (0u64, 0usize);
+    g.for_each_edge(|e| {
+        edges += 1;
+        departures += e
+            .properties
+            .get("dep")
+            .and_then(|d| d.as_array())
+            .map_or(0, Vec::len);
+    });
+    let mut nodes = 0u64;
+    g.for_each_node(|n| {
+        assert!(n.title.starts_with("Stop "));
+        nodes += 1;
+    });
+    let visiting = peak() - base;
+    eprintln!(
+        "every relationship at once {:.2} MB, one at a time {:.2} MB",
+        mb(held),
+        mb(visiting)
+    );
+    assert_eq!((nodes, edges), (STOPS, HOPS));
+    assert_eq!(departures, (HOPS * RUNS as u64) as usize);
+    assert!(
+        visiting * 5 < held,
+        "visiting peaks at {:.2} MB, all at once at {:.2} MB",
+        mb(visiting),
+        mb(held)
+    );
 }
