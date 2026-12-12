@@ -725,11 +725,17 @@ junctions (`{osm_id, lat, lon}`) and 281,421 roads (`{car_s, walk_s}`),
 | | heap | per entity |
 |---|---:|---:|
 | the graph: records, adjacency, ids, labels, stamps | 256 MB | 512 B |
-| + property-value index | 225 MB | 450 B |
+| + property-value index | 68 MB | 130 B |
 | + value cache | 190 MB | 379 B |
 | + full-text index over node strings | 37 MB | 74 B |
 | + full-text index over relationship strings | 37 MB | 74 B |
-| **everything** | **745 MB** | **1,489 B** |
+| **everything** | **588 MB** | **1,170 B** |
+
+The property-value index keeps each value once in its posting and once in
+its node's entry. The row above is scaled from the same index built over
+242,947 synthetic junctions of the same shape, which take 62 MB with the
+current layout and took 206 MB with the earlier one (225 MB on the road
+network).
 
 The graph itself is made of a `Node` record (160 bytes: id, uuid, kind,
 title, body, body_html, two timestamps and the property list, plus a
@@ -746,7 +752,7 @@ Where to start when a graph has to fit a small box:
 - **Turn the secondary indexes off** for a graph that is only traversed or
   routed over: `CALL drevo.indexes.setSecondary(false)` (see the Cypher
   reference, *Secondary indexes*) drops the three index families above,
-  66% of the memory here. Lookups by property then scan the label; ids,
+  56% of the memory here. Lookups by property then scan the label; ids,
   adjacency, labels, declared indexes and `drevo.path.weighted` are
   unaffected.
 - **Keep strings off entities that do not need them.** Every string
