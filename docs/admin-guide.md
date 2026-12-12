@@ -1049,7 +1049,9 @@ Each database is a write-ahead log plus a few sidecars. The default database liv
 Next to each log sit its sidecars, named after the log file (`native.wal.origin.json`):
 
 - `<log>.origin.json`, `<log>.tombstones.json` and `<log>.stamps.jsonl`: replica identity and
-  causal stamps;
+  causal stamps. The server keeps no tombstones of deleted records: they are for merging with
+  peers, which the server does not do (its replicas ship the log), so `tombstones.json` stays
+  empty however much is deleted and written again;
 - `<log>.sequences.json`: the sequences;
 - `<log>.semantic.json`: index registrations and constraints.
 

@@ -1534,6 +1534,29 @@ pub enum WalOp {
     },
 }
 
+/// How long tombstones are kept, in milliseconds; for ever unless set
+/// ([`NativeGraph::set_tombstone_retention`]).
+struct TombstoneRetention(std::sync::atomic::AtomicI64);
+
+impl Default for TombstoneRetention {
+    fn default() -> Self {
+        TombstoneRetention(std::sync::atomic::AtomicI64::new(-1))
+    }
+}
+
+impl TombstoneRetention {
+    fn set(&self, keep: Option<std::time::Duration>) {
+        let ms = keep.map_or(-1, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        self.0.store(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The retention in milliseconds; `None` for ever.
+    fn get(&self) -> Option<i64> {
+        let ms = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        (ms >= 0).then_some(ms)
+    }
+}
+
 /// The graph engine: an in-memory [`GraphEngine`], optionally durable through
 /// a write-ahead log ([`open_durable`](Self::open_durable)). See the
 /// [module docs](self) for the guarantees.
@@ -1593,6 +1616,11 @@ pub struct NativeGraph {
     ///
     /// [`stamps`]: Self::stamps
     tombstones: RwLock<HashMap<StampTarget, Tomb>>,
+    /// How long a tombstone is kept, by its stamp's wall clock
+    /// ([`set_tombstone_retention`]).
+    ///
+    /// [`set_tombstone_retention`]: Self::set_tombstone_retention
+    tombstone_retention: TombstoneRetention,
     /// The stamp log of a durable store: `stamps.jsonl` next to the WAL, one
     /// `[target, stamp]` line per stamp set, appended as stamps are set and
     /// rewritten to one line per live entity on open, on WAL compaction and
@@ -2702,6 +2730,7 @@ impl NativeGraph {
     /// ([`persist_stamp`](Self::persist_stamp)).
     #[cfg(not(target_arch = "wasm32"))]
     fn checkpoint_tombstones(&self) {
+        self.prune_tombstones();
         if self.is_read_only() {
             return;
         }
@@ -2728,7 +2757,9 @@ impl NativeGraph {
 
     /// No durable sidecar on wasm (no WAL); tombstones are in-memory only.
     #[cfg(target_arch = "wasm32")]
-    fn checkpoint_tombstones(&self) {}
+    fn checkpoint_tombstones(&self) {
+        self.prune_tombstones();
+    }
 
     /// The stamp governing `target`'s current LWW state - its live stamp if the
     /// entity exists, otherwise its tombstone stamp if it was deleted, else
@@ -4345,6 +4376,7 @@ impl NativeGraph {
             clock: std::sync::Mutex::new(HlcClock::new()),
             stamps: RwLock::new(StampTable::default()),
             tombstones: RwLock::new(HashMap::new()),
+            tombstone_retention: TombstoneRetention::default(),
             #[cfg(not(target_arch = "wasm32"))]
             stamp_log: std::sync::Mutex::new(None),
             #[cfg(not(target_arch = "wasm32"))]
@@ -4870,6 +4902,7 @@ impl NativeGraph {
             // Restore the tombstone checkpoint so deletes survive a restart and a
             // peer cannot resurrect a deleted entity on the next sync (issue #389).
             tombstones: RwLock::new(load_tombstones(&tombstones_path, seal_key.as_deref())),
+            tombstone_retention: TombstoneRetention::default(),
             stamp_log: std::sync::Mutex::new(stamp_log),
             // Hold the exclusive-open lock for this handle's lifetime (#455).
             _lock: lock,
@@ -4990,6 +5023,8 @@ impl NativeGraph {
         let bytes_after = std::fs::metadata(&sink.path).ok().map(|m| m.len());
         drop(sink);
         drop(inner);
+        // Tombstones past the retention go with the history they answer.
+        self.checkpoint_tombstones();
         // Compact the stamp log alongside (best-effort, as on open).
         let mut log = self.stamp_log.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(current) = log.as_mut() {
@@ -5918,6 +5953,53 @@ impl NativeGraph {
             history: self.conflicts.history.load(Relaxed),
             merged: self.conflicts.merged.load(Relaxed),
         }
+    }
+
+    /// How long the tombstone of a deleted node or relationship is kept:
+    /// `None` keeps it for ever (the default), `Some(d)` forgets a tombstone
+    /// once its stamp is older than `d`, now and whenever tombstones are
+    /// written down (after a delete, a merge or a WAL compaction).
+    ///
+    /// A tombstone is what [`delta_since`](Self::delta_since) sends a peer so
+    /// that the peer deletes the record too. Forgetting it is safe for every
+    /// peer that merged within the retention; one that merges later may send
+    /// the deleted record back as an older write, and it is written again,
+    /// as with Cassandra's `gc_grace_seconds`. A store that never merges with
+    /// peers (log-shipping replicas do not need tombstones) can keep none:
+    /// `Some(Duration::ZERO)`.
+    ///
+    /// ```
+    /// # use std::time::Duration;
+    /// # use drevo_core::delta::VersionVector;
+    /// # use drevo_core::engine::GraphEngine;
+    /// # use drevo_core::model::{NewNode, Properties};
+    /// # use drevo_core::native::NativeGraph;
+    /// let g = NativeGraph::new();
+    /// g.set_tombstone_retention(Some(Duration::ZERO));
+    /// let n = g.create_node(NewNode { kind: "Note".into(), title: "draft".into(),
+    ///     body: String::new(), body_html: String::new(),
+    ///     properties: Properties::default() }).unwrap();
+    /// g.delete_node(n.id).unwrap();
+    /// assert!(g.delta_since(&VersionVector::new()).changes.is_empty());
+    /// ```
+    pub fn set_tombstone_retention(&self, keep: Option<std::time::Duration>) {
+        self.tombstone_retention.set(keep);
+        self.checkpoint_tombstones();
+    }
+
+    /// Forget the tombstones older than the retention; whether any went.
+    fn prune_tombstones(&self) -> bool {
+        let Some(keep) = self.tombstone_retention.get() else {
+            return false;
+        };
+        let cutoff = crate::model::now_ms().saturating_sub(keep);
+        let mut tombstones = self.tombstones.write().unwrap_or_else(|e| e.into_inner());
+        let before = tombstones.len();
+        tombstones.retain(|_, tomb| tomb.stamp.hlc().wall_ms() > cutoff);
+        if tombstones.capacity() > 2 * tombstones.len() + 16 {
+            tombstones.shrink_to_fit();
+        }
+        tombstones.len() != before
     }
 
     /// Keep at most the conflict sets of the newest `commits` commits
