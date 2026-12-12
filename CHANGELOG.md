@@ -554,6 +554,16 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Fixed
 
+- **A `drevo.path.timetable` search holds about a third of the memory it
+  did** (issue #942). A search keeps what it reads of each stop it reaches.
+  Per stop it kept a map from every trip id to a list of its own, a set of
+  every ridden trip entry keyed by 32 bytes, and a list of hops per boarded
+  trip. A stop now keeps one list of its departures ordered by trip, and a
+  round keeps its ridden entries in 16 bytes and its hops in one list. On a
+  network of 3,000 stops and 180,000 departures, one search peaks at 14 MB
+  instead of 38 MB: 77 bytes per departure instead of 212. The journeys are
+  the same.
+
 - **The property-value index takes 115 bytes per value instead of 301**
   (issue #953). It kept each value several times: as a posting, again in
   the forward index under a copy of its key, again for range scans and
