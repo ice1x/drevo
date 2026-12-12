@@ -464,13 +464,48 @@ fn a_scan_on_disk_holds_only_the_rows_it_keeps() {
     }
 }
 
+/// A `RETURN` right after the `MATCH`, sorted or not, holds what it returns
+/// and its sort keys, not the records the rows were made of.
+#[test]
+fn a_return_on_disk_holds_only_what_it_returns() {
+    let _one = serial();
+    let d = tempfile::tempdir().unwrap();
+    {
+        let db = open(d.path(), Storage::Memory);
+        write_journal(&db);
+        db.graph().compact_wal().unwrap();
+    }
+    let db = open(d.path(), Storage::Disk(ValueCache::new(CACHE)));
+    // A `WITH` keeps every row before the `RETURN`: what holding them costs.
+    let (all, rows) = scan_peak(&db, "MATCH (e:Entry) WITH e RETURN e.i");
+    assert_eq!(rows.len(), 1_500);
+    for q in [
+        "MATCH (e:Entry) RETURN e.i",
+        "MATCH (e:Entry) RETURN e.i ORDER BY e.i DESC",
+        "MATCH (e:Entry) RETURN e.i AS i ORDER BY size(e.body), i",
+        "MATCH (e:Entry)-[:RECALLS]->(f) RETURN e.i, f.i ORDER BY f.i, e.i",
+        "MATCH (e:Entry) RETURN DISTINCT e.i % 10 AS k ORDER BY k",
+    ] {
+        let (held, rows) = scan_peak(&db, q);
+        eprintln!("{q}: {:.2} MB (every row kept {:.2} MB)", mb(held), mb(all));
+        assert!(!rows.is_empty(), "{q}");
+        assert!(
+            held * 4 < all,
+            "{q} holds {:.2} MB, keeping every row {:.2} MB",
+            mb(held),
+            mb(all)
+        );
+    }
+}
+
 #[test]
 fn an_aggregate_on_disk_holds_none_of_the_rows_it_folds() {
     let _one = serial();
     let d = tempfile::tempdir().unwrap();
     drop(loaded(d.path(), Storage::Memory));
     let db = open(d.path(), Storage::Disk(ValueCache::new(CACHE)));
-    let (all, rows) = scan_peak(&db, "MATCH ()-[h:HOP]->() RETURN h.dep");
+    // A `WITH` keeps every row before the `RETURN`: what holding them costs.
+    let (all, rows) = scan_peak(&db, "MATCH ()-[h:HOP]->() WITH h RETURN h.dep");
     assert_eq!(rows.len(), HOPS as usize);
     // Every row passes the WHERE and is folded into one count or a few
     // groups: none of them has to stay.
@@ -514,11 +549,11 @@ fn an_aggregate_on_disk_holds_none_of_the_rows_it_folds() {
         ),
     ] {
         let (held, rows) = scan_peak(&db, q);
-        eprintln!("{q}: {:.2} MB (every list {:.2} MB)", mb(held), mb(all));
+        eprintln!("{q}: {:.2} MB (every row kept {:.2} MB)", mb(held), mb(all));
         assert_eq!(rows, want, "{q}");
         assert!(
             held * 4 < all,
-            "{q} holds {:.2} MB, returning every list {:.2} MB",
+            "{q} holds {:.2} MB, keeping every row {:.2} MB",
             mb(held),
             mb(all)
         );
