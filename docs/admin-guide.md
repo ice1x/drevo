@@ -46,7 +46,7 @@ redb file, so it never contends for redb's single-process lock).
 | `DREVO_HTTP_FORMATS` | `json` | Body formats the HTTP API offers next to JSON: a comma list of `json`, `cbor`, `msgpack`. See [Binary HTTP bodies](#binary-http-bodies-cbor-messagepack-opt-in). A format the binary was built without is rejected at startup. |
 | `DREVO_WAL_FORMAT` | `json` | Encoding of the write-ahead log: `json`, `cbor`, `msgpack`, `cbor-compact` (CBOR with the built-in field names as small integers), `cbor-zstd` or `cbor-compact-zstd` (the same, each record compressed with zstd). See [Write-ahead-log format](#write-ahead-log-format-opt-in). |
 | `DREVO_STORAGE` | `memory` | Where databases keep the values of their records (properties, titles, bodies): `memory`, or `disk` to keep them in the write-ahead log and read them back through a cache. See [Record values on disk](#record-values-on-disk-opt-in). |
-| `DREVO_VALUE_CACHE_MB` | `64` | With `DREVO_STORAGE=disk`: the size in megabytes of the one cache every database reads its values through. |
+| `DREVO_VALUE_CACHE_MB` | `64` | The size in megabytes of the one cache every database on disk reads its values through: all of them with `DREVO_STORAGE=disk`, and those created with `OPTIONS {storage: 'disk'}`. |
 | `DREVO_READ_ONLY` | `false` | Serve every database read-only. See [Read-only databases](#read-only-databases). |
 | `DREVO_AUDIT_LOG` | `off` | Security audit log: `off`, `stdout`, or a file path. See [Audit log](#audit-log). Needs the `auth` feature. |
 | `DREVO_AUDIT_QUERY_TEXT` | `false` | Add a refused statement's text to its audit event. |
@@ -840,6 +840,23 @@ past it makes room first. An encrypted database keeps its values encrypted on
 disk. The setting applies to every database the server opens, and can be
 changed between restarts: the log is the same in both modes.
 
+One database can keep its values otherwise than the rest. `CREATE DATABASE`
+takes the storage in its options: a database of street routes whose
+procedures read every road can stay in memory on a server with
+`DREVO_STORAGE=disk`, and a large archive can go to disk on a server in
+memory:
+
+```text
+CREATE DATABASE roads OPTIONS {storage: 'memory'}
+CREATE DATABASE archive OPTIONS {storage: 'disk'}
+```
+
+The choice is kept next to the database's log, in `storage.json`, and holds
+after every restart whatever `DREVO_STORAGE` says then. A database created
+without it follows `DREVO_STORAGE`, as before. Every database on disk reads
+through the same cache of `DREVO_VALUE_CACHE_MB` megabytes, on a server in
+memory too; a database in memory never reads through it.
+
 ### Upgrading a server
 
 A new image opens the data directory of an earlier one as it is: the write-ahead log keeps
@@ -1137,7 +1154,7 @@ on them, over HTTP (`POST /cypher`) and over Bolt alike:
 | Command | What it does |
 |---|---|
 | `SHOW DATABASES` | Lists the databases with their access (`read-write` or `read-only`). |
-| `CREATE DATABASE <name> [IF NOT EXISTS]` | Creates a database. |
+| `CREATE DATABASE <name> [IF NOT EXISTS] [OPTIONS {storage: 'memory' \| 'disk'}]` | Creates a database; `storage` keeps its record values in memory or on disk whatever `DREVO_STORAGE` says (see [Record values on disk](#record-values-on-disk-opt-in)). |
 | `ALTER DATABASE <name> SET ACCESS READ ONLY \| READ WRITE` | Switches its access (see [Read-only databases](#read-only-databases)). |
 | `USE <name> <statement>` | Runs the statement on that database. |
 

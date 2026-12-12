@@ -15,7 +15,7 @@
 //!
 //! ```text
 //! SHOW DATABASES
-//! CREATE DATABASE <name> [IF NOT EXISTS]
+//! CREATE DATABASE <name> [IF NOT EXISTS] [OPTIONS {key: 'value', ...}]
 //! ALTER DATABASE <name> SET ACCESS READ ONLY | READ WRITE
 //! USE <name>                 -- select only
 //! USE <name> <query>         -- run <query> against <name>
@@ -28,13 +28,16 @@
 pub enum AdminCommand {
     /// `SHOW DATABASES` - list every database in the catalog.
     ShowDatabases,
-    /// `CREATE DATABASE <name> [IF NOT EXISTS]`.
+    /// `CREATE DATABASE <name> [IF NOT EXISTS] [OPTIONS {key: 'value', ...}]`.
     CreateDatabase {
         /// Requested database name (validated by the catalog, not here).
         name: String,
         /// `IF NOT EXISTS` present - a pre-existing name is a no-op, not an
         /// error.
         if_not_exists: bool,
+        /// The `OPTIONS` map as written, in order (keys and values are
+        /// checked by the catalog, not here): `storage: 'memory' | 'disk'`.
+        options: Vec<(String, String)>,
     },
     /// `ALTER DATABASE <name> SET ACCESS READ ONLY | READ WRITE`.
     AlterDatabaseAccess {
@@ -74,20 +77,41 @@ pub fn parse(input: &str) -> Option<AdminCommand> {
             if !words.next()?.eq_ignore_ascii_case("DATABASE") {
                 return None; // e.g. `CREATE (n) …` - a real graph write.
             }
-            let name = words.next()?.trim_end_matches(';').to_string();
-            // Only a trailing `IF NOT EXISTS` (or nothing) is accepted; any
-            // other tail flows to the parser to fail with a clear error.
-            let tail: Vec<String> = words
-                .map(|w| w.trim_end_matches(';').to_ascii_uppercase())
-                .collect();
-            let if_not_exists = match tail.as_slice() {
-                [] => false,
-                [a, b, c] if a == "IF" && b == "NOT" && c == "EXISTS" => true,
-                _ => return None,
+            // Only `IF NOT EXISTS` and then `OPTIONS {…}` may follow the
+            // name; any other tail flows to the parser to fail with a clear
+            // error.
+            let rest = s.strip_suffix(';').unwrap_or(s);
+            let rest = after_words(rest, 2)?;
+            let name_end = rest
+                .find(|c: char| c.is_whitespace() || c == ';')
+                .unwrap_or(rest.len());
+            let name = rest[..name_end].to_string();
+            if name.is_empty() {
+                return None;
+            }
+            let mut rest = rest[name_end..].trim_start();
+            let if_not_exists = match keywords(rest, &["IF", "NOT", "EXISTS"]) {
+                Some(after) => {
+                    rest = after;
+                    true
+                }
+                None => false,
             };
+            let options = match keywords(rest, &["OPTIONS"]) {
+                Some(after) => {
+                    let (options, after) = option_map(after)?;
+                    rest = after;
+                    options
+                }
+                None => Vec::new(),
+            };
+            if !rest.trim().is_empty() {
+                return None;
+            }
             Some(AdminCommand::CreateDatabase {
                 name,
                 if_not_exists,
+                options,
             })
         }
         "ALTER" => {
@@ -131,6 +155,66 @@ pub fn parse(input: &str) -> Option<AdminCommand> {
     }
 }
 
+/// `s` after its first `n` whitespace-separated words, trimmed at the start.
+fn after_words(s: &str, n: usize) -> Option<&str> {
+    let mut rest = s.trim_start();
+    for _ in 0..n {
+        let end = rest.find(char::is_whitespace)?;
+        rest = rest[end..].trim_start();
+    }
+    Some(rest)
+}
+
+/// `s` after `words` (case-insensitive, each a whole word), or `None` when it
+/// does not start with them.
+fn keywords<'a>(s: &'a str, words: &[&str]) -> Option<&'a str> {
+    let mut rest = s.trim_start();
+    for word in words {
+        let head = rest.get(..word.len())?;
+        let next = rest[word.len()..].chars().next();
+        if !head.eq_ignore_ascii_case(word) || next.is_some_and(|c| c.is_alphanumeric() || c == '_')
+        {
+            return None;
+        }
+        rest = rest[word.len()..].trim_start();
+    }
+    Some(rest)
+}
+
+/// A map of quoted strings, `{key: 'value', `key`: "value"}`, at the start
+/// of `s`: its entries in order, and what follows it.
+fn option_map(s: &str) -> Option<(Vec<(String, String)>, &str)> {
+    let mut rest = s.trim_start().strip_prefix('{')?.trim_start();
+    let mut entries = Vec::new();
+    if let Some(after) = rest.strip_prefix('}') {
+        return Some((entries, after));
+    }
+    loop {
+        let (key, after) = if let Some(quoted) = rest.strip_prefix('`') {
+            let end = quoted.find('`')?;
+            (&quoted[..end], &quoted[end + 1..])
+        } else {
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            (&rest[..end], &rest[end..])
+        };
+        if key.is_empty() {
+            return None;
+        }
+        let after = after.trim_start().strip_prefix(':')?.trim_start();
+        let quote = after.chars().next().filter(|c| *c == '\'' || *c == '"')?;
+        let body = &after[1..];
+        let end = body.find(quote)?;
+        entries.push((key.to_string(), body[..end].to_string()));
+        rest = body[end + 1..].trim_start();
+        if let Some(after) = rest.strip_prefix('}') {
+            return Some((entries, after));
+        }
+        rest = rest.strip_prefix(',')?.trim_start();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,30 +243,85 @@ mod tests {
             parse("CREATE DATABASE foo"),
             Some(AdminCommand::CreateDatabase {
                 name: "foo".into(),
-                if_not_exists: false
+                if_not_exists: false,
+                options: vec![],
             })
         );
         assert_eq!(
             parse("create database Bar_2"),
             Some(AdminCommand::CreateDatabase {
                 name: "Bar_2".into(),
-                if_not_exists: false
+                if_not_exists: false,
+                options: vec![],
             })
         );
         assert_eq!(
             parse("CREATE DATABASE foo IF NOT EXISTS"),
             Some(AdminCommand::CreateDatabase {
                 name: "foo".into(),
-                if_not_exists: true
+                if_not_exists: true,
+                options: vec![],
             })
         );
         assert_eq!(
             parse("CREATE DATABASE foo;"),
             Some(AdminCommand::CreateDatabase {
                 name: "foo".into(),
-                if_not_exists: false
+                if_not_exists: false,
+                options: vec![],
             })
         );
+    }
+
+    #[test]
+    fn create_database_with_options() {
+        let create = |if_not_exists, options: &[(&str, &str)]| {
+            Some(AdminCommand::CreateDatabase {
+                name: "transit".into(),
+                if_not_exists,
+                options: options
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect(),
+            })
+        };
+        assert_eq!(
+            parse("CREATE DATABASE transit OPTIONS {storage: 'disk'}"),
+            create(false, &[("storage", "disk")])
+        );
+        assert_eq!(
+            parse("create database transit if not exists options {storage:\"memory\"};"),
+            create(true, &[("storage", "memory")])
+        );
+        assert_eq!(
+            parse("CREATE DATABASE transit OPTIONS { `storage` : 'disk' , cache: 'big' }"),
+            create(false, &[("storage", "disk"), ("cache", "big")])
+        );
+        assert_eq!(
+            parse("CREATE DATABASE transit OPTIONS {}"),
+            create(false, &[])
+        );
+        // A value may hold spaces, commas and the other quote.
+        assert_eq!(
+            parse("CREATE DATABASE transit OPTIONS {note: 'a, \"b\" c'}"),
+            create(false, &[("note", "a, \"b\" c")])
+        );
+    }
+
+    #[test]
+    fn malformed_options_are_not_a_database_command() {
+        for q in [
+            "CREATE DATABASE transit OPTIONS",
+            "CREATE DATABASE transit OPTIONS storage: 'disk'",
+            "CREATE DATABASE transit OPTIONS {storage: 'disk'",
+            "CREATE DATABASE transit OPTIONS {storage: disk}",
+            "CREATE DATABASE transit OPTIONS {storage 'disk'}",
+            "CREATE DATABASE transit OPTIONS {storage: 'disk'} NOW",
+            "CREATE DATABASE transit OPTIONS {storage: 'disk',}",
+            "CREATE DATABASE transit OPTIONS {storage: 'disk'} IF NOT EXISTS",
+        ] {
+            assert_eq!(parse(q), None, "{q}");
+        }
     }
 
     #[test]
