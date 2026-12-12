@@ -554,6 +554,16 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Fixed
 
+- **The property-value index takes 115 bytes per value instead of 301**
+  (issue #953). It kept each value several times: as a posting, again in
+  the forward index under a copy of its key, again for range scans and
+  once more for the keys that block them. Now each value is kept once in
+  its posting and once in its node's entry under a numbered key, a string
+  is shared between the two, and an integer is looked up in the ordered map
+  that serves its ranges. On the #927 timetable at scale 4 (64,000 stops)
+  the index goes from 95 MB to about 36 MB. Lookups and range scans answer
+  the same.
+
 - **A `RETURN` after a `MATCH` holds what it returns, not the rows**
   (issue #944). `MATCH (e:Entry) RETURN e.title ORDER BY e.title` kept
   every matched row, each with the whole record, until it sorted them; now
