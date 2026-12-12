@@ -554,6 +554,16 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Fixed
 
+- **Deleted records no longer leave tombstones behind for ever** (issue
+  #941). Each node or relationship deleted through the REST API left a
+  tombstone in memory and in `tombstones.json`, rewritten in full on every
+  delete: a store that deleted and wrote the same 1,000 stops each day grew
+  by 167 KB a day and slowed down quadratically. The server merges with no
+  peers, so it now keeps none (the sidecar stays at 2 bytes). In
+  drevo-core: `NativeGraph::set_tombstone_retention` (`None`, the default,
+  keeps tombstones for ever for peer merges with `delta_since` /
+  `apply_delta`; `Some(d)` forgets those older than `d`).
+
 - **An aggregate folds the rows a `MATCH` makes as they come** (issue
   #944). When the clause after a `MATCH` is a `RETURN` or `WITH` whose
   aggregates are plain `count`, `sum`, `avg`, `min`, `max`, `collect` or

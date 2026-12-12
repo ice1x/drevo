@@ -817,6 +817,9 @@ impl NativeService {
                 let _ = e;
             }
         }
+        // A drevo server merges with no peers (its replicas ship the log),
+        // so the tombstones of deleted records serve nothing (#941).
+        graph.set_tombstone_retention(Some(std::time::Duration::ZERO));
         let indexes = RwLock::new(ServiceIndexes::synced_over(
             &graph,
             path_indexes.specs(),
@@ -896,6 +899,7 @@ impl NativeService {
     /// in-memory graph, for tests and embedded use.
     pub fn in_memory() -> Self {
         let graph = NativeGraph::new();
+        graph.set_tombstone_retention(Some(std::time::Duration::ZERO));
         let indexes = RwLock::new(ServiceIndexes::synced_over(
             &graph,
             Vec::new(),
