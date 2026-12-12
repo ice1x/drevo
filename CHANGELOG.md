@@ -554,6 +554,14 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Fixed
 
+- **An aggregate inside an expression folds rows as they come** (issue
+  #944). `RETURN count(n) + 1`, `CASE WHEN max(x) > 0 ...`,
+  `size(collect(x))` and the like right after a `MATCH` held every row
+  until the statement answered, like a `WITH` that keeps them; now each
+  aggregate in them folds rows one at a time, as a bare `count(n)` did.
+  With `DREVO_STORAGE=disk`, such a query over 3,000 timetable hops holds
+  0.7 MB instead of 12 MB. The answers are the same.
+
 - **A value read from the disk cache no longer costs a reshuffle** (issue
   #942, part 1). With `DREVO_STORAGE=disk`, every read of a cached record
   moved it to the front of a sorted recency list, which allocated and took

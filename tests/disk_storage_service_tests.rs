@@ -495,6 +495,23 @@ fn an_aggregate_on_disk_holds_none_of_the_rows_it_folds() {
                 vec![Value::Integer(1), Value::Integer(HOPS / 2)],
             ],
         ),
+        // An aggregate inside an expression folds too.
+        (
+            "MATCH ()-[h:HOP]->() RETURN count(h) + 1, \
+               CASE WHEN max(h.h) > 0 THEN 'many' ELSE 'one' END, size(collect(h.h))",
+            vec![vec![
+                Value::Integer(HOPS + 1),
+                Value::String("many".into()),
+                Value::Integer(HOPS),
+            ]],
+        ),
+        (
+            "MATCH ()-[h:HOP]->() RETURN h.h % 2 AS odd, count(h) * 10 + 1 ORDER BY odd",
+            vec![
+                vec![Value::Integer(0), Value::Integer(HOPS / 2 * 10 + 1)],
+                vec![Value::Integer(1), Value::Integer(HOPS / 2 * 10 + 1)],
+            ],
+        ),
     ] {
         let (held, rows) = scan_peak(&db, q);
         eprintln!("{q}: {:.2} MB (every list {:.2} MB)", mb(held), mb(all));
