@@ -2,6 +2,7 @@
 //! criterion 7): a database keeps its record values where it was created to,
 //! whatever `DREVO_STORAGE` says for the rest, across restarts; one in memory
 //! next to one on disk never reads through the cache.
+#![cfg(all(feature = "http", not(target_arch = "wasm32")))]
 
 use std::collections::HashMap;
 use std::path::Path;
