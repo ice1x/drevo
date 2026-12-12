@@ -822,7 +822,13 @@ or property) answers the same question without reading every record.
 Queries answer the same in both modes. A value not in the cache costs one
 read of its record from the log, so a query that reads values of many
 records that are not cached is slower than in memory; traversal that only
-follows links is not. An encrypted database keeps its values encrypted on
+follows links is not. A value in the cache costs a lookup: on a grid of
+40,000 junctions and 160,000 roads, 30 weighted routes that read the cost of
+every road they pass take 0.30 s in memory and 0.49 s on disk once the
+cache holds the roads (1.6 s with a cache of 64 MB, which holds about two
+thirds of them). Give the cache room for the values the busiest queries
+read. When it is full, a record no query read since the cache last went
+past it makes room first. An encrypted database keeps its values encrypted on
 disk. The setting applies to every database the server opens, and can be
 changed between restarts: the log is the same in both modes.
 

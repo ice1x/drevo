@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::Mutex;
 
-use drevo_core::model::{EdgePatch, NewEdge, NewNode, NodePatch, Properties};
+use drevo_core::model::{Direction, EdgePatch, NewEdge, NewNode, NodePatch, Properties};
 use drevo_core::native::{NativeGraph, Storage, ValueCache};
 use drevo_core::wal_format::WalFormat;
 use serde_json::json;
@@ -23,6 +23,8 @@ struct Counting;
 static LIVE: AtomicIsize = AtomicIsize::new(0);
 /// The most `LIVE` has been since [`reset_peak`].
 static PEAK: AtomicIsize = AtomicIsize::new(0);
+/// How many allocations were made, ever.
+static ALLOCS: AtomicU64 = AtomicU64::new(0);
 
 // SAFETY: every call is forwarded to `System` unchanged; the counter is
 // bookkeeping only.
@@ -30,6 +32,7 @@ unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: forwarded with the caller's layout.
         let p = unsafe { System.alloc(layout) };
+        ALLOCS.fetch_add(1, Ordering::Relaxed);
         if !p.is_null() {
             let now = LIVE.fetch_add(layout.size() as isize, Ordering::Relaxed);
             PEAK.fetch_max(now + layout.size() as isize, Ordering::Relaxed);
@@ -46,6 +49,7 @@ unsafe impl GlobalAlloc for Counting {
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         // SAFETY: forwarded with the caller's arguments.
         let p = unsafe { System.realloc(ptr, layout, new_size) };
+        ALLOCS.fetch_add(1, Ordering::Relaxed);
         if !p.is_null() {
             let grow = new_size as isize - layout.size() as isize;
             let now = LIVE.fetch_add(grow, Ordering::Relaxed);
@@ -312,6 +316,52 @@ fn reading_everything_stays_within_the_cache() {
         "{:.2} MB held after reading, the cache is {:.2} MB",
         mb(after_reads),
         mb(CACHE as isize)
+    );
+}
+
+/// A path search reads the same relationships again and again (#942): a
+/// record the cache holds is handed back as it is, without the cache
+/// allocating to note that it was used.
+#[test]
+fn reading_records_the_cache_holds_allocates_nothing() {
+    let _one = serial();
+    let dir = TmpDir::new();
+    let stops = {
+        let g = open(dir.path(), disk());
+        write(&g)
+    };
+    let g = open(dir.path(), Storage::Disk(ValueCache::new(64 << 20)));
+    let read_all = |g: &NativeGraph| {
+        let mut runs = 0;
+        for id in &stops {
+            drevo_core::engine::GraphEngine::for_each_edge_of(
+                g,
+                *id,
+                Direction::Outgoing,
+                &mut |e| {
+                    runs += e
+                        .properties
+                        .get("dep")
+                        .map_or(0, |d| d.as_array().map_or(0, Vec::len));
+                },
+            )
+            .unwrap();
+        }
+        runs
+    };
+    assert_eq!(read_all(&g), (HOPS * RUNS as u64) as usize);
+    let misses = g.value_cache_stats().misses;
+    let before = ALLOCS.load(Ordering::Relaxed);
+    for _ in 0..5 {
+        read_all(&g);
+    }
+    let allocs = ALLOCS.load(Ordering::Relaxed) - before;
+    let stats = g.value_cache_stats();
+    assert_eq!(stats.misses, misses, "every record was cached: {stats:?}");
+    assert!(
+        allocs < 100,
+        "{allocs} allocations to read {} cached records",
+        5 * HOPS
     );
 }
 

@@ -26,9 +26,11 @@ pub enum Storage {
     Disk(ValueCache),
 }
 
-/// A cache of record values read back from disk, within a byte budget,
-/// least recently used out first. Cloning it shares it: graphs opened with
-/// the same cache share one budget.
+/// A cache of record values read back from disk, within a byte budget.
+/// When it is full, a record not read since the last time the eviction
+/// passed it goes out first (the CLOCK approximation of least recently
+/// used), so a read of a cached record only marks it. Cloning it shares it:
+/// graphs opened with the same cache share one budget.
 #[derive(Clone)]
 pub struct ValueCache(pub(crate) Arc<DiskValues>);
 
@@ -81,7 +83,7 @@ pub struct ValueCacheStats {
 pub(crate) use on_disk::*;
 
 mod on_disk {
-    use std::collections::{BTreeMap, HashMap};
+    use std::collections::HashMap;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -371,23 +373,115 @@ mod on_disk {
     struct Entry {
         value: Cached,
         bytes: usize,
-        tick: u64,
+        /// Its place on the [`Lru::ring`].
+        slot: usize,
+        /// Read since the eviction last passed it.
+        used: bool,
     }
+
+    type Key = (u64, u64, u32);
 
     /// What the cache spends to keep one record, next to the record: its
     /// slot in the lookup table and in the recency order, and the `Arc`.
     const ENTRY_OVERHEAD: usize = 128;
 
+    /// The cached records and the ring the eviction goes round (CLOCK): a
+    /// read marks a record used; the eviction clears the mark of a used
+    /// record and passes on, and takes out the first one it finds unmarked.
+    /// A read so costs a lookup and a flag, with nothing to reorder.
     #[derive(Default)]
     struct Lru {
-        entries: HashMap<(u64, u64, u32), Entry>,
-        order: BTreeMap<u64, (u64, u64, u32)>,
+        entries: HashMap<Key, Entry>,
+        /// The key in each slot; `None` for a free slot.
+        ring: Vec<Option<Key>>,
+        /// Free slots of `ring`.
+        free: Vec<usize>,
+        /// The next slot the eviction looks at.
+        hand: usize,
         bytes: usize,
-        tick: u64,
+    }
+
+    impl Lru {
+        /// Keep `value` under `key`, replacing what was there.
+        fn insert(&mut self, key: Key, value: Cached, bytes: usize, used: bool) {
+            if let Some(entry) = self.entries.get_mut(&key) {
+                self.bytes = self.bytes - entry.bytes + bytes;
+                entry.value = value;
+                entry.bytes = bytes;
+                entry.used |= used;
+                return;
+            }
+            let slot = match self.free.pop() {
+                Some(slot) => {
+                    self.ring[slot] = Some(key);
+                    slot
+                }
+                None => {
+                    self.ring.push(Some(key));
+                    self.ring.len() - 1
+                }
+            };
+            self.entries.insert(
+                key,
+                Entry {
+                    value,
+                    bytes,
+                    slot,
+                    used,
+                },
+            );
+            self.bytes += bytes;
+        }
+
+        /// Take out records until they take at most `capacity` bytes.
+        fn evict_to(&mut self, capacity: usize) {
+            while self.bytes > capacity && !self.entries.is_empty() {
+                if self.hand >= self.ring.len() {
+                    self.hand = 0;
+                }
+                let slot = self.hand;
+                self.hand += 1;
+                let Some(key) = self.ring[slot] else {
+                    continue;
+                };
+                let Some(entry) = self.entries.get_mut(&key) else {
+                    continue;
+                };
+                if entry.used {
+                    entry.used = false;
+                    continue;
+                }
+                let bytes = entry.bytes;
+                self.entries.remove(&key);
+                self.ring[slot] = None;
+                self.free.push(slot);
+                self.bytes -= bytes;
+            }
+        }
+
+        /// Give back the room of a ring that lost most of its records:
+        /// the records left take the first slots, in the order they had.
+        fn compact(&mut self) {
+            crate::map_room::shrink_if_sparse(&mut self.entries);
+            let len = self.ring.len();
+            if len <= 1024 || self.free.len() < len * 3 / 4 {
+                return;
+            }
+            let mut ring = Vec::with_capacity(self.entries.len());
+            for key in self.ring.iter().flatten() {
+                if let Some(entry) = self.entries.get_mut(key) {
+                    entry.slot = ring.len();
+                    ring.push(Some(*key));
+                }
+            }
+            self.ring = ring;
+            self.free = Vec::new();
+            self.hand = 0;
+        }
     }
 
     /// The records of a [`super::Storage::Disk`] graph read back from disk,
-    /// least recently used first out, within a byte budget.
+    /// within a byte budget (see [`Lru`]).
     pub(crate) struct DiskValues {
         capacity: usize,
         lru: Mutex<Lru>,
@@ -417,13 +511,9 @@ mod on_disk {
             let key = loc.key();
             {
                 let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
-                lru.tick += 1;
-                let tick = lru.tick;
                 if let Some(entry) = lru.entries.get_mut(&key) {
                     let found = T::from_cached(&entry.value);
-                    let old = std::mem::replace(&mut entry.tick, tick);
-                    lru.order.remove(&old);
-                    lru.order.insert(tick, key);
+                    entry.used = true;
                     if found.is_some() {
                         self.hits.fetch_add(1, Ordering::Relaxed);
                         return found;
@@ -438,7 +528,8 @@ mod on_disk {
             let wanted = loc.index as usize;
             let mut found = None;
             let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
-            // The wanted record last, so it is the most recently used.
+            // The wanted record last and marked used: the eviction takes
+            // its neighbours, which no one asked for yet, before it.
             let mut records: Vec<(usize, Cached)> = ops
                 .into_iter()
                 .enumerate()
@@ -456,32 +547,10 @@ mod on_disk {
                 if bytes > self.capacity {
                     continue;
                 }
-                lru.tick += 1;
-                let tick = lru.tick;
-                let k = (key.0, key.1, i as u32);
-                if let Some(old) = lru.entries.insert(
-                    k,
-                    Entry {
-                        value: record,
-                        bytes,
-                        tick,
-                    },
-                ) {
-                    lru.order.remove(&old.tick);
-                    lru.bytes -= old.bytes;
-                }
-                lru.order.insert(tick, k);
-                lru.bytes += bytes;
-                while lru.bytes > self.capacity {
-                    let Some((_, oldest)) = lru.order.pop_first() else {
-                        break;
-                    };
-                    if let Some(gone) = lru.entries.remove(&oldest) {
-                        lru.bytes -= gone.bytes;
-                    }
-                }
+                lru.insert((key.0, key.1, i as u32), record, bytes, i == wanted);
+                lru.evict_to(self.capacity);
             }
-            crate::map_room::shrink_if_sparse(&mut lru.entries);
+            lru.compact();
             drop(lru);
             if found.is_none() {
                 self.read_errors.fetch_add(1, Ordering::Relaxed);
@@ -517,19 +586,21 @@ mod on_disk {
             let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
             let Lru {
                 entries,
-                order,
+                ring,
+                free,
                 bytes,
                 ..
             } = &mut *lru;
             entries.retain(|key, entry| {
                 let keep = key.0 != file;
                 if !keep {
-                    order.remove(&entry.tick);
+                    ring[entry.slot] = None;
+                    free.push(entry.slot);
                     *bytes -= entry.bytes;
                 }
                 keep
             });
-            crate::map_room::shrink_if_sparse(entries);
+            lru.compact();
         }
 
         /// Count a read that failed.
@@ -547,6 +618,117 @@ mod on_disk {
                 misses: self.misses.load(Ordering::Relaxed),
                 read_errors: self.read_errors.load(Ordering::Relaxed),
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::model::{Node, Properties};
+
+        fn node(id: u64) -> Cached {
+            Cached::Node(Arc::new(Node {
+                id,
+                uuid: [0; 16],
+                kind: "N".into(),
+                title: String::new(),
+                body: String::new(),
+                body_html: String::new(),
+                created_at: 0,
+                updated_at: 0,
+                properties: Properties::new(),
+            }))
+        }
+
+        fn key(i: u64) -> Key {
+            (1, i, 0)
+        }
+
+        fn held(lru: &Lru) -> Vec<u64> {
+            let mut ids: Vec<u64> = lru.entries.keys().map(|k| k.1).collect();
+            ids.sort_unstable();
+            ids
+        }
+
+        /// Every entry sits in the slot it names, and the free slots are
+        /// the empty ones.
+        fn consistent(lru: &Lru) {
+            for (k, e) in &lru.entries {
+                assert_eq!(lru.ring[e.slot], Some(*k));
+            }
+            let taken = lru.ring.iter().filter(|s| s.is_some()).count();
+            assert_eq!(taken, lru.entries.len());
+            assert_eq!(taken + lru.free.len(), lru.ring.len());
+            assert_eq!(
+                lru.bytes,
+                lru.entries.values().map(|e| e.bytes).sum::<usize>()
+            );
+        }
+
+        #[test]
+        fn a_record_read_since_the_eviction_passed_stays() {
+            let mut lru = Lru::default();
+            for i in 0..4 {
+                lru.insert(key(i), node(i), 10, false);
+            }
+            lru.entries.get_mut(&key(0)).unwrap().used = true;
+            lru.insert(key(4), node(4), 10, false);
+            lru.evict_to(40);
+            assert_eq!(held(&lru), [0, 2, 3, 4]);
+            consistent(&lru);
+        }
+
+        #[test]
+        fn when_every_record_was_read_the_eviction_goes_round_once() {
+            let mut lru = Lru::default();
+            for i in 0..4 {
+                lru.insert(key(i), node(i), 10, true);
+            }
+            lru.evict_to(30);
+            assert_eq!(held(&lru), [1, 2, 3]);
+            assert!(lru.entries.values().all(|e| !e.used));
+            consistent(&lru);
+        }
+
+        #[test]
+        fn the_records_stay_within_the_budget_and_reuse_free_slots() {
+            let mut lru = Lru::default();
+            for i in 0..1_000 {
+                lru.insert(key(i), node(i), 10, i % 3 == 0);
+                lru.evict_to(100);
+                assert!(lru.bytes <= 100);
+            }
+            assert_eq!(lru.entries.len(), 10);
+            assert!(lru.ring.len() <= 11, "{} slots", lru.ring.len());
+            consistent(&lru);
+        }
+
+        #[test]
+        fn writing_a_record_again_replaces_it_in_place() {
+            let mut lru = Lru::default();
+            lru.insert(key(1), node(1), 10, false);
+            lru.insert(key(1), node(1), 25, true);
+            assert_eq!(lru.entries.len(), 1);
+            assert_eq!(lru.bytes, 25);
+            assert!(lru.entries[&key(1)].used);
+            consistent(&lru);
+        }
+
+        #[test]
+        fn a_ring_that_lost_most_of_its_records_gives_the_room_back() {
+            let mut lru = Lru::default();
+            for i in 0..4_000 {
+                lru.insert(key(i), node(i), 10, false);
+            }
+            lru.evict_to(10 * 100);
+            lru.compact();
+            assert_eq!(lru.entries.len(), 100);
+            assert_eq!(lru.ring.len(), 100);
+            assert!(lru.free.is_empty());
+            consistent(&lru);
+            lru.evict_to(10 * 50);
+            assert_eq!(lru.entries.len(), 50);
+            consistent(&lru);
         }
     }
 }
