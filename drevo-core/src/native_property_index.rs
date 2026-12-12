@@ -57,6 +57,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use crate::id_set::IdSet;
 use crate::map_room::shrink_if_sparse;
@@ -127,56 +128,60 @@ pub enum RangeOp {
     Le,
 }
 
-/// A node's numeric value as it was indexed, so it can be removed later. Split
-/// by JSON number kind because integers and floats live in separate ordered
-/// maps (an integer is compared exactly; a float via [`TotalF64`]).
-#[derive(Clone, Copy)]
-enum NumEntry {
+/// One value a node was indexed under, kept so it can be removed later: the
+/// forward index. A string or boolean keeps its encoded bytes, shared with
+/// the posting they key; a number keeps itself, from which its posting is
+/// found again.
+///
+/// A string, boolean, list or map blocks range scans on its key: ordering a
+/// number against one is a type error in drevo. `null` is not indexed and
+/// does not block: `null <op> n` is `null` (the row filters out) rather than
+/// an error, so leaving it out never diverges.
+#[derive(Clone)]
+enum Indexed {
+    /// A string or boolean: an equality posting, and it blocks range scans.
+    Exact(Arc<[u8]>),
+    /// An integer: served for equality and ranges by the integer map.
     Int(i64),
+    /// A float: served for ranges by the float map.
     Float(TotalF64),
+    /// A list or map: only blocks range scans on its key.
+    Blocked,
 }
 
 /// A property-value index maintained by tailing a [`NativeGraph`]'s change-feed.
 /// See the module docs.
+///
+/// Each value a node holds is kept once in a posting and once in the node's
+/// forward entry, under an interned key number; an integer is looked up for
+/// equality in the same ordered map that serves its ranges.
 #[derive(Default)]
 pub struct NativePropertyIndex {
-    /// property key → (canonical value bytes → ids carrying it, ascending).
-    postings: HashMap<String, HashMap<Vec<u8>, IdSet>>,
-    /// node id → the `(key, value-bytes)` pairs it was indexed under (the
-    /// forward index, so a node can be removed or re-indexed cheaply).
-    docs: HashMap<u64, Vec<(String, Vec<u8>)>>,
-    /// `key → (integer value → ids)`, ordered, for range scans over integer
-    /// property values.
-    numeric_int: HashMap<String, BTreeMap<i64, IdSet>>,
+    /// Property key → its number in the maps below.
+    key_ids: HashMap<String, u32>,
+    /// `key → (encoded string / bool value → ids carrying it, ascending)`.
+    postings: HashMap<u32, HashMap<Arc<[u8]>, IdSet>>,
+    /// node id → the `(key, value)` entries it was indexed under (the forward
+    /// index, so a node can be removed or re-indexed cheaply).
+    docs: HashMap<u64, Box<[(u32, Indexed)]>>,
+    /// How many nodes in `docs` hold a value an equality lookup can find (a
+    /// string, boolean or integer): [`len`](Self::len).
+    findable: usize,
+    /// `key → (integer value → ids)`, ordered, for range scans and equality
+    /// lookups over integer property values.
+    numeric_int: HashMap<u32, BTreeMap<i64, IdSet>>,
     /// `key → (float value → ids)`, ordered, for range scans over floating-point
     /// property values.
-    numeric_float: HashMap<String, BTreeMap<TotalF64, IdSet>>,
-    /// node id → the numeric `(key, value)` entries it was indexed under, so a
-    /// node's contributions to the ordered maps can be removed.
-    numeric_docs: HashMap<u64, Vec<(String, NumEntry)>>,
+    numeric_float: HashMap<u32, BTreeMap<TotalF64, IdSet>>,
     /// `key → count of nodes holding a **non-numeric, non-null** value` there
     /// (string / bool / list / map). A range scan is refused for any such key:
     /// in drevo, ordering a number against one of those raises a type error, and
     /// serving the range from the numeric maps would silently *exclude* the
     /// offending node instead - turning an error into a wrong success. Only a
     /// purely numeric (plus optionally null) key is range-served.
-    range_blocked: HashMap<String, u64>,
-    /// node id → the keys it contributes a range-blocking value to, so the
-    /// [`range_blocked`](Self::range_blocked) counts can be decremented on remove.
-    blocked_docs: HashMap<u64, Vec<String>>,
+    range_blocked: HashMap<u32, u64>,
     /// The change-feed cursor this index has consumed up to.
     cursor: u64,
-}
-
-/// Whether `value` blocks range scans on its key - a non-numeric, non-null value
-/// (string / bool / list / map) that an ordering comparison against a number
-/// would type-error on in drevo. `null` does not block: `null <op> n` is `null`
-/// (the row filters out) rather than an error, so excluding it never diverges.
-fn is_range_blocking(value: &JsonValue) -> bool {
-    matches!(
-        value,
-        JsonValue::String(_) | JsonValue::Bool(_) | JsonValue::Array(_) | JsonValue::Object(_)
-    )
 }
 
 impl NativePropertyIndex {
@@ -192,12 +197,12 @@ impl NativePropertyIndex {
 
     /// The number of nodes that carry at least one indexable property.
     pub fn len(&self) -> usize {
-        self.docs.len()
+        self.findable
     }
 
     /// Whether no node carries an indexable property.
     pub fn is_empty(&self) -> bool {
-        self.docs.is_empty()
+        self.findable == 0
     }
 
     /// Node ids whose `key` property equals `value`, ascending. Empty when none
@@ -208,13 +213,21 @@ impl NativePropertyIndex {
         if !is_indexable(value) {
             return Vec::new();
         }
-        let Ok(bytes) = encode_value(value) else {
+        let Some(key) = self.key_ids.get(key) else {
             return Vec::new();
         };
-        self.postings
-            .get(key)
-            .and_then(|by_val| by_val.get(&bytes))
-            .map(|ids| ids.iter().copied().collect())
+        let ids = match value.as_i64() {
+            Some(i) => self.numeric_int.get(key).and_then(|map| map.get(&i)),
+            None => {
+                let Ok(bytes) = encode_value(value) else {
+                    return Vec::new();
+                };
+                self.postings
+                    .get(key)
+                    .and_then(|by_val| by_val.get(bytes.as_slice()))
+            }
+        };
+        ids.map(|ids| ids.iter().copied().collect())
             .unwrap_or_default()
     }
 
@@ -250,6 +263,9 @@ impl NativePropertyIndex {
         // A key that also holds a non-numeric value cannot be range-served
         // without diverging from drevo's type-error semantics (see the field
         // docs) - leave the whole predicate to the exact filter.
+        let Some(key) = self.key_ids.get(key) else {
+            return Some(BTreeSet::new());
+        };
         if self.range_blocked.get(key).copied().unwrap_or(0) > 0 {
             return None;
         }
@@ -341,13 +357,10 @@ impl NativePropertyIndex {
     /// Discard every posting, ready for a rebuild.
     pub(crate) fn clear(&mut self) {
         // Fresh maps, not `clear()`: a cleared map keeps its old room.
-        self.postings = HashMap::new();
-        self.docs = HashMap::new();
-        self.numeric_int = HashMap::new();
-        self.numeric_float = HashMap::new();
-        self.numeric_docs = HashMap::new();
-        self.range_blocked = HashMap::new();
-        self.blocked_docs = HashMap::new();
+        *self = NativePropertyIndex {
+            cursor: self.cursor,
+            ..NativePropertyIndex::default()
+        };
     }
 
     /// Index `(key, value)` pairs for node `id`, which must currently have no
@@ -359,117 +372,134 @@ impl NativePropertyIndex {
         id: u64,
         entries: impl IntoIterator<Item = (String, &'v JsonValue)>,
     ) {
-        let mut pairs: Vec<(String, Vec<u8>)> = Vec::new();
-        let mut nums: Vec<(String, NumEntry)> = Vec::new();
-        let mut blocked: Vec<String> = Vec::new();
+        let mut indexed: Vec<(u32, Indexed)> = Vec::new();
         for (key, value) in entries {
-            let key = key.as_str();
-            // A non-numeric value blocks range scans on this key.
-            if is_range_blocking(value) {
-                *self.range_blocked.entry(key.to_string()).or_default() += 1;
-                blocked.push(key.to_string());
-            }
-            // Exact posting for equality lookups (string / bool / i64).
-            if is_indexable(value) {
-                if let Ok(bytes) = encode_value(value) {
-                    self.postings
-                        .entry(key.to_string())
-                        .or_default()
-                        .entry(bytes.clone())
-                        .or_default()
-                        .insert(id);
-                    pairs.push((key.to_string(), bytes));
+            let entry = match value {
+                JsonValue::String(_) | JsonValue::Bool(_) => match encode_value(value) {
+                    Ok(bytes) => Indexed::Exact(bytes.into()),
+                    Err(_) => Indexed::Blocked,
+                },
+                JsonValue::Number(n) => match (n.as_i64(), n.as_f64()) {
+                    (Some(i), _) => Indexed::Int(i),
+                    (None, Some(f)) if f.is_finite() => Indexed::Float(TotalF64(f)),
+                    _ => continue,
+                },
+                JsonValue::Array(_) | JsonValue::Object(_) => Indexed::Blocked,
+                JsonValue::Null => continue,
+            };
+            let key = self.key_id(&key);
+            match &entry {
+                Indexed::Exact(bytes) => {
+                    let by_val = self.postings.entry(key).or_default();
+                    // One copy of the bytes, shared by every node holding them.
+                    let bytes = match by_val.get_key_value(&**bytes) {
+                        Some((shared, _)) => Arc::clone(shared),
+                        None => Arc::clone(bytes),
+                    };
+                    by_val.entry(Arc::clone(&bytes)).or_default().insert(id);
+                    *self.range_blocked.entry(key).or_default() += 1;
+                    indexed.push((key, Indexed::Exact(bytes)));
+                    continue;
                 }
-            }
-            // Ordered numeric entry for range scans. Every numeric value is
-            // indexed (integer exactly, float via TotalF64) so a range query
-            // covers the whole key regardless of how each node stored it.
-            if let JsonValue::Number(n) = value {
-                if let Some(i) = n.as_i64() {
+                Indexed::Int(i) => {
                     self.numeric_int
-                        .entry(key.to_string())
+                        .entry(key)
                         .or_default()
-                        .entry(i)
+                        .entry(*i)
                         .or_default()
                         .insert(id);
-                    nums.push((key.to_string(), NumEntry::Int(i)));
-                } else if let Some(f) = n.as_f64() {
-                    if f.is_finite() {
-                        let f = TotalF64(f);
-                        self.numeric_float
-                            .entry(key.to_string())
-                            .or_default()
-                            .entry(f)
-                            .or_default()
-                            .insert(id);
-                        nums.push((key.to_string(), NumEntry::Float(f)));
-                    }
                 }
+                Indexed::Float(f) => {
+                    self.numeric_float
+                        .entry(key)
+                        .or_default()
+                        .entry(*f)
+                        .or_default()
+                        .insert(id);
+                }
+                Indexed::Blocked => *self.range_blocked.entry(key).or_default() += 1,
             }
+            indexed.push((key, entry));
         }
-        if !pairs.is_empty() {
-            self.docs.insert(id, pairs);
+        if indexed.is_empty() {
+            return;
         }
-        if !nums.is_empty() {
-            self.numeric_docs.insert(id, nums);
+        if indexed
+            .iter()
+            .any(|(_, e)| matches!(e, Indexed::Exact(_) | Indexed::Int(_)))
+        {
+            self.findable += 1;
         }
-        if !blocked.is_empty() {
-            self.blocked_docs.insert(id, blocked);
+        self.docs.insert(id, indexed.into_boxed_slice());
+    }
+
+    /// The number of `key` in the maps, given it the first time.
+    fn key_id(&mut self, key: &str) -> u32 {
+        if let Some(&n) = self.key_ids.get(key) {
+            return n;
         }
+        let n = u32::try_from(self.key_ids.len()).unwrap_or(u32::MAX);
+        self.key_ids.insert(key.to_string(), n);
+        n
     }
 
     /// Remove a node's postings (exact and numeric), dropping any bucket / map
     /// entry that empties.
     pub(crate) fn remove_node(&mut self, id: u64) {
-        if let Some(pairs) = self.docs.remove(&id) {
-            for (key, bytes) in &pairs {
-                if let Some(by_val) = self.postings.get_mut(key) {
-                    if let Some(ids) = by_val.get_mut(bytes) {
-                        ids.remove(&id);
-                        if ids.is_empty() {
-                            by_val.remove(bytes);
-                            shrink_if_sparse(by_val);
+        let Some(entries) = self.docs.remove(&id) else {
+            return;
+        };
+        if entries
+            .iter()
+            .any(|(_, e)| matches!(e, Indexed::Exact(_) | Indexed::Int(_)))
+        {
+            self.findable -= 1;
+        }
+        for (key, entry) in entries.iter() {
+            match entry {
+                Indexed::Exact(bytes) => {
+                    if let Some(by_val) = self.postings.get_mut(key) {
+                        if let Some(ids) = by_val.get_mut(&**bytes) {
+                            ids.remove(&id);
+                            if ids.is_empty() {
+                                by_val.remove(&**bytes);
+                                shrink_if_sparse(by_val);
+                            }
+                        }
+                        if by_val.is_empty() {
+                            self.postings.remove(key);
                         }
                     }
-                    if by_val.is_empty() {
-                        self.postings.remove(key);
-                    }
+                    unblock(&mut self.range_blocked, *key);
                 }
-            }
-        }
-        if let Some(nums) = self.numeric_docs.remove(&id) {
-            for (key, entry) in &nums {
-                match entry {
-                    NumEntry::Int(i) => remove_from_ordered(&mut self.numeric_int, key, i, id),
-                    NumEntry::Float(f) => remove_from_ordered(&mut self.numeric_float, key, f, id),
-                }
-            }
-        }
-        if let Some(keys) = self.blocked_docs.remove(&id) {
-            for key in &keys {
-                if let Some(count) = self.range_blocked.get_mut(key) {
-                    *count -= 1;
-                    if *count == 0 {
-                        self.range_blocked.remove(key);
-                    }
-                }
+                Indexed::Int(i) => remove_from_ordered(&mut self.numeric_int, *key, i, id),
+                Indexed::Float(f) => remove_from_ordered(&mut self.numeric_float, *key, f, id),
+                Indexed::Blocked => unblock(&mut self.range_blocked, *key),
             }
         }
         shrink_if_sparse(&mut self.docs);
-        shrink_if_sparse(&mut self.numeric_docs);
-        shrink_if_sparse(&mut self.blocked_docs);
+    }
+}
+
+/// One fewer node blocks range scans on `key`.
+fn unblock(range_blocked: &mut HashMap<u32, u64>, key: u32) {
+    if let Some(count) = range_blocked.get_mut(&key) {
+        *count -= 1;
+        if *count == 0 {
+            range_blocked.remove(&key);
+        }
     }
 }
 
 /// Remove `id` from `maps[key][value]`, dropping the value entry and then the
 /// key's map when they empty.
 fn remove_from_ordered<K: Ord>(
-    maps: &mut HashMap<String, BTreeMap<K, IdSet>>,
-    key: &str,
+    maps: &mut HashMap<u32, BTreeMap<K, IdSet>>,
+    key: u32,
     value: &K,
     id: u64,
 ) {
-    if let Some(map) = maps.get_mut(key) {
+    if let Some(map) = maps.get_mut(&key) {
         if let Some(ids) = map.get_mut(value) {
             ids.remove(&id);
             if ids.is_empty() {
@@ -477,7 +507,7 @@ fn remove_from_ordered<K: Ord>(
             }
         }
         if map.is_empty() {
-            maps.remove(key);
+            maps.remove(&key);
         }
     }
 }
@@ -664,10 +694,9 @@ mod freed_capacity_tests {
             vec![ids[3_999]]
         );
         assert!(
-            idx.docs.capacity() < 64 && idx.numeric_docs.capacity() < 64,
-            "docs keep room for {} and numeric_docs for {} nodes",
-            idx.docs.capacity(),
-            idx.numeric_docs.capacity()
+            idx.docs.capacity() < 64,
+            "docs keep room for {} nodes",
+            idx.docs.capacity()
         );
     }
 
@@ -696,10 +725,9 @@ mod freed_capacity_tests {
         idx.sync(&g);
         assert!(idx.is_empty());
         assert!(
-            idx.docs.capacity() < 64 && idx.numeric_docs.capacity() < 64,
-            "after the rebuild docs keep room for {} and numeric_docs for {} nodes",
-            idx.docs.capacity(),
-            idx.numeric_docs.capacity()
+            idx.docs.capacity() < 64,
+            "after the rebuild docs keep room for {} nodes",
+            idx.docs.capacity()
         );
     }
 }
