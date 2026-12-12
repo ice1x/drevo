@@ -426,8 +426,25 @@ struct StopData {
     hops: Vec<Hop>,
     /// `(to, seconds, relationship)`.
     walks: Vec<(u64, i64, u64)>,
-    /// Trip id → `(hop, entry)` of each time the trip leaves this stop.
-    trips: HashMap<i64, Vec<(usize, usize)>>,
+    /// `(hop, entry)` of each time a trip leaves this stop, ordered by the
+    /// entry's trip: one flat list rather than a map of lists, as a stop may
+    /// see thousands of trips that each leave it once.
+    trips: Vec<(u32, u32)>,
+}
+
+impl StopData {
+    /// `(hop, entry)` of each time `trip` leaves this stop.
+    fn calls(&self, trip: i64) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let from = self.trips.partition_point(|&c| self.trip_of(c) < trip);
+        self.trips[from..]
+            .iter()
+            .take_while(move |&&c| self.trip_of(c) == trip)
+            .map(|&(h, i)| (h as usize, i as usize))
+    }
+
+    fn trip_of(&self, (h, i): (u32, u32)) -> i64 {
+        self.hops[h as usize].entries[i as usize].trip
+    }
 }
 
 /// How a stop was reached in a round.
@@ -440,7 +457,8 @@ enum Parent {
         board: u64,
         depart: i64,
         trip: i64,
-        /// Index into the round's scanned hop lists, and how many hops.
+        /// Where the trip's hops start in the round's scanned hops, and
+        /// how many lead here.
         scan: usize,
         hops: usize,
     },
@@ -518,8 +536,9 @@ struct Search<'a, E> {
     stops: HashMap<u64, Rc<StopData>>,
     /// Per round, how each stop was reached.
     rounds: Vec<HashMap<u64, Reach>>,
-    /// Per round, the hops scanned along each boarded trip.
-    scans: Vec<Vec<Vec<u64>>>,
+    /// Per round, the hops scanned along each boarded trip, one trip after
+    /// the other.
+    scans: Vec<Vec<u64>>,
     best_arrival: HashMap<u64, i64>,
     best_ready: HashMap<u64, i64>,
     /// The least walking in a row any way to each stop ended with; always 0
@@ -751,7 +770,7 @@ where
     fn ride_round(&mut self, k: usize, marked: &HashSet<u64>, bound: i64) -> Result<HashSet<u64>> {
         let min_transfer = self.options.min_transfer;
         // Every boarding: (departure, stop, hop, entry, day).
-        let mut boardings = Vec::new();
+        let mut boardings: Vec<(i64, u64, u32, u32, u32)> = Vec::new();
         let mut sorted: Vec<u64> = marked.iter().copied().collect();
         sorted.sort_unstable();
         for stop in sorted {
@@ -770,7 +789,9 @@ where
                             break;
                         }
                         if services.contains(&e.service) {
-                            boardings.push((dep, stop, h, i, d));
+                            // `load_stop` checked that hop and entry
+                            // indexes fit; days are a short list.
+                            boardings.push((dep, stop, h as u32, i as u32, d as u32));
                         }
                     }
                 }
@@ -780,23 +801,23 @@ where
 
         let mut round: HashMap<u64, Reach> = HashMap::new();
         let mut next = HashSet::new();
-        let mut scans: Vec<Vec<u64>> = Vec::new();
-        // (trip, day, hop relationship, entry) already ridden this round.
-        let mut ridden: HashSet<(i64, usize, u64, usize)> = HashSet::new();
+        let mut scans: Vec<u64> = Vec::new();
+        // (hop relationship, entry, day) already ridden this round: the hop
+        // and entry name the trip.
+        let mut ridden: HashSet<(u64, u32, u32)> = HashSet::new();
         let mut reached: Vec<u64> = Vec::new();
         for (depart, board, h, i, d) in boardings {
-            let offset = self.days[d].0;
+            let offset = self.days[d as usize].0;
             let mut data = self.stop(board)?;
+            let (mut h, mut i) = (h as usize, i as usize);
             let trip = data.hops[h].entries[i].trip;
-            let (mut h, mut i) = (h, i);
             let scan = scans.len();
-            let mut hops = Vec::new();
             loop {
                 let hop = &data.hops[h];
-                if !ridden.insert((trip, d, hop.edge, i)) {
+                if !ridden.insert((hop.edge, i as u32, d)) {
                     break;
                 }
-                hops.push(hop.edge);
+                scans.push(hop.edge);
                 let entry = hop.entries[i];
                 let arrive = entry.arr.saturating_add(offset);
                 if arrive >= bound || arrive > self.limit {
@@ -816,7 +837,7 @@ where
                                 depart,
                                 trip,
                                 scan,
-                                hops: hops.len(),
+                                hops: scans.len() - scan,
                             },
                         });
                         reached.push(to);
@@ -831,21 +852,19 @@ where
                 }
                 // The same trip, leaving the stop it just reached.
                 data = self.stop(to)?;
-                let Some(&(nh, ni)) = data.trips.get(&trip).and_then(|calls| {
-                    calls
-                        .iter()
-                        .filter(|(nh, ni)| {
-                            let e = data.hops[*nh].entries[*ni];
-                            e.service == entry.service && e.dep >= entry.arr
-                        })
-                        .min_by_key(|(nh, ni)| data.hops[*nh].entries[*ni].dep)
-                }) else {
+                let Some((nh, ni)) = data
+                    .calls(trip)
+                    .filter(|&(nh, ni)| {
+                        let e = data.hops[nh].entries[ni];
+                        e.service == entry.service && e.dep >= entry.arr
+                    })
+                    .min_by_key(|&(nh, ni)| data.hops[nh].entries[ni].dep)
+                else {
                     break;
                 };
                 h = nh;
                 i = ni;
             }
-            scans.push(hops);
         }
         let walkers: Vec<(u64, i64, i64)> = reached
             .into_iter()
@@ -935,7 +954,7 @@ where
                         depart: *depart,
                         arrive: label.time,
                         trip: Some(*trip),
-                        hops: self.scans[round][*scan][..*hops].to_vec(),
+                        hops: self.scans[round][*scan..*scan + *hops].to_vec(),
                     });
                     stop = *board;
                     round -= 1;
@@ -1039,11 +1058,24 @@ where
     }
     data.hops.sort_by_key(|h| h.edge);
     data.walks.sort_unstable();
+    data.hops.shrink_to_fit();
+    data.walks.shrink_to_fit();
+    let calls = data.hops.iter().map(|h| h.entries.len()).sum();
+    let mut trips = Vec::with_capacity(calls);
     for (h, hop) in data.hops.iter().enumerate() {
         for (i, e) in hop.entries.iter().enumerate() {
-            data.trips.entry(e.trip).or_default().push((h, i));
+            let (Ok(h), Ok(i)) = (u32::try_from(h), u32::try_from(i)) else {
+                return Err(DrevoError::InvalidArgument(format!(
+                    "stop {stop}: more than {} hops or trips on one hop",
+                    u32::MAX
+                )));
+            };
+            trips.push((e.trip, h, i));
         }
     }
+    trips.sort_unstable();
+    let trips = trips.into_iter().map(|(_, h, i)| (h, i)).collect();
+    data.trips = trips;
     Ok(data)
 }
 
