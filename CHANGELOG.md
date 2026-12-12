@@ -8,6 +8,20 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Added
 
+- **A database keeps its record values where it was created to** (issue
+  #927). `CREATE DATABASE roads OPTIONS {storage: 'memory'}` keeps a
+  database whole in memory on a server with `DREVO_STORAGE=disk`, and
+  `OPTIONS {storage: 'disk'}` puts one on disk on a server in memory. The
+  choice is kept in `storage.json` next to the database's log and holds
+  after a restart, whatever `DREVO_STORAGE` says then; a database created
+  without it follows `DREVO_STORAGE`. Every database on disk shares one
+  cache of `DREVO_VALUE_CACHE_MB` megabytes, now read on a server in memory
+  too; reads of a database in memory never go through it. An unknown option
+  or storage is refused (HTTP 400, Bolt `ArgumentError`) and creates
+  nothing. `NativeService::open_with_storage`,
+  `NativeService::disk_storage`, `DatabaseRegistry::create_with_storage` and
+  `DatabaseStorage` are new.
+
 - **Opening a database on disk reads one record at a time** (issue #927).
   Every index built on open (labels, properties, full-text, text, path and
   point indexes) now visits the records one at a time instead of taking

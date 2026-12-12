@@ -318,6 +318,30 @@ fn storage_on_disk_takes_the_value_cache_size() {
     assert_eq!(cfg.storage, StorageConfig::Memory);
 }
 
+/// On a server in memory the cache size still counts: a database created
+/// with `OPTIONS {storage: 'disk'}` reads through a cache of that size.
+#[test]
+fn the_value_cache_size_counts_on_a_server_in_memory_too() {
+    let cfg = Config::from_env(getter(HashMap::new())).expect("defaults");
+    assert_eq!(cfg.value_cache_mb, StorageConfig::DEFAULT_CACHE_MB);
+    let cfg = Config::from_env(getter(HashMap::from([("DREVO_VALUE_CACHE_MB", "32")])))
+        .expect("memory with a cache size");
+    assert_eq!(cfg.storage, StorageConfig::Memory);
+    assert_eq!(cfg.value_cache_mb, 32);
+    let cfg = Config::from_env(getter(HashMap::from([
+        ("DREVO_STORAGE", "disk"),
+        ("DREVO_VALUE_CACHE_MB", "128"),
+    ])))
+    .expect("disk with a cache");
+    assert_eq!(cfg.value_cache_mb, 128);
+    let err = Config::from_env(getter(HashMap::from([("DREVO_VALUE_CACHE_MB", "0")])))
+        .expect_err("not a cache size");
+    assert!(
+        matches!(err, ConfigError::InvalidValueCache { .. }),
+        "{err}"
+    );
+}
+
 #[test]
 fn storage_rejects_unknown_modes() {
     let err = Config::from_env(getter(HashMap::from([("DREVO_STORAGE", "ssd")])))

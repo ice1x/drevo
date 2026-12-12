@@ -623,6 +623,14 @@ static DEFAULT_WAL_FORMAT: std::sync::atomic::AtomicU8 = std::sync::atomic::Atom
 static DEFAULT_STORAGE: RwLock<drevo_core::native::Storage> =
     RwLock::new(drevo_core::native::Storage::Memory);
 
+/// The cache of the databases created on disk while [`DEFAULT_STORAGE`] is
+/// memory, made on first use, and its size in bytes (`DREVO_VALUE_CACHE_MB`).
+#[cfg(not(target_arch = "wasm32"))]
+static DISK_CACHE: RwLock<Option<drevo_core::native::ValueCache>> = RwLock::new(None);
+#[cfg(not(target_arch = "wasm32"))]
+static DISK_CACHE_BYTES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(64 << 20);
+
 impl NativeService {
     /// Keep the values of records in every store opened from now on as
     /// `storage` says ([`Storage`](drevo_core::native::Storage)): in memory
@@ -631,6 +639,34 @@ impl NativeService {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn set_default_storage(storage: drevo_core::native::Storage) {
         *DEFAULT_STORAGE.write().unwrap_or_else(|e| e.into_inner()) = storage;
+    }
+
+    /// The storage of a database kept on disk whatever the default: the
+    /// default's cache when the default is on disk, otherwise one cache of
+    /// [`Self::set_disk_cache_bytes`] bytes shared by every such database.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn disk_storage() -> drevo_core::native::Storage {
+        use drevo_core::native::{Storage, ValueCache};
+        if let Storage::Disk(cache) = Self::default_storage() {
+            return Storage::Disk(cache);
+        }
+        let mut cache = DISK_CACHE.write().unwrap_or_else(|e| e.into_inner());
+        Storage::Disk(
+            cache
+                .get_or_insert_with(|| {
+                    ValueCache::new(DISK_CACHE_BYTES.load(std::sync::atomic::Ordering::Relaxed))
+                })
+                .clone(),
+        )
+    }
+
+    /// The size of the cache [`Self::disk_storage`] makes when the default
+    /// storage is memory (64 MB unless set); a cache already made keeps its
+    /// size.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_disk_cache_bytes(bytes: usize) {
+        DISK_CACHE_BYTES.store(bytes, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Where stores opened from now on keep the values of their records
@@ -726,7 +762,12 @@ impl NativeService {
         path: impl AsRef<std::path::Path>,
         compact_every_ops: u64,
     ) -> Result<Self, DrevoError> {
-        Self::open_store(path.as_ref(), compact_every_ops, false)
+        Self::open_store(
+            path.as_ref(),
+            compact_every_ops,
+            false,
+            Self::default_storage(),
+        )
     }
 
     /// Open the durable store at `path` for reading only: queries, search
@@ -741,7 +782,45 @@ impl NativeService {
     /// [`Self::open`] for a corrupt log.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_read_only(path: impl AsRef<std::path::Path>) -> Result<Self, DrevoError> {
-        Self::open_store(path.as_ref(), Self::DEFAULT_COMPACT_EVERY_OPS, true)
+        Self::open_store(
+            path.as_ref(),
+            Self::DEFAULT_COMPACT_EVERY_OPS,
+            true,
+            Self::default_storage(),
+        )
+    }
+
+    /// [`Self::open`], keeping the values of the store's records as
+    /// `storage` says rather than as [`Self::default_storage`] does: one
+    /// database on disk next to others in memory, or the other way round.
+    ///
+    /// ```
+    /// use drevo::native_service::NativeService;
+    /// use drevo_core::native::Storage;
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let db = NativeService::open_with_storage(
+    ///     dir.path().join("transit.wal"),
+    ///     NativeService::disk_storage(),
+    /// )
+    /// .unwrap();
+    /// assert!(matches!(db.graph().storage(), Storage::Disk(_)));
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_with_storage(
+        path: impl AsRef<std::path::Path>,
+        storage: drevo_core::native::Storage,
+    ) -> Result<Self, DrevoError> {
+        Self::open_store(
+            path.as_ref(),
+            Self::DEFAULT_COMPACT_EVERY_OPS,
+            false,
+            storage,
+        )
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -749,6 +828,7 @@ impl NativeService {
         path: &std::path::Path,
         compact_every_ops: u64,
         read_only: bool,
+        storage: drevo_core::native::Storage,
     ) -> Result<Self, DrevoError> {
         // The replica identity (issue #389) lives on the store of record:
         // `NativeGraph::open_durable` loads/mints+persists `origin.json` next to
@@ -762,7 +842,7 @@ impl NativeService {
                 path,
                 Self::default_wal_format(),
                 (*key).clone(),
-                Self::default_storage(),
+                storage.clone(),
             )?),
             (None, _) => None,
         };
@@ -776,11 +856,8 @@ impl NativeService {
         } else if read_only {
             NativeGraph::open_read_only(path)?
         } else {
-            let graph = NativeGraph::open_durable_with_storage(
-                path,
-                Self::default_wal_format(),
-                Self::default_storage(),
-            )?;
+            let graph =
+                NativeGraph::open_durable_with_storage(path, Self::default_wal_format(), storage)?;
             // Compaction also rewrites a log written in another format in the
             // configured one (issue #582).
             graph.compact_wal()?;

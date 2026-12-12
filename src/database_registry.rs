@@ -61,6 +61,86 @@ pub(crate) const ACCESS_FILE: &str = "database_access.json";
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const ACCESS_CONTEXT: &[u8] = b"drevo database access";
 
+/// The file, in a database's own directory, that says where it keeps the
+/// values of its records when `CREATE DATABASE … OPTIONS {storage: …}` chose:
+/// `{"storage": "memory"}`. Without it the database follows `DREVO_STORAGE`.
+pub(crate) const STORAGE_FILE: &str = "storage.json";
+/// The context `storage.json` is sealed under on an encrypted server.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const STORAGE_CONTEXT: &[u8] = b"drevo database storage";
+
+/// Where a database keeps the values of its records, as `CREATE DATABASE …
+/// OPTIONS {storage: 'memory' | 'disk'}` chose: whole in memory, or in its
+/// write-ahead log read back through the server's one cache (issue #927).
+///
+/// ```
+/// use drevo::database_registry::DatabaseStorage;
+///
+/// let options = [("storage".to_string(), "disk".to_string())];
+/// assert_eq!(DatabaseStorage::from_options(&options), Ok(Some(DatabaseStorage::Disk)));
+/// assert_eq!(DatabaseStorage::from_options(&[]), Ok(None));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DatabaseStorage {
+    /// Every record whole in memory.
+    Memory,
+    /// Values on disk, read back through the cache.
+    Disk,
+}
+
+impl DatabaseStorage {
+    /// The storage the `OPTIONS` of a `CREATE DATABASE` ask for, or `None`
+    /// when they do not say.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::InvalidOption`] for an option other than `storage`,
+    /// a storage other than `memory` or `disk`, or `storage` given twice.
+    pub fn from_options(options: &[(String, String)]) -> Result<Option<Self>, RegistryError> {
+        let mut storage = None;
+        for (key, value) in options {
+            if key != "storage" {
+                return Err(RegistryError::InvalidOption(format!(
+                    "unknown option `{key}`; the one option is `storage`"
+                )));
+            }
+            if storage.is_some() {
+                return Err(RegistryError::InvalidOption(
+                    "`storage` is given twice".to_string(),
+                ));
+            }
+            storage = Some(match value.trim().to_ascii_lowercase().as_str() {
+                "memory" => Self::Memory,
+                "disk" => Self::Disk,
+                _ => {
+                    return Err(RegistryError::InvalidOption(format!(
+                        "storage `{value}`: expected 'memory' or 'disk'"
+                    )))
+                }
+            });
+        }
+        Ok(storage)
+    }
+
+    /// Where a store opened with this choice keeps its values: as chosen, or
+    /// as `DREVO_STORAGE` says without a choice.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn resolve(choice: Option<Self>) -> drevo_core::native::Storage {
+        match choice {
+            Some(Self::Memory) => drevo_core::native::Storage::Memory,
+            Some(Self::Disk) => NativeService::disk_storage(),
+            None => NativeService::default_storage(),
+        }
+    }
+}
+
+/// What [`STORAGE_FILE`] holds.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct StorageFile {
+    storage: DatabaseStorage,
+}
+
 /// What [`ACCESS_FILE`] holds.
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct AccessFile {
@@ -118,6 +198,11 @@ pub enum RegistryError {
     /// created, dropped or switched.
     #[error("the server is read-only")]
     ReadOnly,
+
+    /// An `OPTIONS` entry of `CREATE DATABASE` that is not known or has a
+    /// value it cannot take; the message says which.
+    #[error("invalid database option: {0}")]
+    InvalidOption(String),
 }
 
 /// Why a READ session may not run a command that changes the catalog.
@@ -338,7 +423,8 @@ impl DatabaseRegistry {
                 let opened = if read_only {
                     NativeService::open_read_only(&wal)
                 } else {
-                    NativeService::open(&wal)
+                    let chosen = Self::load_storage(&entry.path(), &name)?;
+                    NativeService::open_with_storage(&wal, DatabaseStorage::resolve(chosen))
                 };
                 let service = opened.map_err(|e| RegistryError::Storage {
                     name: name.clone(),
@@ -361,6 +447,23 @@ impl DatabaseRegistry {
             }
         }
         Ok(registry)
+    }
+
+    /// The storage the database in `dir` was created with, or `None` when it
+    /// follows `DREVO_STORAGE`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn load_storage(dir: &Path, name: &str) -> Result<Option<DatabaseStorage>, RegistryError> {
+        let unreadable = |detail: String| RegistryError::Storage {
+            name: name.to_string(),
+            detail: format!("{STORAGE_FILE}: {detail}"),
+        };
+        match crate::native_service::read_sidecar(&dir.join(STORAGE_FILE), STORAGE_CONTEXT) {
+            Ok(Some(bytes)) => serde_json::from_slice::<StorageFile>(&bytes)
+                .map(|f| Some(f.storage))
+                .map_err(|e| unreadable(e.to_string())),
+            Ok(None) => Ok(None),
+            Err(e) => Err(unreadable(e.to_string())),
+        }
     }
 
     /// The read-only databases listed in `data_dir`, or none without a list.
@@ -439,7 +542,11 @@ impl DatabaseRegistry {
     /// use drevo::native_service::NativeService;
     ///
     /// let registry = DatabaseRegistry::new(Arc::new(NativeService::in_memory()));
-    /// let create = AdminCommand::CreateDatabase { name: "notes".into(), if_not_exists: false };
+    /// let create = AdminCommand::CreateDatabase {
+    ///     name: "notes".into(),
+    ///     if_not_exists: false,
+    ///     options: vec![],
+    /// };
     /// assert!(matches!(registry.run_command(create, None, false), Ok(CatalogOutcome::Done)));
     /// let Ok(CatalogOutcome::Databases(listed)) =
     ///     registry.run_command(AdminCommand::ShowDatabases, None, true)
@@ -491,9 +598,11 @@ impl DatabaseRegistry {
             AdminCommand::CreateDatabase {
                 name,
                 if_not_exists,
+                options,
             } => {
                 manages("CREATE DATABASE needs DATABASE MANAGEMENT")?;
-                match self.create(&name) {
+                let storage = DatabaseStorage::from_options(&options)?;
+                match self.create_with_storage(&name, storage) {
                     Ok(_) => Ok(CatalogOutcome::Done),
                     // `IF NOT EXISTS` makes a name already taken no error.
                     Err(RegistryError::AlreadyExists(_)) if if_not_exists => {
@@ -764,6 +873,23 @@ impl DatabaseRegistry {
     ///   the default) is already registered.
     /// - [`RegistryError::Storage`] if a durable WAL cannot be created / opened.
     pub fn create(&self, name: &str) -> Result<Arc<NativeService>, RegistryError> {
+        self.create_with_storage(name, None)
+    }
+
+    /// [`create`](Self::create), keeping the new database's values as
+    /// `storage` says (`None`: as `DREVO_STORAGE` says, now and after every
+    /// restart). A durable registry remembers the choice next to the
+    /// database's log, so it holds whatever `DREVO_STORAGE` says later.
+    ///
+    /// # Errors
+    ///
+    /// As [`create`](Self::create), and [`RegistryError::InvalidOption`] for
+    /// [`DatabaseStorage::Disk`] in a registry with no data directory.
+    pub fn create_with_storage(
+        &self,
+        name: &str,
+        storage: Option<DatabaseStorage>,
+    ) -> Result<Arc<NativeService>, RegistryError> {
         if self.read_only {
             return Err(RegistryError::ReadOnly);
         }
@@ -773,7 +899,12 @@ impl DatabaseRegistry {
             return Err(RegistryError::AlreadyExists(name.to_string()));
         }
         let service = match &self.data_dir {
-            Some(data_dir) => Arc::new(Self::open_durable(data_dir, name)?),
+            Some(data_dir) => Arc::new(Self::open_durable(data_dir, name, storage)?),
+            None if storage == Some(DatabaseStorage::Disk) => {
+                return Err(RegistryError::InvalidOption(
+                    "storage 'disk' needs a server with a data directory".to_string(),
+                ));
+            }
             None => Arc::new(NativeService::in_memory()),
         };
         // New databases inherit the server-wide settings: statement timeout
@@ -791,17 +922,28 @@ impl DatabaseRegistry {
 
     /// Open (creating its directory) the durable WAL for `name`. Split out so
     /// the wasm build - which has no `NativeService::open` - never references it.
+    /// A chosen `storage` is written next to the log first, so the database
+    /// opens the same way after a restart.
     #[cfg(not(target_arch = "wasm32"))]
-    fn open_durable(data_dir: &Path, name: &str) -> Result<NativeService, RegistryError> {
+    fn open_durable(
+        data_dir: &Path,
+        name: &str,
+        storage: Option<DatabaseStorage>,
+    ) -> Result<NativeService, RegistryError> {
+        let failed = |detail: String| RegistryError::Storage {
+            name: name.to_string(),
+            detail,
+        };
         let dir = Self::db_dir(data_dir, name);
-        std::fs::create_dir_all(&dir).map_err(|e| RegistryError::Storage {
-            name: name.to_string(),
-            detail: e.to_string(),
-        })?;
-        NativeService::open(dir.join(DB_WAL_FILE)).map_err(|e| RegistryError::Storage {
-            name: name.to_string(),
-            detail: e.to_string(),
-        })
+        std::fs::create_dir_all(&dir).map_err(|e| failed(e.to_string()))?;
+        if let Some(storage) = storage {
+            let bytes = serde_json::to_vec_pretty(&StorageFile { storage })
+                .map_err(|e| failed(e.to_string()))?;
+            crate::native_service::write_sidecar(&dir.join(STORAGE_FILE), STORAGE_CONTEXT, &bytes)
+                .map_err(|e| failed(format!("{STORAGE_FILE}: {e}")))?;
+        }
+        NativeService::open_with_storage(dir.join(DB_WAL_FILE), DatabaseStorage::resolve(storage))
+            .map_err(|e| failed(e.to_string()))
     }
 
     /// The wasm counterpart: a durable registry cannot exist on wasm
@@ -809,7 +951,11 @@ impl DatabaseRegistry {
     /// `Some(data_dir)` arm - this stub keeps the non-wasm call site typed
     /// without pulling in the (absent) durable engine.
     #[cfg(target_arch = "wasm32")]
-    fn open_durable(_data_dir: &Path, name: &str) -> Result<NativeService, RegistryError> {
+    fn open_durable(
+        _data_dir: &Path,
+        name: &str,
+        _storage: Option<DatabaseStorage>,
+    ) -> Result<NativeService, RegistryError> {
         Err(RegistryError::Storage {
             name: name.to_string(),
             detail: "durable databases are not available on wasm".to_string(),
