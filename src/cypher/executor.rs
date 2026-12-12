@@ -3727,6 +3727,20 @@ fn lift_aggregates(expr: &mut Expression, calls: &mut Vec<Expression>) -> bool {
     }
 }
 
+/// What the `RETURN` after a MATCH projects when it does not aggregate and
+/// has no `LIMIT` (#944): the MATCH then projects each row and computes its
+/// sort key as it is made, and keeps those instead of the row.
+#[derive(Clone)]
+struct ProjectSpec {
+    columns: Vec<String>,
+    projections: Vec<Expression>,
+    order_by: Vec<OrderItem>,
+}
+
+/// A row projected by the MATCH: its sort key (empty without `ORDER BY`)
+/// and its values.
+type ProjectedRow = (Vec<(Value, OrderDirection)>, Vec<Value>);
+
 /// The aggregates [`FoldSpec`] folds: each takes one argument and only the
 /// values of it (the percentiles also take a fraction).
 const FOLDED_AGGREGATES: &[&str] = &[
@@ -3934,6 +3948,11 @@ struct Executor<'a> {
     match_fold: Option<FoldSpec>,
     /// The groups the last MATCH folded, for the aggregating clause after it.
     folded: Option<KeyedRows>,
+    /// What the `RETURN` after the current MATCH projects, when the MATCH
+    /// can project its rows as it makes them (see [`ProjectSpec`]).
+    match_project: Option<ProjectSpec>,
+    /// The rows the last MATCH projected, for the `RETURN` after it.
+    projected: Option<Vec<ProjectedRow>>,
     /// A server-side text embedder for the native path (RFC #307 Phase
     /// 4/7): lets `drevo.semantic.embed` / `.query` / `.queryRel` run
     /// without a KV secondary store. `None` on the KV path (which uses the
@@ -4037,6 +4056,8 @@ impl<'a> Executor<'a> {
             match_top: None,
             match_fold: None,
             folded: None,
+            match_project: None,
+            projected: None,
             params,
             bindings: vec![HashMap::new()],
             stats: ExecStats::default(),
@@ -4603,15 +4624,28 @@ impl<'a> Executor<'a> {
                 Clause::Match(_) => self.fold_spec(next),
                 _ => None,
             };
+            self.match_project = match clause {
+                Clause::Match(_)
+                    if self.match_cap.is_none()
+                        && self.match_top.is_none()
+                        && self.match_fold.is_none() =>
+                {
+                    self.project_spec(next)
+                }
+                _ => None,
+            };
             self.run_clause(clause)?;
             if !matches!(clause, Clause::Match(_)) {
                 self.folded = None;
+                self.projected = None;
             }
         }
         self.match_cap = None;
         self.match_top = None;
         self.match_fold = None;
         self.folded = None;
+        self.match_project = None;
+        self.projected = None;
         Ok(())
     }
 
@@ -4956,6 +4990,51 @@ impl<'a> Executor<'a> {
     /// it does: a `WITH` / `RETURN` with an `ORDER BY` and a constant `LIMIT`
     /// (plus `SKIP`), no `DISTINCT`, aggregation or `WITH … WHERE`. The
     /// MATCH then keeps only the rows that will survive the cut.
+    /// The projection the MATCH makes for a `RETURN` after it that neither
+    /// aggregates nor cuts its rows (see [`ProjectSpec`]).
+    fn project_spec(&self, next: Option<&Clause>) -> Option<ProjectSpec> {
+        let Some(Clause::Return(r)) = next else {
+            return None;
+        };
+        // `*` names the variables of the rows, known once they are made.
+        if r.limit.is_some()
+            || r.items
+                .iter()
+                .any(|item| matches!(item, ProjectionItem::Star))
+        {
+            return None;
+        }
+        let (columns, projections) = self.resolve_projections(&r.items).ok()?;
+        if projections.iter().any(contains_aggregation) {
+            return None;
+        }
+        Some(ProjectSpec {
+            columns,
+            projections,
+            order_by: r.order_by.clone(),
+        })
+    }
+
+    /// `row` projected as the `RETURN` of `spec` projects it, with the sort
+    /// key `sort_keyed` gives it.
+    fn project_row(&self, spec: &ProjectSpec, row: &Bindings) -> ExecResultT<ProjectedRow> {
+        let mut values = Vec::with_capacity(spec.projections.len());
+        for proj in &spec.projections {
+            values.push(self.eval(proj, row)?);
+        }
+        let mut key = Vec::with_capacity(spec.order_by.len());
+        if !spec.order_by.is_empty() {
+            let mut scope = row.clone();
+            for (col, val) in spec.columns.iter().zip(values.iter()) {
+                scope.entry(col.clone()).or_insert_with(|| val.clone());
+            }
+            for item in &spec.order_by {
+                key.push((self.eval(&item.expression, &scope)?, item.direction));
+            }
+        }
+        Ok((key, values))
+    }
+
     fn fold_spec(&self, next: Option<&Clause>) -> Option<FoldSpec> {
         let items = match next? {
             Clause::With(w) => &w.items,
@@ -5183,6 +5262,10 @@ impl<'a> Executor<'a> {
         // When the next clause aggregates, each row goes into its group as
         // it is made and no row is kept (#944).
         let mut folder = self.match_fold.take().map(Folder::new);
+        // When the next clause only projects, each row is projected as it
+        // is made and only the projection is kept (#944).
+        let project = self.match_project.take();
+        let mut projected_rows: Vec<ProjectedRow> = Vec::new();
         for existing in prior.into_iter() {
             if cap.is_some_and(|cap| new_bindings.len() >= cap) {
                 break;
@@ -5296,9 +5379,12 @@ impl<'a> Executor<'a> {
                     }
                     if keeps(&row)? {
                         produced += 1;
-                        match folder.as_mut() {
-                            Some(folder) => self.fold_row(folder, &row)?,
-                            None => current.push(row),
+                        match (folder.as_mut(), &project) {
+                            (Some(folder), _) => self.fold_row(folder, &row)?,
+                            (None, Some(spec)) => {
+                                projected_rows.push(self.project_row(spec, &row)?)
+                            }
+                            (None, None) => current.push(row),
                         }
                     }
                     Ok(room.is_none_or(|room| current.len() < room))
@@ -5336,6 +5422,11 @@ impl<'a> Executor<'a> {
                     self.fold_row(folder, &row)?;
                 }
             }
+            if let Some(spec) = &project {
+                for row in current.drain(..) {
+                    projected_rows.push(self.project_row(spec, &row)?);
+                }
+            }
 
             match (&top, &projected, &mut topk) {
                 (Some(spec), Some(projected), Some(topk)) => {
@@ -5355,6 +5446,9 @@ impl<'a> Executor<'a> {
         }
         if let Some(folder) = folder {
             self.folded = Some(self.finish_fold(folder)?);
+        }
+        if project.is_some() {
+            self.projected = Some(projected_rows);
         }
 
         self.bindings = new_bindings;
@@ -7701,6 +7795,15 @@ impl<'a> Executor<'a> {
         // binding row. Keep a parallel vector of the originating
         // bindings so ORDER BY can reach `n.prop` even when only `prop`
         // is in the projection list.
+        if let Some(mut projected) = self.projected.take() {
+            // The MATCH before projected its rows and their sort keys.
+            if !r.order_by.is_empty() {
+                projected.sort_by(|a, b| compare_keys(&a.0, &b.0));
+            }
+            let rows = projected.into_iter().map(|(_, row)| row).collect();
+            let (columns, _) = self.resolve_projections(&r.items)?;
+            return self.finish_return(r, columns, rows);
+        }
         let (columns, projections) = self.resolve_projections(&r.items)?;
         let has_aggregation = projections.iter().any(contains_aggregation);
         let mut keyed: KeyedRows = if has_aggregation {
@@ -7726,8 +7829,18 @@ impl<'a> Executor<'a> {
             self.sort_projected(&mut keyed, &r.order_by, &columns, &projections)?;
         }
 
-        let mut rows: Vec<Vec<Value>> = keyed.into_iter().map(|(r, _)| r).collect();
+        let rows: Vec<Vec<Value>> = keyed.into_iter().map(|(r, _)| r).collect();
+        self.finish_return(r, columns, rows)
+    }
 
+    /// The `DISTINCT`, `SKIP` and `LIMIT` of `RETURN` `r` over its sorted
+    /// `rows`, which become the result.
+    fn finish_return(
+        &mut self,
+        r: &ReturnClause,
+        columns: Vec<String>,
+        mut rows: Vec<Vec<Value>>,
+    ) -> ExecResultT<()> {
         if r.distinct {
             dedup_rows(&mut rows);
         }

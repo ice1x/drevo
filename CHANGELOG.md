@@ -554,6 +554,13 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Fixed
 
+- **A `RETURN` after a `MATCH` holds what it returns, not the rows**
+  (issue #944). `MATCH (e:Entry) RETURN e.title ORDER BY e.title` kept
+  every matched row, each with the whole record, until it sorted them; now
+  each row is projected, with its sort key, as the `MATCH` makes it. With
+  `DREVO_STORAGE=disk` the records stay in the cache's budget: the query
+  holds the titles. The answers are the same, ties included.
+
 - **An aggregate inside an expression folds rows as they come** (issue
   #944). `RETURN count(n) + 1`, `CASE WHEN max(x) > 0 ...`,
   `size(collect(x))` and the like right after a `MATCH` held every row

@@ -815,8 +815,10 @@ that scans every record of a label, such as `MATCH (n) WHERE n.title
 CONTAINS 'x' RETURN n`, reads them one at a time and holds only the rows
 its `WHERE` keeps. An aggregate right after the `MATCH`, such as
 `RETURN n.kind, count(n)` or `RETURN count(n) + 1`, folds each row into its
-group as it comes and holds none of them; an `ORDER BY` over the rows
-still holds them until it answers. An index (full-text, text
+group as it comes and holds none of them. A `RETURN` that does not
+aggregate, such as `RETURN n.title ORDER BY n.created`, holds what it
+returns and its sort keys, not the records: sorting the titles of every
+record holds the titles, not the bodies. An index (full-text, text
 or property) answers the same question without reading every record.
 
 Queries answer the same in both modes. A value not in the cache costs one
