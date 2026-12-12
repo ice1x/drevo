@@ -304,18 +304,32 @@ fn storage_on_disk_takes_the_value_cache_size() {
         ("DREVO_VALUE_CACHE_MB", "128"),
     ])))
     .expect("disk with a cache");
-    assert_eq!(cfg.storage, StorageConfig::Disk { cache_mb: 128 });
-    let cfg = Config::from_env(getter(HashMap::from([("DREVO_STORAGE", " Disk ")])))
-        .expect("disk with the default cache");
     assert_eq!(
         cfg.storage,
         StorageConfig::Disk {
-            cache_mb: StorageConfig::DEFAULT_CACHE_MB
+            cache_mb: Some(128)
         }
     );
+    let cfg = Config::from_env(getter(HashMap::from([("DREVO_STORAGE", " Disk ")])))
+        .expect("disk with a cache sized to the data");
+    assert_eq!(cfg.storage, StorageConfig::Disk { cache_mb: None });
     let cfg =
         Config::from_env(getter(HashMap::from([("DREVO_STORAGE", "memory")]))).expect("memory");
     assert_eq!(cfg.storage, StorageConfig::Memory);
+}
+
+/// Without `DREVO_VALUE_CACHE_MB` the cache is sized to the data: it starts
+/// at its floor and grows with the databases that open on disk; with it the
+/// budget is the size given.
+#[test]
+fn the_value_cache_is_sized_to_the_data_unless_a_size_is_given() {
+    let floor = usize::try_from(StorageConfig::CACHE_FLOOR_MB << 20).unwrap();
+    assert_eq!(StorageConfig::value_cache(None).stats().capacity, floor);
+    assert_eq!(StorageConfig::CACHE_DATA_PERCENT, 25);
+    assert_eq!(
+        StorageConfig::value_cache(Some(128)).stats().capacity,
+        128 << 20
+    );
 }
 
 /// On a server in memory the cache size still counts: a database created
@@ -323,17 +337,17 @@ fn storage_on_disk_takes_the_value_cache_size() {
 #[test]
 fn the_value_cache_size_counts_on_a_server_in_memory_too() {
     let cfg = Config::from_env(getter(HashMap::new())).expect("defaults");
-    assert_eq!(cfg.value_cache_mb, StorageConfig::DEFAULT_CACHE_MB);
+    assert_eq!(cfg.value_cache_mb, None);
     let cfg = Config::from_env(getter(HashMap::from([("DREVO_VALUE_CACHE_MB", "32")])))
         .expect("memory with a cache size");
     assert_eq!(cfg.storage, StorageConfig::Memory);
-    assert_eq!(cfg.value_cache_mb, 32);
+    assert_eq!(cfg.value_cache_mb, Some(32));
     let cfg = Config::from_env(getter(HashMap::from([
         ("DREVO_STORAGE", "disk"),
         ("DREVO_VALUE_CACHE_MB", "128"),
     ])))
     .expect("disk with a cache");
-    assert_eq!(cfg.value_cache_mb, 128);
+    assert_eq!(cfg.value_cache_mb, Some(128));
     let err = Config::from_env(getter(HashMap::from([("DREVO_VALUE_CACHE_MB", "0")])))
         .expect_err("not a cache size");
     assert!(

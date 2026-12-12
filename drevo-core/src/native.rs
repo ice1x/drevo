@@ -63,7 +63,9 @@ use crate::hlc::HlcClock;
 use crate::lww::{OriginId, Stamp};
 use crate::model::{now_ms, Direction, Edge, EdgePatch, NewEdge, NewNode, Node, NodePatch};
 
-use crate::disk_values::{DiskValues, ReadMemo, Rec, Stored};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::disk_values::cached_bytes;
+use crate::disk_values::{DataShare, DiskValues, ReadMemo, Rec, Stored};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::disk_values::{Loc, LogFile};
 pub use crate::disk_values::{Storage, ValueCache, ValueCacheStats};
@@ -116,6 +118,10 @@ struct Inner {
     /// Where records kept on disk are read back from, for a graph opened
     /// with [`Storage::Disk`]. Shared by every copy of this state.
     disk: Option<Arc<DiskValues>>,
+    /// The values this graph keeps on disk, counted when it opened, in the
+    /// budget of its cache. Shared by every copy of this state: the last
+    /// one dropped (the graph or a snapshot) gives the share back.
+    disk_share: Option<Arc<DataShare>>,
     /// `from_id → entries` (neighbour = the edge's `to_id`), insertion order.
     out_adj: crate::dense_map::DenseMap<Vec<AdjEntry>>,
     /// `to_id → entries` (neighbour = the edge's `from_id`), insertion order.
@@ -409,22 +415,44 @@ impl Inner {
     }
 
     /// Keep only where the record `target` is on disk, dropping its values
-    /// from memory. A record already on disk moves to `loc` too.
+    /// from memory. A record already on disk moves to `loc` too. Returns the
+    /// bytes its values take when read back, by estimate (0 when it was
+    /// already on disk).
     #[cfg(not(target_arch = "wasm32"))]
-    fn spill(&mut self, target: StampTarget, loc: Loc) {
+    fn spill(&mut self, target: StampTarget, loc: Loc) -> usize {
         match target {
             StampTarget::Node(id) => {
-                if let Some(rec) = self.nodes.get_mut(&id) {
-                    // A node keeps nothing next to its location.
-                    *rec = Rec::Disk(loc, ());
-                }
+                let Some(rec) = self.nodes.get_mut(&id) else {
+                    return 0;
+                };
+                let bytes = match rec {
+                    Rec::Mem(node) => cached_bytes(&**node),
+                    Rec::Disk(..) => 0,
+                };
+                // A node keeps nothing next to its location.
+                *rec = Rec::Disk(loc, ());
+                bytes
             }
             StampTarget::Edge(id) => {
-                if let Some(rec) = self.edges.get_mut(&id) {
-                    *rec = Rec::Disk(loc, rec.pin());
-                }
+                let Some(rec) = self.edges.get_mut(&id) else {
+                    return 0;
+                };
+                let bytes = match rec {
+                    Rec::Mem(edge) => cached_bytes(&**edge),
+                    Rec::Disk(..) => 0,
+                };
+                *rec = Rec::Disk(loc, rec.pin());
+                bytes
             }
         }
+    }
+
+    /// The nodes and the edges kept on disk.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn on_disk(&self) -> (usize, usize) {
+        let nodes = self.nodes.values().filter(|r| matches!(r, Rec::Disk(..)));
+        let edges = self.edges.values().filter(|r| matches!(r, Rec::Disk(..)));
+        (nodes.count(), edges.count())
     }
 
     fn neighbor_ids(&self, node_id: u64, direction: Direction, kind: Option<&str>) -> Vec<u64> {
@@ -4558,6 +4586,16 @@ impl NativeGraph {
         self.storage.clone()
     }
 
+    /// About how many bytes the values this graph keeps on disk take when
+    /// read back, counted when it opened; 0 for [`Storage::Memory`].
+    #[must_use]
+    pub fn disk_value_bytes(&self) -> usize {
+        read(&self.inner)
+            .disk_share
+            .as_ref()
+            .map_or(0, |share| share.bytes())
+    }
+
     /// The value cache of a [`Storage::Disk`] graph (shared with every
     /// graph opened with the same cache); all zero otherwise.
     #[must_use]
@@ -4761,9 +4799,15 @@ impl NativeGraph {
         // store never holds the whole log in memory. On disk, each record
         // read keeps only where it is in the log, not its values.
         let mut batched = false;
+        // How many nodes and edges were spilled while replaying, and the
+        // bytes their values take: a record written again or deleted later
+        // was counted too, so the estimate of what is left is scaled by the
+        // records left, nodes and edges apart (they differ in size).
+        let mut spilled = [(0usize, 0usize); 2];
         let replayed = if read_only || path.exists() {
             let mut log_file: Option<Arc<LogFile>> = None;
             let batched = &mut batched;
+            let spilled = &mut spilled;
             crate::wal_format::replay(
                 std::fs::File::open(path)?,
                 crate::wal_format::REPLAY_CHUNK,
@@ -4784,7 +4828,11 @@ impl NativeGraph {
                         log_file = LogFile::open(path, at.format, seal_key.clone(), disk).ok();
                     }
                     if let Some(file) = &log_file {
-                        inner.spill(target, Loc::new(file, at.offset, at.len, at.index));
+                        let kind = usize::from(matches!(target, StampTarget::Edge(_)));
+                        let bytes =
+                            inner.spill(target, Loc::new(file, at.offset, at.len, at.index));
+                        spilled[kind].0 += 1;
+                        spilled[kind].1 = spilled[kind].1.saturating_add(bytes);
                         *batched |= at.index > 0;
                     }
                 },
@@ -4792,6 +4840,15 @@ impl NativeGraph {
         } else {
             Replayed::Empty
         };
+        if let Some(disk) = &inner.disk {
+            let (nodes, edges) = inner.on_disk();
+            let left = |(count, bytes): (usize, usize), now: usize| match count {
+                0 => 0,
+                n => usize::try_from(bytes as u128 * now as u128 / n as u128).unwrap_or(usize::MAX),
+            };
+            let bytes = left(spilled[0], nodes).saturating_add(left(spilled[1], edges));
+            inner.disk_share = Some(Arc::new(disk.share(bytes)));
+        }
         let file_format = match replayed {
             // A crash while a fresh binary log was being created: nothing in
             // it was acknowledged, so start over as a new log.
