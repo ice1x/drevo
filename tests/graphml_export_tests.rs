@@ -320,7 +320,7 @@ fn export_graphml_edge_weight_and_props_are_emitted() {
     assert_eq!(extract_data_value(&xml, anchor, "d_e_weight"), Some("2.75"));
     let raw_props = extract_data_value(&xml, anchor, "d_e_props").unwrap();
     let parsed: Properties = serde_json::from_str(&xml_unescape(raw_props)).unwrap();
-    assert_eq!(parsed.get("label").unwrap(), &json!("links_to"));
+    assert_eq!(parsed.get("label").as_deref().unwrap(), &json!("links_to"));
 }
 
 #[test]
@@ -427,8 +427,8 @@ fn export_graphml_preserves_unicode_in_node_text() {
     // for unicode, only for `<`, `>`, `&`, `"`, `'`).
     let raw = extract_data_value(&xml, "<node id=\"n1\">", "d_props").unwrap();
     let parsed: Properties = serde_json::from_str(&xml_unescape(raw)).unwrap();
-    assert_eq!(parsed.get("标签").unwrap(), &json!("中文"));
-    assert_eq!(parsed.get("emoji_🔑").unwrap(), &json!("🌈"));
+    assert_eq!(parsed.get("标签").as_deref().unwrap(), &json!("中文"));
+    assert_eq!(parsed.get("emoji_🔑").as_deref().unwrap(), &json!("🌈"));
 }
 
 // ---------------------------------------------------------------

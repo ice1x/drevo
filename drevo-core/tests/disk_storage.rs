@@ -193,11 +193,13 @@ fn hops(g: &NativeGraph) -> Vec<(u64, Vec<i64>, Vec<i64>)> {
             let list = |k: &str| -> Vec<i64> {
                 e.properties
                     .get(k)
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(serde_json::Value::as_i64).collect())
+                    .and_then(|v| {
+                        v.as_array()
+                            .map(|a| a.iter().filter_map(serde_json::Value::as_i64).collect())
+                    })
                     .unwrap_or_default()
             };
-            let n = e.properties.get("hop").and_then(serde_json::Value::as_u64);
+            let n = e.properties.get("hop").and_then(|v| v.as_u64());
             (n.unwrap_or(u64::MAX), list("dep"), list("arr"))
         })
         .collect();
@@ -339,10 +341,8 @@ fn reading_records_the_cache_holds_allocates_nothing() {
                 *id,
                 Direction::Outgoing,
                 &mut |e| {
-                    runs += e
-                        .properties
-                        .get("dep")
-                        .map_or(0, |d| d.as_array().map_or(0, Vec::len));
+                    // The packed numbers, lent without a copy.
+                    runs += e.properties.numbers("dep").map_or(0, |d| d.len());
                 },
             )
             .unwrap();
@@ -378,7 +378,7 @@ fn reads_in_disk_storage_return_what_was_written() {
         .unwrap();
     assert_eq!(n.title, "Stop 5 Bahnhof");
     assert_eq!(n.body, "Platform list of stop 5");
-    assert_eq!(n.properties.get("stop"), Some(&json!(5)));
+    assert_eq!(n.properties.get("stop").as_deref(), Some(&json!(5)));
     assert_eq!(
         g.get_node_by_title("Stop 7 Bahnhof").map(|n| n.id),
         Some(ids[7])
@@ -432,7 +432,7 @@ fn updates_and_deletes_after_a_compaction_read_back() {
     for round in 0..2 {
         let e = g.get_edge_arc(first.id).unwrap();
         assert_eq!(
-            e.properties.get("dep"),
+            e.properties.get("dep").as_deref(),
             Some(&json!([1, 2, 3])),
             "round {round}"
         );
@@ -447,7 +447,11 @@ fn updates_and_deletes_after_a_compaction_read_back() {
     assert_eq!(g.get_node_arc(ids[3]).unwrap().title, "Stop 3 Dorf");
     assert!(g.get_node_arc(ids[4]).is_none());
     assert_eq!(
-        g.get_edge_arc(first.id).unwrap().properties.get("dep"),
+        g.get_edge_arc(first.id)
+            .unwrap()
+            .properties
+            .get("dep")
+            .as_deref(),
         Some(&json!([1, 2, 3]))
     );
 }
@@ -567,7 +571,7 @@ fn writing_new_values_again_and_again_keeps_the_heap_flat() {
     );
     let e = g.get_edge_arc(edges[10]).unwrap();
     assert_eq!(
-        e.properties.get("dep"),
+        e.properties.get("dep").as_deref(),
         Some(&json!((0..RUNS).map(|r| r * 3).collect::<Vec<_>>()))
     );
 }
@@ -796,11 +800,7 @@ fn visiting_a_graph_on_disk_holds_one_record_at_a_time() {
     let (mut edges, mut departures) = (0u64, 0usize);
     g.for_each_edge(|e| {
         edges += 1;
-        departures += e
-            .properties
-            .get("dep")
-            .and_then(|d| d.as_array())
-            .map_or(0, Vec::len);
+        departures += e.properties.numbers("dep").map_or(0, |d| d.len());
     });
     let mut nodes = 0u64;
     g.for_each_node(|n| {

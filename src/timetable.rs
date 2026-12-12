@@ -85,7 +85,7 @@ use std::rc::Rc;
 use serde_json::Value;
 
 use crate::error::{DrevoError, Result};
-use crate::model::{Direction, Edge};
+use crate::model::{Direction, Edge, ValueRef};
 
 /// Where a journey may begin or end: a stop and the seconds it takes to get
 /// there from the origin (or from there to the destination).
@@ -1039,7 +1039,7 @@ where
             .as_ref()
             .filter(|w| w.kinds.contains(&edge.kind))
         {
-            match edge.properties.get(&walk.cost) {
+            match edge.properties.get(&walk.cost).as_deref() {
                 None | Some(Value::Null) => {}
                 Some(v) => match whole(v) {
                     Some(s) if s >= 0 => data.walks.push((there, s, edge.id)),
@@ -1096,7 +1096,13 @@ fn read_hop(edge: &Edge, fields: &HopFields) -> Result<Hop> {
                 edge.id, edge.kind
             ))
         };
-        match edge.properties.get(name) {
+        // A list of numbers is stored packed: read without a JSON copy.
+        if let Some(numbers) = edge.properties.numbers(name) {
+            return (0..numbers.len())
+                .map(|i| numbers.whole(i).ok_or_else(refuse))
+                .collect();
+        }
+        match edge.properties.get_ref(name).and_then(ValueRef::as_json) {
             Some(Value::Array(items)) => {
                 items.iter().map(|v| whole(v).ok_or_else(refuse)).collect()
             }

@@ -56,7 +56,7 @@ fn round_trip_text(content: &str) {
         "body_html must round-trip verbatim"
     );
     assert_eq!(
-        fetched.properties.get("note"),
+        fetched.properties.get("note").as_deref(),
         Some(&json!(content)),
         "string property must round-trip verbatim"
     );
@@ -147,7 +147,10 @@ fn long_property_array_round_trips() {
         })
         .expect("create_node");
     let fetched = db.get_node(created.id).unwrap();
-    assert_eq!(fetched.properties.get("items"), Some(&json!(items)));
+    assert_eq!(
+        fetched.properties.get("items").as_deref(),
+        Some(&json!(items))
+    );
 }
 
 // ===== Injection-shaped content (stored as data, never executed) ============
@@ -225,7 +228,10 @@ fn edge_properties_with_special_chars_round_trip() {
         .expect("create_edge");
 
     let fetched = db.graph().get_edge(edge.id).unwrap().expect("edge exists");
-    assert_eq!(fetched.properties.get("label"), Some(&json!(weird)));
+    assert_eq!(
+        fetched.properties.get("label").as_deref(),
+        Some(&json!(weird))
+    );
 }
 
 // ===== Cypher string parameters carrying special characters =================

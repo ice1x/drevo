@@ -68,7 +68,11 @@ fn the_visitor_matches_edges_of_everywhere() {
     // The visitor reads the fields a search needs, by reference.
     let mut costs = Vec::new();
     g.for_each_edge_of(hub, Direction::Outgoing, &mut |e| {
-        costs.push((e.to_id, e.kind.clone(), e.properties.get("car_s").cloned()));
+        costs.push((
+            e.to_id,
+            e.kind.clone(),
+            e.properties.get("car_s").map(|v| v.into_owned()),
+        ));
     })
     .unwrap();
     assert!(costs.contains(&(b, "PATH".to_string(), Some(serde_json::json!(40.0)))));

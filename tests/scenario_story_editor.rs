@@ -866,12 +866,12 @@ macro_rules! story_tests {
                 let s = build_story(&db);
 
                 let elena = db.get_node(s.elena).unwrap();
-                assert_eq!(elena.properties.get("role").unwrap(), &serde_json::json!("protagonist"));
-                assert_eq!(elena.properties.get("age").unwrap(), &serde_json::json!(28));
+                assert_eq!(elena.properties.get("role").as_deref().unwrap(), &serde_json::json!("protagonist"));
+                assert_eq!(elena.properties.get("age").as_deref().unwrap(), &serde_json::json!(28));
 
                 let guardian = db.get_node(s.guardian).unwrap();
-                assert_eq!(guardian.properties.get("role").unwrap(), &serde_json::json!("antagonist"));
-                assert_eq!(guardian.properties.get("species").unwrap(), &serde_json::json!("spirit"));
+                assert_eq!(guardian.properties.get("role").as_deref().unwrap(), &serde_json::json!("antagonist"));
+                assert_eq!(guardian.properties.get("species").as_deref().unwrap(), &serde_json::json!("spirit"));
             }
 
             // -----------------------------------------------------------------
@@ -994,7 +994,7 @@ macro_rules! story_tests {
 
                 let updated = db.get_node(s.elena).unwrap();
                 assert_eq!(
-                    updated.properties.get("arc").unwrap(),
+                    updated.properties.get("arc").as_deref().unwrap(),
                     &serde_json::json!("from skeptic to believer")
                 );
             }

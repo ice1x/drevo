@@ -685,10 +685,7 @@ pub(crate) fn expand_walks(edge: &Edge, options: &ExpandOptions) -> bool {
     let Some(as_of) = options.as_of.as_deref() else {
         return true;
     };
-    let bound = |key: &str| match edge.properties.get(key) {
-        Some(serde_json::Value::String(s)) => Some(s.as_str()),
-        _ => None,
-    };
+    let bound = |key: &str| edge.properties.get_str(key);
     crate::cypher::timestamp::holds_at(bound("valid_from"), bound("valid_until"), as_of)
 }
 

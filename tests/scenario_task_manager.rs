@@ -548,15 +548,15 @@ macro_rules! task_manager_tests {
 
                 let task = db.get_node(board.task_oauth_backend).unwrap();
                 assert_eq!(
-                    task.properties.get("status").unwrap(),
+                    task.properties.get("status").as_deref().unwrap(),
                     &serde_json::json!("in_progress")
                 );
                 assert_eq!(
-                    task.properties.get("priority").unwrap(),
+                    task.properties.get("priority").as_deref().unwrap(),
                     &serde_json::json!("critical")
                 );
                 assert_eq!(
-                    task.properties.get("story_points").unwrap(),
+                    task.properties.get("story_points").as_deref().unwrap(),
                     &serde_json::json!(8)
                 );
             }
@@ -1112,7 +1112,7 @@ macro_rules! task_manager_tests {
                     .unwrap();
 
                 assert_eq!(
-                    updated.properties.get("status").unwrap(),
+                    updated.properties.get("status").as_deref().unwrap(),
                     &serde_json::json!("done")
                 );
             }
@@ -1268,11 +1268,11 @@ macro_rules! task_manager_tests {
 
                 let alice = db.get_node(board.dev_alice).unwrap();
                 assert_eq!(
-                    alice.properties.get("team").unwrap(),
+                    alice.properties.get("team").as_deref().unwrap(),
                     &serde_json::json!("frontend")
                 );
                 assert_eq!(
-                    alice.properties.get("email").unwrap(),
+                    alice.properties.get("email").as_deref().unwrap(),
                     &serde_json::json!("alice@example.com")
                 );
             }
@@ -1382,7 +1382,7 @@ macro_rules! task_manager_tests {
                     .find(|e| e.kind == "blocks" && e.to_id == board.task_design_dashboard)
                     .unwrap();
                 assert_eq!(
-                    new_block.properties.get("reason").unwrap(),
+                    new_block.properties.get("reason").as_deref().unwrap(),
                     &serde_json::json!("needs API ready first")
                 );
             }

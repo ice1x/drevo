@@ -66,6 +66,10 @@ use std::ops::Bound;
 use serde_json::Value as JsonValue;
 
 use crate::model::Node;
+
+/// What a packed list of numbers indexes as: a list, which blocks range
+/// scans on its property like any other list.
+static BLOCKED_LIST: JsonValue = JsonValue::Array(Vec::new());
 use crate::native::{NativeGraph, WalOp};
 use crate::value_encoding::encode_value;
 
@@ -347,9 +351,10 @@ impl NativePropertyIndex {
             .chain(body_alias.as_ref().map(|v| ("body".to_string(), v)))
             .chain(
                 node.properties
-                    .iter()
+                    .iter_ref()
                     .filter(|(k, _)| *k != SECONDARY_LABELS_KEY)
-                    .map(|(k, v)| (k.to_string(), v)),
+                    // A list is never indexed: any list blocks the same.
+                    .map(|(k, v)| (k.to_string(), v.as_json().unwrap_or(&BLOCKED_LIST))),
             );
         self.insert_entries(node.id, entries);
     }
