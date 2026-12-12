@@ -204,6 +204,18 @@
 #define DEFAULT_MAX_TX_WRITES 1000000
 
 /**
+ * The least a value cache sized to the data holds, in megabytes.
+ */
+#define CACHE_FLOOR_MB 64
+
+/**
+ * The share of the values of the databases open on disk a value cache
+ * sized to the data holds, in percent. Disk storage is there to keep memory
+ * down: a cache that held every value would take what memory storage takes.
+ */
+#define CACHE_DATA_PERCENT 25
+
+/**
  * Default runtime-compaction threshold (appended ops between
  * compactions). Large enough that steady write loads compact rarely,
  * small enough that the log never dwarfs the state.
@@ -274,11 +286,6 @@
  * mistaken for a supernode (task `00087`).
  */
 #define MIN_SUPERNODE_THRESHOLD 100
-
-/**
- * The cache budget when `DREVO_VALUE_CACHE_MB` is not set.
- */
-#define StorageConfig_DEFAULT_CACHE_MB 64
 
 /**
  * The default batch size used by [`IngestConsumer::new`] when none is

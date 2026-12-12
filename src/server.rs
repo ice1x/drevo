@@ -102,18 +102,46 @@ pub enum StorageConfig {
     /// Every record whole in memory (`DREVO_STORAGE=memory`, the default).
     #[default]
     Memory,
-    /// Values in the write-ahead log, read back through one cache of
-    /// `cache_mb` megabytes shared by every database (`DREVO_STORAGE=disk`,
-    /// `DREVO_VALUE_CACHE_MB`).
+    /// Values in the write-ahead log, read back through one cache shared by
+    /// every database (`DREVO_STORAGE=disk`).
     Disk {
-        /// The cache budget in megabytes.
-        cache_mb: u64,
+        /// The cache budget in megabytes (`DREVO_VALUE_CACHE_MB`); `None`
+        /// sizes it to the data (see [`StorageConfig::value_cache`]).
+        cache_mb: Option<u64>,
     },
 }
 
 impl StorageConfig {
-    /// The cache budget when `DREVO_VALUE_CACHE_MB` is not set.
-    pub const DEFAULT_CACHE_MB: u64 = 64;
+    /// The least a cache sized to the data holds, in megabytes.
+    pub const CACHE_FLOOR_MB: u64 = crate::native_service::CACHE_FLOOR_MB;
+    /// The share of the values of the databases open on disk a cache sized
+    /// to the data holds, in percent. Disk storage is there to keep memory
+    /// down: a cache that held every value would take what memory storage
+    /// takes, and reads of values it does not hold go to disk.
+    pub const CACHE_DATA_PERCENT: u8 = crate::native_service::CACHE_DATA_PERCENT;
+
+    /// The value cache for `DREVO_VALUE_CACHE_MB`: `cache_mb` megabytes
+    /// when set; otherwise [`Self::CACHE_DATA_PERCENT`] of the values of the
+    /// databases open on disk, counted as each opens, never below
+    /// [`Self::CACHE_FLOOR_MB`].
+    ///
+    /// ```
+    /// use drevo::server::StorageConfig;
+    ///
+    /// assert_eq!(StorageConfig::value_cache(Some(128)).stats().capacity, 128 << 20);
+    /// // Nothing open yet: a cache sized to the data starts at its floor.
+    /// assert_eq!(StorageConfig::value_cache(None).stats().capacity, 64 << 20);
+    /// ```
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn value_cache(cache_mb: Option<u64>) -> drevo_core::native::ValueCache {
+        match cache_mb {
+            Some(mb) => drevo_core::native::ValueCache::new(
+                usize::try_from(mb.saturating_mul(1 << 20)).unwrap_or(usize::MAX),
+            ),
+            None => crate::native_service::value_cache_sized_to_data(),
+        }
+    }
 }
 
 /// Server-binary configuration parsed from environment variables.
@@ -221,10 +249,11 @@ pub struct Config {
     /// `DREVO_STORAGE` and `DREVO_VALUE_CACHE_MB` (default: in memory).
     pub storage: StorageConfig,
     /// The size in megabytes of the one cache databases on disk read their
-    /// values through, from `DREVO_VALUE_CACHE_MB` (default 64): every
-    /// database with `DREVO_STORAGE=disk`, and those created with `OPTIONS
-    /// {storage: 'disk'}` on a server in memory.
-    pub value_cache_mb: u64,
+    /// values through, from `DREVO_VALUE_CACHE_MB`: every database with
+    /// `DREVO_STORAGE=disk`, and those created with `OPTIONS {storage:
+    /// 'disk'}` on a server in memory. `None` (unset) sizes it to the data
+    /// ([`StorageConfig::value_cache`]).
+    pub value_cache_mb: Option<u64>,
     /// Port of the gRPC API from `DREVO_GRPC_PORT` (issue #583); `None`
     /// (unset) serves no gRPC. Needs a build with the `grpc` feature.
     pub grpc_port: Option<u16>,
@@ -780,9 +809,9 @@ impl Config {
         };
 
         let value_cache_mb = match getter("DREVO_VALUE_CACHE_MB") {
-            None => StorageConfig::DEFAULT_CACHE_MB,
+            None => None,
             Some(raw) => match raw.trim().parse::<u64>() {
-                Ok(mb) if mb > 0 => mb,
+                Ok(mb) if mb > 0 => Some(mb),
                 _ => return Err(ConfigError::InvalidValueCache { value: raw }),
             },
         };
@@ -1664,16 +1693,23 @@ async fn serve(
         StorageConfig::Memory => {
             tracing::info!(storage = "memory", "record values");
             // The cache of the databases created with `OPTIONS {storage:
-            // 'disk'}`, made when the first of them opens.
-            let bytes =
-                usize::try_from(cfg.value_cache_mb.saturating_mul(1 << 20)).unwrap_or(usize::MAX);
-            crate::native_service::NativeService::set_disk_cache_bytes(bytes);
+            // 'disk'}`.
+            crate::native_service::NativeService::set_disk_cache(StorageConfig::value_cache(
+                cfg.value_cache_mb,
+            ));
         }
         StorageConfig::Disk { cache_mb } => {
-            tracing::info!(storage = "disk", value_cache_mb = cache_mb, "record values");
-            let bytes = usize::try_from(cache_mb.saturating_mul(1 << 20)).unwrap_or(usize::MAX);
+            match cache_mb {
+                Some(mb) => tracing::info!(storage = "disk", value_cache_mb = mb, "record values"),
+                None => tracing::info!(
+                    storage = "disk",
+                    value_cache_floor_mb = StorageConfig::CACHE_FLOOR_MB,
+                    value_cache_data_percent = StorageConfig::CACHE_DATA_PERCENT,
+                    "record values; the value cache is sized to the data"
+                ),
+            }
             crate::native_service::NativeService::set_default_storage(
-                drevo_core::native::Storage::Disk(drevo_core::native::ValueCache::new(bytes)),
+                drevo_core::native::Storage::Disk(StorageConfig::value_cache(cache_mb)),
             );
         }
     }

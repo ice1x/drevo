@@ -187,6 +187,44 @@ fn a_database_on_disk_on_a_server_in_memory_reads_through_one_shared_cache() {
     NativeService::set_default_storage(Storage::Memory);
 }
 
+/// A database on disk adds the values it opens with to a cache sized to
+/// the data, on a server in memory too, and a closed one takes them out.
+#[test]
+fn a_database_on_disk_grows_a_cache_sized_to_the_data() {
+    let _one = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let cache = ValueCache::sized_to_data(1 << 10, 25);
+    NativeService::set_disk_cache(cache.clone());
+    {
+        let registry = server(dir.path(), Storage::Memory);
+        admin(
+            &registry,
+            "CREATE DATABASE tracker OPTIONS {storage: 'disk'}",
+        )
+        .unwrap();
+        let db = registry.get("tracker").unwrap();
+        run(
+            &db,
+            "UNWIND range(1, 400) AS i \
+             CREATE (:Task {key: 'OPS-' + toString(i), body: reduce(s = '', x IN range(1, 50) | s + 'done when the tests pass ')})",
+        );
+    }
+    assert_eq!(cache.stats().capacity, 1 << 10, "nothing open on disk");
+    let registry = server(dir.path(), Storage::Memory);
+    let db = registry.get("tracker").unwrap();
+    let values = db.graph().disk_value_bytes();
+    assert!(values > 400 * 1_000, "{values} bytes of 400 tasks");
+    assert_eq!(cache.stats().capacity, values / 4);
+    drop((db, registry));
+    assert_eq!(
+        cache.stats().capacity,
+        1 << 10,
+        "a closed database gives its share back"
+    );
+    NativeService::set_disk_cache(ValueCache::sized_to_data(64 << 20, 25));
+    NativeService::set_default_storage(Storage::Memory);
+}
+
 #[test]
 fn an_unknown_option_or_storage_is_refused_and_creates_nothing() {
     let _one = serial();

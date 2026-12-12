@@ -46,7 +46,7 @@ redb file, so it never contends for redb's single-process lock).
 | `DREVO_HTTP_FORMATS` | `json` | Body formats the HTTP API offers next to JSON: a comma list of `json`, `cbor`, `msgpack`. See [Binary HTTP bodies](#binary-http-bodies-cbor-messagepack-opt-in). A format the binary was built without is rejected at startup. |
 | `DREVO_WAL_FORMAT` | `json` | Encoding of the write-ahead log: `json`, `cbor`, `msgpack`, `cbor-compact` (CBOR with the built-in field names as small integers), `cbor-zstd` or `cbor-compact-zstd` (the same, each record compressed with zstd). See [Write-ahead-log format](#write-ahead-log-format-opt-in). |
 | `DREVO_STORAGE` | `memory` | Where databases keep the values of their records (properties, titles, bodies): `memory`, or `disk` to keep them in the write-ahead log and read them back through a cache. See [Record values on disk](#record-values-on-disk-opt-in). |
-| `DREVO_VALUE_CACHE_MB` | `64` | The size in megabytes of the one cache every database on disk reads its values through: all of them with `DREVO_STORAGE=disk`, and those created with `OPTIONS {storage: 'disk'}`. |
+| `DREVO_VALUE_CACHE_MB` | sized to the data | The size in megabytes of the one cache every database on disk reads its values through: all of them with `DREVO_STORAGE=disk`, and those created with `OPTIONS {storage: 'disk'}`. Unset, the cache holds a quarter of the values of the databases open on disk, and never less than 64 MB. |
 | `DREVO_READ_ONLY` | `false` | Serve every database read-only. See [Read-only databases](#read-only-databases). |
 | `DREVO_AUDIT_LOG` | `off` | Security audit log: `off`, `stdout`, or a file path. See [Audit log](#audit-log). Needs the `auth` feature. |
 | `DREVO_AUDIT_QUERY_TEXT` | `false` | Add a refused statement's text to its audit event. |
@@ -776,10 +776,26 @@ With `DREVO_STORAGE=disk`, a database keeps in memory only what traversal
 needs - ids, kinds, links, the indexes - and leaves the values of its
 records (properties, titles, bodies) in its write-ahead log. A statement that
 reads a value reads it back through one cache, shared by every database of
-the server, of `DREVO_VALUE_CACHE_MB` megabytes (64 by default):
+the server:
 
 ```bash
-DREVO_STORAGE=disk DREVO_VALUE_CACHE_MB=32 drevo-server
+DREVO_STORAGE=disk drevo-server
+```
+
+The cache is sized to the data. As each database opens, it counts how much
+its values take when read back, and the cache holds a quarter of that total
+over every database open on disk, never less than 64 MB. A database that
+closes takes its share out again. The log line `record values; the value
+cache is sized to the data` says the server runs this way.
+
+A quarter is a trade, not an oversight. Disk storage is there to keep memory
+down; a cache that held every value would take what memory storage takes.
+Reads of the values the cache does not hold go to the log, so a workload
+that reads most of its values over and over is slower on disk than in
+memory. To give it a fixed budget instead, set `DREVO_VALUE_CACHE_MB`:
+
+```bash
+DREVO_STORAGE=disk DREVO_VALUE_CACHE_MB=256 drevo-server
 ```
 
 On a transit timetable of 16,000 stops and 99,000 hops carrying 990,000
@@ -791,6 +807,15 @@ server:
 | after writing the timetable | 256 MB | 75 MB |
 | after deleting and writing it again, three times | 258 MB | 86 MB |
 | after a restart, the cache full | 261 MB | 147 MB |
+
+A quarter of its values is less than 64 MB, so a cache sized to the data
+stays at its floor of 64 MB. With 30 journey searches from four sessions at
+once on the Docker image, each pass took:
+
+| | `memory` | `disk`, 64 MB cache | `disk`, 256 MB cache |
+|---|---:|---:|---:|
+| time of a pass | 3.8-4.2 s | 9.6-10.2 s | 4.5-5.7 s |
+| resident memory after loading | 216 MB | 95 MB | 100 MB |
 
 What stays in memory with `disk`:
 
@@ -854,8 +879,9 @@ CREATE DATABASE archive OPTIONS {storage: 'disk'}
 The choice is kept next to the database's log, in `storage.json`, and holds
 after every restart whatever `DREVO_STORAGE` says then. A database created
 without it follows `DREVO_STORAGE`, as before. Every database on disk reads
-through the same cache of `DREVO_VALUE_CACHE_MB` megabytes, on a server in
-memory too; a database in memory never reads through it.
+through the same cache (sized to the data, or of `DREVO_VALUE_CACHE_MB`
+megabytes), on a server in memory too; a database in memory never reads
+through it.
 
 ### Upgrading a server
 

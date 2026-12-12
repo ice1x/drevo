@@ -41,6 +41,27 @@ impl ValueCache {
         ValueCache(Arc::new(DiskValues::new(capacity_bytes)))
     }
 
+    /// A cache whose budget follows the data: `percent` of the values of
+    /// the graphs open with it, never below `floor_bytes`.
+    ///
+    /// A graph opened with it counts its values as it opens and adds its
+    /// share to the budget; it gives the share back when it and its last
+    /// snapshot are dropped. Disk storage is there to keep memory down, so
+    /// the share should be a part of the values: a cache that holds all of
+    /// them takes what [`Storage::Memory`] takes.
+    ///
+    /// ```
+    /// use drevo_core::native::ValueCache;
+    ///
+    /// let cache = ValueCache::sized_to_data(64 << 20, 25);
+    /// // No graph is open yet: the budget is the floor.
+    /// assert_eq!(cache.stats().capacity, 64 << 20);
+    /// ```
+    #[must_use]
+    pub fn sized_to_data(floor_bytes: usize, percent: u8) -> Self {
+        ValueCache(Arc::new(DiskValues::sized(floor_bytes, Some(percent))))
+    }
+
     /// What the cache holds and how often it served a read.
     #[must_use]
     pub fn stats(&self) -> ValueCacheStats {
@@ -84,7 +105,7 @@ pub(crate) use on_disk::*;
 
 mod on_disk {
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use super::ValueCacheStats;
@@ -459,10 +480,42 @@ mod on_disk {
         }
     }
 
+    /// The values of one open graph counted in the budget of a cache sized
+    /// to the data; dropping it takes them out again.
+    pub(crate) struct DataShare {
+        values: Arc<DiskValues>,
+        bytes: usize,
+    }
+
+    impl DataShare {
+        pub(crate) fn bytes(&self) -> usize {
+            self.bytes
+        }
+    }
+
+    impl Drop for DataShare {
+        fn drop(&mut self) {
+            self.values.data.fetch_sub(self.bytes, Ordering::Relaxed);
+        }
+    }
+
+    /// The bytes a record takes in the cache, by estimate.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // no file system there
+    pub(crate) fn cached_bytes<T: Stored>(record: &T) -> usize {
+        record.heap_bytes() + ENTRY_OVERHEAD
+    }
+
     /// The records of a [`super::Storage::Disk`] graph read back from disk,
     /// within a byte budget (see [`Lru`]).
     pub(crate) struct DiskValues {
-        capacity: usize,
+        /// The budget, or with `percent` the least it is.
+        floor: usize,
+        /// The share of `data` the budget grows to; `None` for a fixed
+        /// budget.
+        percent: Option<u8>,
+        /// The bytes the values of the graphs open with this cache take,
+        /// by estimate (see [`DataShare`]).
+        data: AtomicUsize,
         lru: Mutex<Lru>,
         hits: AtomicU64,
         misses: AtomicU64,
@@ -471,12 +524,40 @@ mod on_disk {
 
     impl DiskValues {
         pub(crate) fn new(capacity: usize) -> Self {
+            Self::sized(capacity, None)
+        }
+
+        pub(crate) fn sized(floor: usize, percent: Option<u8>) -> Self {
             DiskValues {
-                capacity,
+                floor,
+                percent,
+                data: AtomicUsize::new(0),
                 lru: Mutex::new(Lru::default()),
                 hits: AtomicU64::new(0),
                 misses: AtomicU64::new(0),
                 read_errors: AtomicU64::new(0),
+            }
+        }
+
+        /// The budget now: the floor, or the share of the data when that is
+        /// larger.
+        pub(crate) fn capacity(&self) -> usize {
+            let Some(percent) = self.percent else {
+                return self.floor;
+            };
+            let data = self.data.load(Ordering::Relaxed) as u128;
+            let share = usize::try_from(data * u128::from(percent) / 100).unwrap_or(usize::MAX);
+            self.floor.max(share)
+        }
+
+        /// Count `bytes` of values of a graph that opened with this cache
+        /// until the share is dropped.
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // no file system there
+        pub(crate) fn share(self: &Arc<Self>, bytes: usize) -> DataShare {
+            self.data.fetch_add(bytes, Ordering::Relaxed);
+            DataShare {
+                values: Arc::clone(self),
+                bytes,
             }
         }
 
@@ -505,6 +586,7 @@ mod on_disk {
                 return None;
             };
             let wanted = loc.index as usize;
+            let capacity = self.capacity();
             let mut found = None;
             let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
             // The wanted record last and marked used: the eviction takes
@@ -523,11 +605,11 @@ mod on_disk {
                     found = T::from_cached(&record);
                 }
                 let bytes = record.heap_bytes() + ENTRY_OVERHEAD;
-                if bytes > self.capacity {
+                if bytes > capacity {
                     continue;
                 }
                 lru.insert((key.0, key.1, i as u32), record, bytes, i == wanted);
-                lru.evict_to(self.capacity);
+                lru.evict_to(capacity);
             }
             lru.compact();
             drop(lru);
@@ -590,7 +672,7 @@ mod on_disk {
         pub(crate) fn stats(&self) -> ValueCacheStats {
             let lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
             ValueCacheStats {
-                capacity: self.capacity,
+                capacity: self.capacity(),
                 bytes: lru.bytes,
                 entries: lru.entries.len(),
                 hits: self.hits.load(Ordering::Relaxed),
