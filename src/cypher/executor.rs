@@ -3658,6 +3658,73 @@ struct FoldSpec {
     /// The next clause's columns and projections, resolved.
     columns: Vec<String>,
     projections: Vec<Expression>,
+    /// Every aggregate call in the projections, in order.
+    calls: Vec<Expression>,
+    /// For each projection that aggregates, itself with its aggregate calls
+    /// replaced by the variables [`fold_variable`] names: evaluated over
+    /// their values and the group's first row (`count(n) + 1`).
+    lifted: Vec<Option<Expression>>,
+    /// Whether a lifted projection is more than one aggregate, so it needs
+    /// the group's first row.
+    first_row: bool,
+}
+
+/// The variable aggregate call `index` of a [`FoldSpec`] is bound to. No
+/// query can write it.
+fn fold_variable(index: usize) -> String {
+    format!("\u{0}fold{index}")
+}
+
+/// Replace each aggregate call in `expr` by its [`fold_variable`], pushing
+/// the call to `calls`; `false` when one of them cannot be folded.
+fn lift_aggregates(expr: &mut Expression, calls: &mut Vec<Expression>) -> bool {
+    let mut lift = |e: &mut Expression| lift_aggregates(e, calls);
+    match expr {
+        Expression::FunctionCall { name, args, .. } if is_aggregation_name(name) => {
+            let folds = FOLDED_AGGREGATES
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(&name[0]))
+                && args.len() == 1
+                && !contains_aggregation(&args[0]);
+            if !folds {
+                return false;
+            }
+            let var = Expression::Variable(fold_variable(calls.len()), expr.span());
+            calls.push(std::mem::replace(expr, var));
+            true
+        }
+        Expression::FunctionCall { args, .. } => args.iter_mut().all(lift),
+        Expression::Binary { lhs, rhs, .. } => lift(lhs) && lift(rhs),
+        Expression::Unary { expr, .. }
+        | Expression::IsNull { expr, .. }
+        | Expression::HasLabels { expr, .. } => lift(expr),
+        Expression::In { expr, list, .. } => lift(expr) && lift(list),
+        Expression::Property { base, .. } => lift(base),
+        Expression::List { items, .. } => items.iter_mut().all(lift),
+        Expression::Map(m) => m.entries.iter_mut().all(|(_, e)| lift(e)),
+        Expression::Case {
+            scrutinee,
+            arms,
+            else_branch,
+            ..
+        } => {
+            scrutinee.as_deref_mut().is_none_or(&mut lift)
+                && arms.iter_mut().all(|(w, t)| lift(w) && lift(t))
+                && else_branch.as_deref_mut().is_none_or(&mut lift)
+        }
+        Expression::Index { base, index, .. } => lift(base) && lift(index),
+        Expression::Slice { base, from, to, .. } => {
+            lift(base)
+                && from.as_deref_mut().is_none_or(&mut lift)
+                && to.as_deref_mut().is_none_or(&mut lift)
+        }
+        Expression::ListComprehension { list, .. } | Expression::ListPredicate { list, .. } => {
+            lift(list)
+        }
+        Expression::Reduce { init, list, .. } => lift(init) && lift(list),
+        // Nothing else holds an aggregate (`contains_aggregation`).
+        _ => true,
+    }
 }
 
 /// The aggregates [`FoldSpec`] folds: each takes one argument and only the
@@ -3679,7 +3746,9 @@ struct Folder {
     spec: FoldSpec,
     group_indices: Vec<usize>,
     agg_indices: Vec<usize>,
-    groups: Vec<(Vec<Value>, Vec<Acc>)>,
+    /// Each group's key, the aggregates of its calls, and its first row
+    /// when [`FoldSpec::first_row`].
+    groups: Vec<(Vec<Value>, Vec<Acc>, Option<Bindings>)>,
     index: distinct::KeyIndex,
 }
 
@@ -3698,9 +3767,10 @@ impl Folder {
 
     /// Empty aggregates for a new group.
     fn fresh(&self) -> Vec<Acc> {
-        self.agg_indices
+        self.spec
+            .calls
             .iter()
-            .map(|&ai| match &self.spec.projections[ai] {
+            .map(|call| match call {
                 Expression::FunctionCall { name, distinct, .. }
                     if !distinct && name[0].eq_ignore_ascii_case("count") =>
                 {
@@ -4894,30 +4964,27 @@ impl<'a> Executor<'a> {
         };
         // An invalid projection is the clause's to report.
         let (columns, projections) = self.resolve_projections(items).ok()?;
-        let mut aggregates = false;
+        let mut calls = Vec::new();
+        let mut lifted = Vec::with_capacity(projections.len());
+        let mut first_row = false;
         for p in &projections {
             if !contains_aggregation(p) {
+                lifted.push(None);
                 continue;
             }
-            // Only a bare aggregate of one argument folds; an aggregate
-            // inside an expression is evaluated over the kept rows.
-            let Expression::FunctionCall { name, args, .. } = p else {
-                return None;
-            };
-            let folds = is_aggregation_name(name)
-                && FOLDED_AGGREGATES
-                    .iter()
-                    .any(|f| f.eq_ignore_ascii_case(&name[0]))
-                && args.len() == 1
-                && !contains_aggregation(&args[0]);
-            if !folds {
+            let mut e = p.clone();
+            if !lift_aggregates(&mut e, &mut calls) {
                 return None;
             }
-            aggregates = true;
+            first_row |= !matches!(e, Expression::Variable(..));
+            lifted.push(Some(e));
         }
-        aggregates.then_some(FoldSpec {
+        (!calls.is_empty()).then_some(FoldSpec {
             columns,
             projections,
+            calls,
+            lifted,
+            first_row,
         })
     }
 
@@ -4937,12 +5004,13 @@ impl<'a> Executor<'a> {
             Some(pos) => pos,
             None => {
                 let fresh = folder.fresh();
-                folder.groups.push((key, fresh));
+                let first = folder.spec.first_row.then(|| row.clone());
+                folder.groups.push((key, fresh, first));
                 folder.groups.len() - 1
             }
         };
-        for (slot, &ai) in folder.agg_indices.iter().enumerate() {
-            let Expression::FunctionCall { args, .. } = &folder.spec.projections[ai] else {
+        for (slot, call) in folder.spec.calls.iter().enumerate() {
+            let Expression::FunctionCall { args, .. } = call else {
                 continue;
             };
             let value = match &args[0] {
@@ -4966,26 +5034,29 @@ impl<'a> Executor<'a> {
         let mut groups = std::mem::take(&mut folder.groups);
         if folder.group_indices.is_empty() && groups.is_empty() {
             // Over no rows a pure aggregation still answers one row.
-            groups.push((Vec::new(), folder.fresh()));
+            groups.push((Vec::new(), folder.fresh(), None));
         }
         let projections = &folder.spec.projections;
         let mut out: KeyedRows = Vec::with_capacity(groups.len());
-        for (key, accs) in groups {
+        for (key, accs, first) in groups {
             let mut row = vec![Value::Null; projections.len()];
             for (slot, &gi) in folder.group_indices.iter().enumerate() {
                 row[gi] = key[slot].clone();
             }
-            for (acc, &ai) in accs.into_iter().zip(&folder.agg_indices) {
+            // The aggregates are evaluated over the group's first row, as
+            // `eval_with_agg` evaluates what surrounds them.
+            let mut scope = first.unwrap_or_default();
+            for (index, (acc, call)) in accs.into_iter().zip(&folder.spec.calls).enumerate() {
                 let Expression::FunctionCall {
                     name,
                     distinct,
                     span,
                     ..
-                } = &projections[ai]
+                } = call
                 else {
                     continue;
                 };
-                row[ai] = match acc {
+                let value = match acc {
                     Acc::Count(n) => Value::Integer(n),
                     Acc::Values(mut values) => {
                         if *distinct {
@@ -4994,6 +5065,12 @@ impl<'a> Executor<'a> {
                         fold_values(&name[0].to_ascii_lowercase(), values, *span)?
                     }
                 };
+                scope.insert(fold_variable(index), value);
+            }
+            for &ai in &folder.agg_indices {
+                if let Some(e) = &folder.spec.lifted[ai] {
+                    row[ai] = self.eval(e, &scope)?;
+                }
             }
             let mut scope: Bindings = HashMap::new();
             for (index, (col, val)) in folder.spec.columns.iter().zip(row.iter()).enumerate() {

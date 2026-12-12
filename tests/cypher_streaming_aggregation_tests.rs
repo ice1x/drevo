@@ -120,11 +120,48 @@ fn folded_aggregates_answer_like_kept_rows() {
         // The type errors of the fold are the ones of the kept rows.
         ("MATCH (i:Issue)", "i", "RETURN sum(i.severity)"),
         ("MATCH (i:Issue)", "i", "RETURN avg(i.tag)"),
-        // Not folded (an aggregate inside an expression): answered as before.
+        // Aggregates inside expressions fold too.
         (
             "MATCH (i:Issue)",
             "i",
             "RETURN count(*) + 1, i.tag ORDER BY i.tag",
+        ),
+        (
+            "MATCH (i:Issue)",
+            "i",
+            "RETURN i.tag AS tag, toString(count(*)) + '/' + toString(sum(i.n)) ORDER BY tag",
+        ),
+        (
+            "MATCH (i:Issue)",
+            "i",
+            "RETURN CASE WHEN count(*) > 10 THEN 'many' ELSE 'few' END, \
+             size(collect(DISTINCT i.tag)), collect(i.n)[0], max(i.n) - min(i.n)",
+        ),
+        (
+            "MATCH (i:Issue)",
+            "i",
+            "RETURN i.severity AS s, i.severity * 100 + count(i) AS score, \
+             {n: count(*), hours: round(avg(i.hours))} AS stats ORDER BY s",
+        ),
+        (
+            "MATCH (i:Issue)",
+            "i",
+            "RETURN [x IN collect(i.n) WHERE x % 7 = 0 | x * 2][..3], \
+             reduce(t = 0, x IN collect(i.n) | t + x) = sum(i.n)",
+        ),
+        (
+            "MATCH (p:Project)-[:HAS]->(i:Issue)",
+            "p, i",
+            "WITH p.name AS project, count(i) * 2 AS twice WHERE twice > 30 RETURN project, twice ORDER BY project",
+        ),
+        ("MATCH (n:Nothing)", "n", "RETURN count(n) + 1, coalesce(max(n.x), -1)"),
+        // A type error inside the expression is the kept rows' error.
+        ("MATCH (i:Issue)", "i", "RETURN count(*) + 'x' + sum(i.tag)"),
+        // An aggregate the fold does not take: answered over kept rows.
+        (
+            "MATCH (i:Issue)",
+            "i",
+            "RETURN percentileCont(i.hours, 0.5) + count(*)",
         ),
     ];
     for (head, vars, tail) in cases {
