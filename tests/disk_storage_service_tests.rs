@@ -212,8 +212,12 @@ fn a_database_on_disk_holds_less_memory() {
         mb(on_disk),
         disk.graph().value_cache_stats()
     );
+    // In memory the lists are packed (4 bytes a number), so the values are
+    // a smaller share than they were; on disk what stays is the topology,
+    // the indexes and the 0.5 MB cache. Keeping every value as well would
+    // bring it level with memory.
     assert!(
-        on_disk * 2 < in_memory,
+        on_disk * 3 < in_memory * 2,
         "on disk {:.2} MB, in memory {:.2} MB",
         mb(on_disk),
         mb(in_memory)
@@ -411,9 +415,10 @@ fn reopening_a_database_on_disk_never_holds_all_its_values() {
     );
     // Reading every value together would add their size to what stays.
     // The peak above it is the build's own working room (2.5 MB here):
-    // well under a third of what a reopen in memory peaks at.
+    // under half of what a reopen in memory peaks at. Holding every record
+    // at once would add about as much again (2.4 MB) and cross it.
     assert!(
-        (on_disk - after) * 3 < in_memory,
+        (on_disk - after) * 2 < in_memory,
         "reopening on disk peaks {:.2} MB above what it keeps ({:.2} MB in memory)",
         mb(on_disk - after),
         mb(in_memory)

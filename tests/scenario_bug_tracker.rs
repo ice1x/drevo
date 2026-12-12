@@ -530,15 +530,15 @@ macro_rules! bug_tracker_tests {
 
                 let bug = db.get_node(g.bug_1).unwrap();
                 assert_eq!(
-                    bug.properties.get("severity").unwrap(),
+                    bug.properties.get("severity").as_deref().unwrap(),
                     &serde_json::json!("critical")
                 );
                 assert_eq!(
-                    bug.properties.get("status").unwrap(),
+                    bug.properties.get("status").as_deref().unwrap(),
                     &serde_json::json!("fixed")
                 );
                 assert_eq!(
-                    bug.properties.get("priority").unwrap(),
+                    bug.properties.get("priority").as_deref().unwrap(),
                     &serde_json::json!(1)
                 );
             }
@@ -550,11 +550,11 @@ macro_rules! bug_tracker_tests {
 
                 let rel = db.get_node(g.rel_v1_0).unwrap();
                 assert_eq!(
-                    rel.properties.get("version").unwrap(),
+                    rel.properties.get("version").as_deref().unwrap(),
                     &serde_json::json!("1.0.0")
                 );
                 assert_eq!(
-                    rel.properties.get("status").unwrap(),
+                    rel.properties.get("status").as_deref().unwrap(),
                     &serde_json::json!("released")
                 );
             }
@@ -566,11 +566,11 @@ macro_rules! bug_tracker_tests {
 
                 let alice = db.get_node(g.dev_alice).unwrap();
                 assert_eq!(
-                    alice.properties.get("role").unwrap(),
+                    alice.properties.get("role").as_deref().unwrap(),
                     &serde_json::json!("frontend")
                 );
                 assert_eq!(
-                    alice.properties.get("email").unwrap(),
+                    alice.properties.get("email").as_deref().unwrap(),
                     &serde_json::json!("alice@example.com")
                 );
             }
@@ -582,11 +582,11 @@ macro_rules! bug_tracker_tests {
 
                 let tc = db.get_node(g.tc_login_1).unwrap();
                 assert_eq!(
-                    tc.properties.get("kind").unwrap(),
+                    tc.properties.get("kind").as_deref().unwrap(),
                     &serde_json::json!("regression")
                 );
                 assert_eq!(
-                    tc.properties.get("automated").unwrap(),
+                    tc.properties.get("automated").as_deref().unwrap(),
                     &serde_json::json!(true)
                 );
             }
@@ -667,11 +667,11 @@ macro_rules! bug_tracker_tests {
                 let fix = edges.iter().find(|e| e.kind == "fixed_by").unwrap();
                 assert_eq!(fix.to_id, g.dev_carol);
                 assert_eq!(
-                    fix.properties.get("commits").unwrap(),
+                    fix.properties.get("commits").as_deref().unwrap(),
                     &serde_json::json!(5)
                 );
                 assert_eq!(
-                    fix.properties.get("resolved_at").unwrap(),
+                    fix.properties.get("resolved_at").as_deref().unwrap(),
                     &serde_json::json!(1_700_200_000i64)
                 );
             }
@@ -685,7 +685,7 @@ macro_rules! bug_tracker_tests {
                 let edges = db.edges_of(g.bug_5, Direction::Outgoing);
                 let fix = edges.iter().find(|e| e.kind == "fixed_by").unwrap();
                 assert_eq!(
-                    fix.properties.get("resolved_at").unwrap(),
+                    fix.properties.get("resolved_at").as_deref().unwrap(),
                     &serde_json::json!(0)
                 );
             }
@@ -733,11 +733,11 @@ macro_rules! bug_tracker_tests {
                 let edges = db.edges_of(g.bug_1, Direction::Outgoing);
                 let verify = edges.iter().find(|e| e.kind == "verified_by").unwrap();
                 assert_eq!(
-                    verify.properties.get("run_count").unwrap(),
+                    verify.properties.get("run_count").as_deref().unwrap(),
                     &serde_json::json!(12)
                 );
                 assert_eq!(
-                    verify.properties.get("last_status").unwrap(),
+                    verify.properties.get("last_status").as_deref().unwrap(),
                     &serde_json::json!("pass")
                 );
             }
@@ -1158,7 +1158,7 @@ macro_rules! bug_tracker_tests {
                     .unwrap();
 
                 assert_eq!(
-                    updated.properties.get("status").unwrap(),
+                    updated.properties.get("status").as_deref().unwrap(),
                     &serde_json::json!("verified")
                 );
             }
@@ -1249,7 +1249,7 @@ macro_rules! bug_tracker_tests {
                     .unwrap();
 
                 assert_eq!(
-                    updated.properties.get("run_count").unwrap(),
+                    updated.properties.get("run_count").as_deref().unwrap(),
                     &serde_json::json!(20)
                 );
             }
@@ -1328,6 +1328,7 @@ macro_rules! bug_tracker_tests {
                     .filter(|b| {
                         b.properties
                             .get("status")
+                            .as_deref()
                             .map(|v| v == &serde_json::json!("open"))
                             .unwrap_or(false)
                     })
@@ -1347,6 +1348,7 @@ macro_rules! bug_tracker_tests {
                     .filter(|b| {
                         b.properties
                             .get("severity")
+                            .as_deref()
                             .map(|v| v == &serde_json::json!("critical"))
                             .unwrap_or(false)
                     })

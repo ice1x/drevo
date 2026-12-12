@@ -556,11 +556,11 @@ macro_rules! erp_tests {
 
                 let widget = db.get_node(g.prod_widget).unwrap();
                 assert_eq!(
-                    widget.properties.get("sku").unwrap(),
+                    widget.properties.get("sku").as_deref().unwrap(),
                     &serde_json::json!("WID-001")
                 );
                 assert_eq!(
-                    widget.properties.get("price").unwrap(),
+                    widget.properties.get("price").as_deref().unwrap(),
                     &serde_json::json!(19.99)
                 );
             }
@@ -572,11 +572,11 @@ macro_rules! erp_tests {
 
                 let order = db.get_node(g.order_1001).unwrap();
                 assert_eq!(
-                    order.properties.get("status").unwrap(),
+                    order.properties.get("status").as_deref().unwrap(),
                     &serde_json::json!("shipped")
                 );
                 assert_eq!(
-                    order.properties.get("total").unwrap(),
+                    order.properties.get("total").as_deref().unwrap(),
                     &serde_json::json!(89.97)
                 );
             }
@@ -588,11 +588,11 @@ macro_rules! erp_tests {
 
                 let acme = db.get_node(g.cust_acme).unwrap();
                 assert_eq!(
-                    acme.properties.get("tier").unwrap(),
+                    acme.properties.get("tier").as_deref().unwrap(),
                     &serde_json::json!("enterprise")
                 );
                 assert_eq!(
-                    acme.properties.get("email").unwrap(),
+                    acme.properties.get("email").as_deref().unwrap(),
                     &serde_json::json!("accounts@acme.example")
                 );
             }
@@ -604,11 +604,11 @@ macro_rules! erp_tests {
 
                 let north = db.get_node(g.wh_north).unwrap();
                 assert_eq!(
-                    north.properties.get("location").unwrap(),
+                    north.properties.get("location").as_deref().unwrap(),
                     &serde_json::json!("Seattle, WA")
                 );
                 assert_eq!(
-                    north.properties.get("capacity").unwrap(),
+                    north.properties.get("capacity").as_deref().unwrap(),
                     &serde_json::json!(10000)
                 );
             }
@@ -707,11 +707,11 @@ macro_rules! erp_tests {
                     .find(|e| e.kind == "contains" && e.to_id == g.prod_gizmo)
                     .unwrap();
                 assert_eq!(
-                    gizmo_line.properties.get("quantity").unwrap(),
+                    gizmo_line.properties.get("quantity").as_deref().unwrap(),
                     &serde_json::json!(100)
                 );
                 assert_eq!(
-                    gizmo_line.properties.get("line_total").unwrap(),
+                    gizmo_line.properties.get("line_total").as_deref().unwrap(),
                     &serde_json::json!(499.00)
                 );
             }
@@ -792,7 +792,7 @@ macro_rules! erp_tests {
                     .find(|e| e.kind == "stored_in" && e.to_id == g.wh_north)
                     .unwrap();
                 assert_eq!(
-                    north_stock.properties.get("stock").unwrap(),
+                    north_stock.properties.get("stock").as_deref().unwrap(),
                     &serde_json::json!(500)
                 );
             }
@@ -1210,7 +1210,7 @@ macro_rules! erp_tests {
                     .unwrap();
 
                 assert_eq!(
-                    updated.properties.get("status").unwrap(),
+                    updated.properties.get("status").as_deref().unwrap(),
                     &serde_json::json!("shipped")
                 );
             }
@@ -1242,7 +1242,7 @@ macro_rules! erp_tests {
                     .unwrap();
 
                 assert_eq!(
-                    updated.properties.get("stock").unwrap(),
+                    updated.properties.get("stock").as_deref().unwrap(),
                     &serde_json::json!(498)
                 );
             }
@@ -1374,6 +1374,7 @@ macro_rules! erp_tests {
                     .filter(|o| {
                         o.properties
                             .get("status")
+                            .as_deref()
                             .map(|v| v == &serde_json::json!("pending"))
                             .unwrap_or(false)
                     })

@@ -1116,6 +1116,24 @@ pub(crate) fn json_to_value(v: &serde_json::Value) -> Value {
     }
 }
 
+/// A stored property value as a Cypher value; a packed list of numbers
+/// becomes a list without a JSON list in between.
+pub(crate) fn stored_to_value(v: crate::model::ValueRef<'_>) -> Value {
+    use drevo_core::model::{Numbers, ValueRef};
+    match v {
+        ValueRef::Json(v) => json_to_value(v),
+        ValueRef::Numbers(Numbers::I32(n)) => {
+            Value::List(n.iter().map(|&i| Value::Integer(i64::from(i))).collect())
+        }
+        ValueRef::Numbers(Numbers::I64(n)) => {
+            Value::List(n.iter().map(|&i| Value::Integer(i)).collect())
+        }
+        ValueRef::Numbers(Numbers::F64(n)) => {
+            Value::List(n.iter().map(|&f| Value::Float(f)).collect())
+        }
+    }
+}
+
 pub(crate) fn value_to_json(v: &Value) -> Option<serde_json::Value> {
     Some(match v {
         Value::Null => serde_json::Value::Null,
@@ -1174,11 +1192,11 @@ pub(crate) fn node_to_value(node: &Node) -> Arc<NodeValue> {
     if !node.body.is_empty() {
         properties.insert("body".to_string(), Value::String(node.body.clone()));
     }
-    for (k, v) in node.properties.iter() {
+    for (k, v) in node.properties.iter_ref() {
         if k == SECONDARY_LABELS_KEY {
             continue; // surfaced as labels below, never as a user property
         }
-        properties.insert(k.to_string(), json_to_value(v));
+        properties.insert(k.to_string(), stored_to_value(v));
     }
     let mut labels = vec![node.kind.clone()];
     labels.extend(secondary_labels(node));
@@ -1192,8 +1210,8 @@ pub(crate) fn node_to_value(node: &Node) -> Arc<NodeValue> {
 
 pub(crate) fn edge_to_value(edge: &Edge) -> Arc<RelationshipValue> {
     let mut properties = BTreeMap::new();
-    for (k, v) in edge.properties.iter() {
-        properties.insert(k.to_string(), json_to_value(v));
+    for (k, v) in edge.properties.iter_ref() {
+        properties.insert(k.to_string(), stored_to_value(v));
     }
     Arc::new(RelationshipValue {
         id: edge.id,
@@ -7581,7 +7599,7 @@ impl<'a> Executor<'a> {
         } else {
             let mut p = crate::model::Properties::default();
             if let Some(v) = stored.properties.get(SECONDARY_LABELS_KEY) {
-                p.insert(SECONDARY_LABELS_KEY, v.clone());
+                p.insert(SECONDARY_LABELS_KEY, v.into_owned());
             }
             p
         };
@@ -10432,7 +10450,10 @@ impl<'a> Executor<'a> {
             .any(|e| {
                 e.kind == "EVIDENCES"
                     && e.from_id == citing.id
-                    && e.properties.get("fact_id").and_then(|v| v.as_str())
+                    && e.properties
+                        .get("fact_id")
+                        .as_deref()
+                        .and_then(|v| v.as_str())
                         == Some(fact_id.as_str())
             });
         if known {
@@ -11127,8 +11148,7 @@ impl<'a> Executor<'a> {
                 .edges_of(fact.from_id, ModelDirection::Incoming)?
             {
                 if cite.kind != "EVIDENCES"
-                    || cite.properties.get("fact_id").and_then(|v| v.as_str())
-                        != Some(fact_id.as_str())
+                    || cite.properties.get_str("fact_id") != Some(fact_id.as_str())
                     || found.iter().any(|(c, _, _, f)| {
                         c.id == cite.from_id && f.as_ref().map(|f| f.id) == Some(fact.id)
                     })
@@ -17217,7 +17237,9 @@ fn semantic_status_row(status: &crate::report::SemanticTargetStatus) -> Vec<Valu
 /// A stored node's labels: its kind, then its secondary labels.
 pub(crate) fn node_labels_from_storage(node: &Node) -> Vec<String> {
     let mut labels = vec![node.kind.clone()];
-    if let Some(serde_json::Value::Array(arr)) = node.properties.get(SECONDARY_LABELS_KEY) {
+    if let Some(serde_json::Value::Array(arr)) =
+        node.properties.get(SECONDARY_LABELS_KEY).as_deref()
+    {
         for item in arr {
             if let serde_json::Value::String(s) = item {
                 if !labels.iter().any(|l| l == s) {
@@ -20513,10 +20535,7 @@ mod tests {
         assert_eq!(res.stats.relationships_deleted, 1);
         let people = db.list_nodes_by_kind("Person", 10, 0);
         assert_eq!(people.len(), 1);
-        assert_eq!(
-            people[0].properties.get("name").and_then(|v| v.as_str()),
-            Some("B")
-        );
+        assert_eq!(people[0].properties.get_str("name"), Some("B"));
     }
 
     #[test]

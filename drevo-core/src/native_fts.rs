@@ -322,8 +322,8 @@ impl NativeFtsIndex {
     /// value.
     fn node_trigrams(node: &Node) -> Vec<String> {
         let mut fields: Vec<&str> = vec![node.title.as_str(), node.body.as_str()];
-        for value in node.properties.values() {
-            if let Some(s) = value.as_str() {
+        for (_, value) in node.properties.iter_ref() {
+            if let Some(s) = value.as_json().and_then(serde_json::Value::as_str) {
                 fields.push(s);
             }
         }
@@ -544,7 +544,7 @@ fn collect_edge_property_text(properties: &Properties) -> Vec<String> {
     // Keys come in sorted order.
     let mut out = Vec::new();
     for key in properties.keys() {
-        match properties.get(key) {
+        match properties.get(key).as_deref() {
             Some(serde_json::Value::String(s)) => out.push(s.clone()),
             Some(serde_json::Value::Array(items)) => {
                 for item in items {

@@ -295,10 +295,12 @@ fn deleting_everything_gives_the_memory_back_on_every_round() {
         shown(&rewritten)
     );
     // What stays after deleting everything is the empty database itself,
-    // a small part of what the data took.
+    // a small part of what the data took (3.1 MB of 20.7 MB written; the
+    // lists are packed, so the data takes less than it did and the empty
+    // database is a larger share of it).
     for (round, bytes) in left.iter().enumerate() {
         assert!(
-            *bytes < written / 10,
+            *bytes < written / 5,
             "round {}: {:.1} MB left after deleting everything, written was {:.1} MB",
             round + 1,
             mb(*bytes),

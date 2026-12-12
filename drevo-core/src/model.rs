@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub use crate::properties::Properties;
+pub use crate::properties::{Numbers, Properties, ValueRef};
 
 /// A node in the graph.
 ///

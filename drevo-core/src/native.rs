@@ -1152,7 +1152,7 @@ fn has_label(node: &Node, label: &str) -> bool {
 /// or `None` when it has none: the property-map entry (unless `null`), else
 /// a non-empty `title` / `body` field. JSON text keeps the type (`1` vs `"1"`).
 fn unique_key(node: &Node, property: &str) -> Option<String> {
-    match node.properties.get(property) {
+    match node.properties.get(property).as_deref() {
         Some(serde_json::Value::Null) => None,
         Some(value) => Some(value.to_string()),
         None => {

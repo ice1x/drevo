@@ -69,7 +69,7 @@ use std::fmt;
 use serde_json::Value as JsonValue;
 
 use crate::labels::secondary_labels;
-use crate::model::Node;
+use crate::model::{Node, ValueRef};
 use crate::native::{NativeGraph, WalOp};
 use crate::native_path_index::PathError;
 
@@ -459,8 +459,9 @@ fn resolve<'n>(node: &'n Node, path: &[String]) -> Resolved<'n> {
     let Some((first, rest)) = path.split_first() else {
         return Resolved::Absent;
     };
-    let mut value = match props.get(first) {
-        Some(v) => v,
+    let mut value = match props.get_ref(first) {
+        Some(ValueRef::Json(v)) => v,
+        Some(ValueRef::Numbers(_)) => return Resolved::Blocking,
         None if rest.is_empty() && first == "title" => return text_field(&node.title),
         None if rest.is_empty() && first == "body" => return text_field(&node.body),
         None => return Resolved::Absent,

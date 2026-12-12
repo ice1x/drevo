@@ -426,7 +426,7 @@ where
     fn cost_of(&self, edge: &Edge) -> Result<Option<f64>> {
         let cost = match &self.options.cost {
             EdgeCost::Weight => f64::from(edge.weight),
-            EdgeCost::Property(name) => match edge.properties.get(name) {
+            EdgeCost::Property(name) => match edge.properties.get(name).as_deref() {
                 None | Some(serde_json::Value::Null) => return Ok(None),
                 Some(serde_json::Value::Number(n)) => n.as_f64().unwrap_or(f64::NAN),
                 Some(other) => {
@@ -1036,7 +1036,11 @@ mod tests {
                     Direction::Both if e.to_id == u => e.from_id,
                     _ => continue,
                 };
-                let c = e.properties["cost"].as_f64().unwrap_or(f64::INFINITY);
+                let c = e
+                    .properties
+                    .get("cost")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(f64::INFINITY);
                 let entry = dist.entry(v).or_insert(f64::INFINITY);
                 if du + c < *entry {
                     *entry = du + c;
@@ -1061,7 +1065,7 @@ mod tests {
                 }
             };
             assert!(joins, "relationship {eid} does not join {a} and {b}");
-            total += e.properties["cost"].as_f64().unwrap();
+            total += e.properties.get("cost").and_then(|v| v.as_f64()).unwrap();
         }
         assert!((total - path.cost).abs() < 1e-9, "{total} vs {}", path.cost);
     }

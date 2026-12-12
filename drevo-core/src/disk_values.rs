@@ -87,8 +87,6 @@ mod on_disk {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use serde_json::Value;
-
     use super::ValueCacheStats;
     use crate::model::{Edge, Node};
     use crate::native::WalOp;
@@ -291,26 +289,7 @@ mod on_disk {
     }
 
     fn properties_bytes(p: &crate::model::Properties) -> usize {
-        p.iter()
-            .map(|(k, v)| k.len() + value_bytes(v) + 16)
-            .sum::<usize>()
-            + 32
-    }
-
-    fn value_bytes(v: &Value) -> usize {
-        std::mem::size_of::<Value>()
-            + match v {
-                Value::String(s) => s.capacity(),
-                Value::Array(a) => {
-                    a.iter().map(value_bytes).sum::<usize>()
-                        + (a.capacity() - a.len()) * std::mem::size_of::<Value>()
-                }
-                Value::Object(m) => m
-                    .iter()
-                    .map(|(k, v)| k.capacity() + value_bytes(v) + 32)
-                    .sum(),
-                _ => 0,
-            }
+        p.heap_bytes()
     }
 
     /// A record in the graph: whole in memory, or its location on disk.

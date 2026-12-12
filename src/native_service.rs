@@ -296,8 +296,8 @@ pub(crate) fn node_text<'a>(
     fields: NodeTextFields<'a>,
     text_property: &str,
 ) -> Option<&'a str> {
-    let text = match properties.get(text_property) {
-        Some(value) => value.as_str(),
+    let text = match properties.get_ref(text_property) {
+        Some(value) => value.as_json().and_then(serde_json::Value::as_str),
         None => match text_property {
             "title" if !fields.title.starts_with(SYNTHETIC_TITLE_PREFIX) => Some(fields.title),
             "body" => Some(fields.body),
@@ -3454,7 +3454,7 @@ impl NativeService {
         for node in self.graph.snapshot().all_nodes() {
             let matches_label = node.kind == label
                 || matches!(
-                    node.properties.get("_labels"),
+                    node.properties.get("_labels").as_deref(),
                     Some(serde_json::Value::Array(arr))
                         if arr.iter().any(|v| v.as_str() == Some(label))
                 );
@@ -3486,8 +3486,7 @@ impl NativeService {
             }
             let has_text = edge
                 .properties
-                .get(text_property)
-                .and_then(serde_json::Value::as_str)
+                .get_str(text_property)
                 .is_some_and(|s| !s.is_empty());
             let has_embedding = edge.properties.contains_key(embedding_property);
             if has_text && !has_embedding {
@@ -3591,7 +3590,7 @@ impl NativeService {
             return;
         }
         let mut labels = vec![kind.to_string()];
-        if let Some(serde_json::Value::Array(arr)) = properties.get("_labels") {
+        if let Some(serde_json::Value::Array(arr)) = properties.get("_labels").as_deref() {
             for item in arr {
                 if let serde_json::Value::String(s) = item {
                     if !labels.iter().any(|l| l == s) {
@@ -3671,19 +3670,14 @@ impl NativeService {
                 .collect()
         };
         for (rel, text_prop, emb_prop) in targets {
-            let Some(text) = properties
-                .get(&text_prop)
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
-            else {
+            let Some(text) = properties.get_str(&text_prop).map(str::to_string) else {
                 continue;
             };
             if text.is_empty() {
                 continue;
             }
             if let Some(old) = old {
-                let unchanged =
-                    old.get(&text_prop).and_then(serde_json::Value::as_str) == Some(text.as_str());
+                let unchanged = old.get_str(&text_prop) == Some(text.as_str());
                 if unchanged && properties.contains_key(&emb_prop) {
                     continue;
                 }
@@ -3740,7 +3734,7 @@ impl NativeService {
             // Match the primary kind plus any secondary `_labels` (same as KV).
             let matches_label = node.kind == label
                 || matches!(
-                    node.properties.get("_labels"),
+                    node.properties.get("_labels").as_deref(),
                     Some(serde_json::Value::Array(arr))
                         if arr.iter().any(|v| v.as_str() == Some(label))
                 );
@@ -3805,8 +3799,7 @@ impl NativeService {
             report.scanned += 1;
             let text = edge
                 .properties
-                .get(text_property)
-                .and_then(serde_json::Value::as_str)
+                .get_str(text_property)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
             let already_embedded = edge.properties.contains_key(embedding_property);

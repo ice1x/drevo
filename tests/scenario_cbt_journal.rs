@@ -576,11 +576,11 @@ macro_rules! cbt_tests {
 
                 let anxiety = db.get_node(entry.anxiety).unwrap();
                 let intensity = anxiety.properties.get("intensity").unwrap();
-                assert_eq!(intensity, &serde_json::json!(8));
+                assert_eq!(*intensity, serde_json::json!(8));
 
                 let calm = db.get_node(entry.calm).unwrap();
                 let calm_intensity = calm.properties.get("intensity").unwrap();
-                assert_eq!(calm_intensity, &serde_json::json!(5));
+                assert_eq!(*calm_intensity, serde_json::json!(5));
             }
 
             // -----------------------------------------------------------------
@@ -694,11 +694,11 @@ macro_rules! cbt_tests {
 
                 let updated = db.get_node(entry.anxiety).unwrap();
                 assert_eq!(
-                    updated.properties.get("intensity").unwrap(),
+                    updated.properties.get("intensity").as_deref().unwrap(),
                     &serde_json::json!(3)
                 );
                 assert_eq!(
-                    updated.properties.get("post_reframe").unwrap(),
+                    updated.properties.get("post_reframe").as_deref().unwrap(),
                     &serde_json::json!(true)
                 );
             }
