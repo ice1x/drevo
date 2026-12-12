@@ -2542,6 +2542,37 @@ async fn cypher_create_database_registers_it() {
     assert_eq!(status, StatusCode::OK);
 }
 
+/// `OPTIONS {storage: …}` (#927): a storage the server cannot give is a 400,
+/// and so is an unknown option; neither creates the database.
+#[tokio::test]
+async fn cypher_create_database_checks_its_options() {
+    let app = make_app();
+    for (query, want) in [
+        (
+            "CREATE DATABASE opts OPTIONS {storage: 'tape'}",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "CREATE DATABASE opts OPTIONS {color: 'red'}",
+            StatusCode::BAD_REQUEST,
+        ),
+        // This server has no data directory: nothing to keep values in.
+        (
+            "CREATE DATABASE opts OPTIONS {storage: 'disk'}",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "CREATE DATABASE opts OPTIONS {storage: 'memory'}",
+            StatusCode::OK,
+        ),
+    ] {
+        let (status, body) = send(&app, "POST", "/cypher", Some(json!({ "query": query }))).await;
+        assert_eq!(status, want, "{query}: {body}");
+    }
+    let (_, dbs) = send(&app, "GET", "/databases", None).await;
+    assert_eq!(dbs["databases"], json!(["drevo", "opts"]));
+}
+
 // User management commands on a server started without user management.
 #[tokio::test]
 async fn user_commands_without_user_management_answer_503() {

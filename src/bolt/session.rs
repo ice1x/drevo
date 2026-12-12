@@ -1866,7 +1866,9 @@ impl<'a> Session<'a> {
                     }
                     Err(CatalogError::Registry(e)) => {
                         let code = match &e {
-                            RegistryError::InvalidName(_) => codes::ARGUMENT_ERROR,
+                            RegistryError::InvalidName(_) | RegistryError::InvalidOption(_) => {
+                                codes::ARGUMENT_ERROR
+                            }
                             RegistryError::AlreadyExists(_) => codes::DATABASE_EXISTS,
                             RegistryError::NotFound(_) => codes::DATABASE_NOT_FOUND,
                             RegistryError::ReadOnly => codes::FORBIDDEN_ON_READ_ONLY_DATABASE,

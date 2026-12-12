@@ -187,6 +187,23 @@ fn create_database_refuses_a_name_that_is_not_one() {
 }
 
 #[test]
+fn create_database_refuses_an_option_it_does_not_know() {
+    let registry = registry(&[]);
+    let mut s = session(&registry);
+    assert_eq!(
+        code(&mut s, "CREATE DATABASE opts OPTIONS {storage: 'tape'}"),
+        ARGUMENT
+    );
+    assert_eq!(
+        code(&mut s, "CREATE DATABASE opts OPTIONS {color: 'red'}"),
+        ARGUMENT
+    );
+    assert_eq!(databases(&mut s).len(), 1);
+    ok(&mut s, "CREATE DATABASE opts OPTIONS {storage: 'memory'}");
+    assert_eq!(databases(&mut s).len(), 2);
+}
+
+#[test]
 fn use_sends_a_statement_to_the_named_database() {
     let registry = registry(&["languages", "other"]);
     let mut s = session(&registry);

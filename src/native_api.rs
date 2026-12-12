@@ -588,7 +588,9 @@ async fn export_overview(Db(db): Db) -> Result<Response, ApiError> {
 impl From<RegistryError> for ApiError {
     fn from(err: RegistryError) -> Self {
         match err {
-            RegistryError::InvalidName(_) => ApiError::BadRequest(err.to_string()),
+            RegistryError::InvalidName(_) | RegistryError::InvalidOption(_) => {
+                ApiError::BadRequest(err.to_string())
+            }
             RegistryError::AlreadyExists(_) | RegistryError::ProtectedDefault(_) => {
                 ApiError::Conflict(err.to_string())
             }

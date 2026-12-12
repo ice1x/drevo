@@ -220,6 +220,11 @@ pub struct Config {
     /// Where databases keep the values of their records, from
     /// `DREVO_STORAGE` and `DREVO_VALUE_CACHE_MB` (default: in memory).
     pub storage: StorageConfig,
+    /// The size in megabytes of the one cache databases on disk read their
+    /// values through, from `DREVO_VALUE_CACHE_MB` (default 64): every
+    /// database with `DREVO_STORAGE=disk`, and those created with `OPTIONS
+    /// {storage: 'disk'}` on a server in memory.
+    pub value_cache_mb: u64,
     /// Port of the gRPC API from `DREVO_GRPC_PORT` (issue #583); `None`
     /// (unset) serves no gRPC. Needs a build with the `grpc` feature.
     pub grpc_port: Option<u16>,
@@ -774,18 +779,19 @@ impl Config {
             Some(raw) => raw.parse()?,
         };
 
+        let value_cache_mb = match getter("DREVO_VALUE_CACHE_MB") {
+            None => StorageConfig::DEFAULT_CACHE_MB,
+            Some(raw) => match raw.trim().parse::<u64>() {
+                Ok(mb) if mb > 0 => mb,
+                _ => return Err(ConfigError::InvalidValueCache { value: raw }),
+            },
+        };
         let storage = match getter("DREVO_STORAGE") {
             None => StorageConfig::Memory,
             Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
                 "memory" => StorageConfig::Memory,
                 "disk" => StorageConfig::Disk {
-                    cache_mb: match getter("DREVO_VALUE_CACHE_MB") {
-                        None => StorageConfig::DEFAULT_CACHE_MB,
-                        Some(raw) => match raw.trim().parse::<u64>() {
-                            Ok(mb) if mb > 0 => mb,
-                            _ => return Err(ConfigError::InvalidValueCache { value: raw }),
-                        },
-                    },
+                    cache_mb: value_cache_mb,
                 },
                 _ => return Err(ConfigError::InvalidStorage { value: raw }),
             },
@@ -950,6 +956,7 @@ impl Config {
             http_formats,
             wal_format,
             storage,
+            value_cache_mb,
             grpc_port,
             flight_port,
             bolt_port,
@@ -1654,7 +1661,14 @@ async fn serve(
     // Every store opened from here on keeps its values where configured;
     // on disk, all of them share one cache.
     match cfg.storage {
-        StorageConfig::Memory => tracing::info!(storage = "memory", "record values"),
+        StorageConfig::Memory => {
+            tracing::info!(storage = "memory", "record values");
+            // The cache of the databases created with `OPTIONS {storage:
+            // 'disk'}`, made when the first of them opens.
+            let bytes =
+                usize::try_from(cfg.value_cache_mb.saturating_mul(1 << 20)).unwrap_or(usize::MAX);
+            crate::native_service::NativeService::set_disk_cache_bytes(bytes);
+        }
         StorageConfig::Disk { cache_mb } => {
             tracing::info!(storage = "disk", value_cache_mb = cache_mb, "record values");
             let bytes = usize::try_from(cache_mb.saturating_mul(1 << 20)).unwrap_or(usize::MAX);
