@@ -166,6 +166,25 @@ pub trait GraphEngine {
     /// Propagates any [`crate::error::CoreError`] from the underlying store.
     fn all_nodes(&self) -> Result<Vec<Arc<Node>>>;
 
+    /// Call `f` with every node, id-ascending, until it returns `false` -
+    /// the same nodes as [`all_nodes`](Self::all_nodes), handed over one at
+    /// a time, so a scan that keeps few of them never holds them all.
+    ///
+    /// The default walks an [`all_nodes`](Self::all_nodes) scan; an engine
+    /// that keeps its values on disk overrides it to read each node when its
+    /// turn comes.
+    ///
+    /// # Errors
+    /// Propagates any [`crate::error::CoreError`] from the underlying store.
+    fn scan_nodes(&self, f: &mut dyn FnMut(Arc<Node>) -> bool) -> Result<()> {
+        for node in self.all_nodes()? {
+            if !f(node) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// The number of nodes in the store - the `MATCH (n) RETURN count(*)`
     /// pushdown target: a bare count needs no record materialisation at all.
     ///
@@ -207,6 +226,20 @@ pub trait GraphEngine {
     /// # Errors
     /// Propagates any [`crate::error::CoreError`] from the underlying store.
     fn nodes_by_kind(&self, kind: &str, limit: usize, offset: usize) -> Result<Vec<Arc<Node>>>;
+
+    /// The ids of the nodes of a given `kind`, in
+    /// [`nodes_by_kind`](Self::nodes_by_kind) order, without reading the
+    /// nodes themselves where the engine can.
+    ///
+    /// # Errors
+    /// Propagates any [`crate::error::CoreError`] from the underlying store.
+    fn node_ids_by_kind(&self, kind: &str) -> Result<Vec<u64>> {
+        Ok(self
+            .nodes_by_kind(kind, usize::MAX, 0)?
+            .iter()
+            .map(|n| n.id)
+            .collect())
+    }
 
     /// Export the entire graph as a `drevo-json-v1` [`Dump`] - every node and
     /// edge plus the id-allocation counters - the interchange format used for

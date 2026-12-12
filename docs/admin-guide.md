@@ -812,9 +812,12 @@ Opening a database on disk builds its indexes one record at a time, so it
 does not read every value into memory at once: on the timetable above the
 process peaks at 84 MB while opening (354 MB with `memory`). A statement
 that scans every record of a label, such as `MATCH (n) WHERE n.title
-CONTAINS 'x' RETURN n`, still holds the records it reads until it answers;
-an index (full-text, text or property) answers the same question without
-reading them all.
+CONTAINS 'x' RETURN n`, reads them one at a time and holds only the rows
+its `WHERE` keeps. An aggregate right after the `MATCH`, such as
+`RETURN n.kind, count(n)`, folds each row into its group as it comes and
+holds none of them; an `ORDER BY` over the rows, or an aggregate inside
+an expression (`count(n) + 1`), still holds them until it answers. An index (full-text, text
+or property) answers the same question without reading every record.
 
 Queries answer the same in both modes. A value not in the cache costs one
 read of its record from the log, so a query that reads values of many

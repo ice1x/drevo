@@ -6121,6 +6121,24 @@ impl GraphEngine for NativeGraph {
         Ok(read(&self.inner).all_nodes_arc())
     }
 
+    fn scan_nodes(&self, f: &mut dyn FnMut(Arc<Node>) -> bool) -> Result<()> {
+        let inner = Arc::clone(&read(&self.inner));
+        for node in inner.node_arcs() {
+            if !f(node) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn node_ids_by_kind(&self, kind: &str) -> Result<Vec<u64>> {
+        Ok(read(&self.inner)
+            .kind_index
+            .get(kind)
+            .map(|ids| ids.iter().copied().collect())
+            .unwrap_or_default())
+    }
+
     fn count_nodes(&self) -> Result<u64> {
         Ok(read(&self.inner).nodes.len() as u64)
     }
