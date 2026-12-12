@@ -447,6 +447,22 @@ impl Inner {
         }
     }
 
+    /// Read node `id` back into memory if it is on disk, through `memo`
+    /// and not the cache: replaying a rewrite or a delete needs the record
+    /// it replaces, and a log record many records share is then decoded
+    /// once for all of them instead of once per record.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn bring_back_node(&mut self, id: u64, memo: &mut ReadMemo) {
+        let Some(rec @ Rec::Disk(..)) = self.nodes.get(&id) else {
+            return;
+        };
+        // Unreadable: the record stays where it is, and the replay reads it
+        // through the cache as before.
+        if let Some(node) = self.load_uncached(rec, memo) {
+            self.nodes.insert(id, Rec::Mem(Arc::new(node)));
+        }
+    }
+
     /// The nodes and the edges kept on disk.
     #[cfg(not(target_arch = "wasm32"))]
     fn on_disk(&self) -> (usize, usize) {
@@ -4808,6 +4824,7 @@ impl NativeGraph {
             let mut log_file: Option<Arc<LogFile>> = None;
             let batched = &mut batched;
             let spilled = &mut spilled;
+            let mut memo = ReadMemo::default();
             crate::wal_format::replay(
                 std::fs::File::open(path)?,
                 crate::wal_format::REPLAY_CHUNK,
@@ -4819,6 +4836,9 @@ impl NativeGraph {
                         WalOp::UpsertEdge(e) => Some(StampTarget::Edge(e.id)),
                         _ => None,
                     };
+                    if let WalOp::UpsertNode(Node { id, .. }) | WalOp::DeleteNode(id) = &op {
+                        inner.bring_back_node(*id, &mut memo);
+                    }
                     inner.apply_wal_op(op);
                     let (Some(target), Some(disk)) = (target, &inner.disk) else {
                         return;
