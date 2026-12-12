@@ -8,6 +8,27 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Added
 
+- **The value cache of databases on disk is sized to the data** (issue
+  #942). Without `DREVO_VALUE_CACHE_MB`, each database that opens on disk
+  counts how much its values take when read back, and the one cache holds
+  a quarter of that total over every database open on disk, never less
+  than 64 MB; a database that closes takes its share out again. Before,
+  the cache was 64 MB whatever the size of the data. A quarter keeps disk
+  storage what it is for, less memory: a cache that held every value would
+  take what memory storage takes, so a workload that reads most of its
+  values over and over is still slower on disk than in memory. With
+  `DREVO_VALUE_CACHE_MB` set, the budget is that size, as before.
+  - drevo: `Config::value_cache_mb` and `StorageConfig::Disk::cache_mb`
+    are `Option<u64>` (`None` = sized to the data);
+    `StorageConfig::DEFAULT_CACHE_MB` is replaced by `CACHE_FLOOR_MB` (64)
+    and `CACHE_DATA_PERCENT` (25); `StorageConfig::value_cache`,
+    `native_service::value_cache_sized_to_data` and
+    `NativeService::set_disk_cache` are new;
+    `NativeService::set_disk_cache_bytes` is removed.
+  - drevo-core 0.3.1: `ValueCache::sized_to_data(floor_bytes, percent)`
+    and `NativeGraph::disk_value_bytes` are new; `ValueCacheStats::capacity`
+    is the budget at the moment of the call.
+
 - **A database keeps its record values where it was created to** (issue
   #927). `CREATE DATABASE roads OPTIONS {storage: 'memory'}` keeps a
   database whole in memory on a server with `DREVO_STORAGE=disk`, and

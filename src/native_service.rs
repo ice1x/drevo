@@ -623,13 +623,28 @@ static DEFAULT_WAL_FORMAT: std::sync::atomic::AtomicU8 = std::sync::atomic::Atom
 static DEFAULT_STORAGE: RwLock<drevo_core::native::Storage> =
     RwLock::new(drevo_core::native::Storage::Memory);
 
+/// The least a value cache sized to the data holds, in megabytes.
+pub const CACHE_FLOOR_MB: u64 = 64;
+/// The share of the values of the databases open on disk a value cache
+/// sized to the data holds, in percent. Disk storage is there to keep memory
+/// down: a cache that held every value would take what memory storage takes.
+pub const CACHE_DATA_PERCENT: u8 = 25;
+
+/// A value cache of [`CACHE_DATA_PERCENT`] of the values of the databases
+/// open on disk with it, counted as each opens, never below
+/// [`CACHE_FLOOR_MB`].
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use]
+pub fn value_cache_sized_to_data() -> drevo_core::native::ValueCache {
+    let floor = usize::try_from(CACHE_FLOOR_MB << 20).unwrap_or(usize::MAX);
+    drevo_core::native::ValueCache::sized_to_data(floor, CACHE_DATA_PERCENT)
+}
+
 /// The cache of the databases created on disk while [`DEFAULT_STORAGE`] is
-/// memory, made on first use, and its size in bytes (`DREVO_VALUE_CACHE_MB`).
+/// memory (`DREVO_VALUE_CACHE_MB`); sized to the data unless set, made on
+/// first use.
 #[cfg(not(target_arch = "wasm32"))]
 static DISK_CACHE: RwLock<Option<drevo_core::native::ValueCache>> = RwLock::new(None);
-#[cfg(not(target_arch = "wasm32"))]
-static DISK_CACHE_BYTES: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(64 << 20);
 
 impl NativeService {
     /// Keep the values of records in every store opened from now on as
@@ -642,31 +657,25 @@ impl NativeService {
     }
 
     /// The storage of a database kept on disk whatever the default: the
-    /// default's cache when the default is on disk, otherwise one cache of
-    /// [`Self::set_disk_cache_bytes`] bytes shared by every such database.
+    /// default's cache when the default is on disk, otherwise the one cache
+    /// of [`Self::set_disk_cache`] shared by every such database.
     #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn disk_storage() -> drevo_core::native::Storage {
-        use drevo_core::native::{Storage, ValueCache};
+        use drevo_core::native::Storage;
         if let Storage::Disk(cache) = Self::default_storage() {
             return Storage::Disk(cache);
         }
         let mut cache = DISK_CACHE.write().unwrap_or_else(|e| e.into_inner());
-        Storage::Disk(
-            cache
-                .get_or_insert_with(|| {
-                    ValueCache::new(DISK_CACHE_BYTES.load(std::sync::atomic::Ordering::Relaxed))
-                })
-                .clone(),
-        )
+        Storage::Disk(cache.get_or_insert_with(value_cache_sized_to_data).clone())
     }
 
-    /// The size of the cache [`Self::disk_storage`] makes when the default
-    /// storage is memory (64 MB unless set); a cache already made keeps its
-    /// size.
+    /// The cache [`Self::disk_storage`] hands out when the default storage
+    /// is memory (one sized to the data unless set). Databases already open
+    /// keep the cache they opened with.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn set_disk_cache_bytes(bytes: usize) {
-        DISK_CACHE_BYTES.store(bytes, std::sync::atomic::Ordering::Relaxed);
+    pub fn set_disk_cache(cache: drevo_core::native::ValueCache) {
+        *DISK_CACHE.write().unwrap_or_else(|e| e.into_inner()) = Some(cache);
     }
 
     /// Where stores opened from now on keep the values of their records
