@@ -554,6 +554,14 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Fixed
 
+- **A value read from the disk cache no longer costs a reshuffle** (issue
+  #942, part 1). With `DREVO_STORAGE=disk`, every read of a cached record
+  moved it to the front of a sorted recency list, which allocated and took
+  half the time of a weighted route. The cache now marks the record as used
+  and evicts by going round its records (CLOCK), so a read allocates
+  nothing. 30 routes on a 40,000-junction grid with the roads cached:
+  0.77 s before, 0.49 s now, 0.30 s in memory.
+
 - **Deleted records no longer leave tombstones behind for ever** (issue
   #941). Each node or relationship deleted through the REST API left a
   tombstone in memory and in `tombstones.json`, rewritten in full on every
