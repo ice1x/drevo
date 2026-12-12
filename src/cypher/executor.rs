@@ -8461,13 +8461,41 @@ impl<'a> Executor<'a> {
             from,
             options,
             &|id| engine.get_node(id).map_err(DrevoError::from),
-            &|| engine.all_nodes().map_err(DrevoError::from),
+            &|f| self.scan_label(label, f),
         )
         .map_err(refuse)?;
         Ok(found
             .into_iter()
             .map(|(node, meters)| vec![Value::Node(node_to_value(&node)), Value::Float(meters)])
             .collect())
+    }
+
+    /// Hand `f` the nodes that may carry `label`, one at a time, until it
+    /// returns `false`: those of the label when the label index can be
+    /// trusted, otherwise every node.
+    fn scan_label(
+        &self,
+        label: &str,
+        f: &mut dyn FnMut(Arc<Node>) -> bool,
+    ) -> Result<(), DrevoError> {
+        let engine = self.engine();
+        match self.native_labels.filter(|_| !self.statement_has_written()) {
+            Some(label_idx) => {
+                let mut ids = engine.node_ids_by_kind(label)?;
+                ids.extend(label_idx.node_ids(label));
+                ids.sort_unstable();
+                ids.dedup();
+                for id in self.with_tx_written_ids(ids) {
+                    if let Some(node) = engine.get_node(id)? {
+                        if !f(node) {
+                            break;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            None => engine.scan_nodes(f).map_err(DrevoError::from),
+        }
     }
 
     /// Run a procedure once per input row: `rows_for` gives the procedure's

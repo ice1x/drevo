@@ -6404,6 +6404,45 @@ impl GraphSnapshot {
         self.inner.all_nodes()
     }
 
+    /// Hand `f` each node in this snapshot, id-ascending, until it returns
+    /// `false`. A node kept on disk is read when its turn comes, so the
+    /// nodes are not all in memory at once.
+    ///
+    /// ```
+    /// use drevo_core::engine::GraphEngine;
+    /// use drevo_core::model::NewNode;
+    /// use drevo_core::native::NativeGraph;
+    ///
+    /// let g = NativeGraph::new();
+    /// for title in ["a", "b", "c"] {
+    ///     g.create_node(NewNode { kind: "note".into(), title: title.into(),
+    ///         body: String::new(), body_html: String::new(),
+    ///         properties: Default::default() }).unwrap();
+    /// }
+    /// let mut titles = Vec::new();
+    /// g.snapshot().for_each_node(|n| {
+    ///     titles.push(n.title.clone());
+    ///     titles.len() < 2
+    /// });
+    /// assert_eq!(titles, ["a", "b"]);
+    /// ```
+    pub fn for_each_node(&self, mut f: impl FnMut(Arc<Node>) -> bool) {
+        for node in self.inner.node_arcs() {
+            if !f(node) {
+                break;
+            }
+        }
+    }
+
+    /// The ids of the nodes of `kind` in this snapshot, ascending.
+    pub fn node_ids_by_kind(&self, kind: &str) -> Vec<u64> {
+        self.inner
+            .kind_index
+            .get(kind)
+            .map(|ids| ids.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
     /// Every edge in this snapshot.
     pub fn all_edges(&self) -> Vec<Edge> {
         self.inner.all_edges()

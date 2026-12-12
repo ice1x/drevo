@@ -4048,12 +4048,25 @@ impl NativeService {
                 from,
                 options,
                 &|id| Ok(snap.get_node_arc(id)),
-                &|| {
-                    Ok(snap
-                        .all_nodes()
-                        .into_iter()
-                        .map(std::sync::Arc::new)
-                        .collect())
+                &|f| {
+                    // The nodes of the label when the label index is fresh,
+                    // one at a time; otherwise every node.
+                    if fresh {
+                        let mut ids = snap.node_ids_by_kind(label);
+                        ids.extend(idx.labels.node_ids(label));
+                        ids.sort_unstable();
+                        ids.dedup();
+                        for id in ids {
+                            if let Some(node) = snap.get_node_arc(id) {
+                                if !f(node) {
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        snap.for_each_node(f);
+                    }
+                    Ok(())
                 },
             )?;
             Ok(found

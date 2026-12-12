@@ -564,6 +564,15 @@ history and the in-repo issue tracker; format loosely follows
   the index goes from 95 MB to about 36 MB. Lookups and range scans answer
   the same.
 
+- **`drevo.spatial.nearest` without a point index reads only its label,
+  one node at a time** (issue #942). It took a copy of every node in the
+  database, of any label, and sorted every match before keeping `k`. With
+  `DREVO_STORAGE=disk` that read back every value of the database on each
+  call. It now visits the nodes of the label as they come and keeps the
+  nearest `k`; with values on disk a call over 2,000 stops next to 1,500
+  long journal entries holds 0.02 MB instead of 2.6 MB. The answers are the
+  same. `GraphSnapshot` gains `for_each_node` and `node_ids_by_kind`.
+
 - **A `RETURN` after a `MATCH` holds what it returns, not the rows**
   (issue #944). `MATCH (e:Entry) RETURN e.title ORDER BY e.title` kept
   every matched row, each with the whole record, until it sorted them; now

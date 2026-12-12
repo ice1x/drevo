@@ -107,17 +107,25 @@ fn passes(node: &Node, options: &NearestOptions) -> bool {
     })
 }
 
+/// Hands each node it visits to its callback, until the callback returns
+/// `false`.
+pub(crate) type NodeScan<'a> =
+    dyn Fn(&mut dyn FnMut(Arc<Node>) -> bool) -> Result<(), DrevoError> + 'a;
+
 /// The nodes with `label` nearest to `from`, nearest first, ties by id, as
 /// `(node, metres)`. With `index` (a point index fresh for the nodes `node`
 /// and `scan` read), a covering spec answers; otherwise every node `scan`
-/// returns is checked. The caller has [`validate`]d `from` and `options`.
+/// hands over is checked as it comes, and only the nearest `k` so far are
+/// kept. `scan` gives at least the nodes with `label`, and stops when its
+/// callback returns `false`. The caller has [`validate`]d `from` and
+/// `options`.
 pub(crate) fn nearest(
     index: Option<&NativePointIndex>,
     label: &str,
     from: (f64, f64),
     options: &NearestOptions,
     node: &dyn Fn(u64) -> Result<Option<Arc<Node>>, DrevoError>,
-    scan: &dyn Fn() -> Result<Vec<Arc<Node>>, DrevoError>,
+    scan: &NodeScan<'_>,
 ) -> Result<Vec<(Arc<Node>, f64)>, DrevoError> {
     if options.k == 0 {
         return Ok(Vec::new());
@@ -155,20 +163,29 @@ pub(crate) fn nearest(
                 .collect());
         }
     }
-    let mut hits = Vec::new();
-    for n in scan()? {
+    let order =
+        |a: &(Arc<Node>, f64), b: &(Arc<Node>, f64)| a.1.total_cmp(&b.1).then(a.0.id.cmp(&b.0.id));
+    // The nearest `k` so far: cut back to them whenever twice as many wait.
+    let keep = options.k.saturating_mul(2).max(16);
+    let mut hits: Vec<(Arc<Node>, f64)> = Vec::new();
+    scan(&mut |n| {
         if !node_labels_from_storage(&n).iter().any(|l| l == label) || !passes(&n, options) {
-            continue;
+            return true;
         }
         let Some(at) = position(&n, &options.lat, &options.lon) else {
-            continue;
+            return true;
         };
         let meters = haversine_m(from, at);
         if options.max_meters.is_none_or(|max| meters <= max) {
             hits.push((n, meters));
+            if hits.len() >= keep {
+                hits.sort_by(order);
+                hits.truncate(options.k);
+            }
         }
-    }
-    hits.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.id.cmp(&b.0.id)));
+        true
+    })?;
+    hits.sort_by(order);
     hits.truncate(options.k);
     Ok(hits)
 }

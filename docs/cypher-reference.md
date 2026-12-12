@@ -425,7 +425,7 @@ number in range, are never returned.
 A [point index](#point-indexes) on the label and the two properties answers
 the call from a grid instead of reading every node with the label; the answer
 is the same. On a database with no such index, the call reads every node with
-the label.
+the label, one at a time, and keeps only the nearest `k` it has seen.
 
 The nearest drivable junction to a point, and the route from there:
 
