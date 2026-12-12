@@ -522,3 +522,60 @@ fn the_documented_example_starts_at_opera() {
         ]]
     );
 }
+
+/// Without a point index the scan keeps only the nearest `k` as it goes; the
+/// answer is the same as sorting them all: nearest first, ties by id, nodes
+/// carrying the label only as a secondary label included, inside a
+/// transaction too.
+#[test]
+fn a_scan_that_keeps_only_k_answers_like_sorting_them_all() {
+    let svc = NativeService::in_memory();
+    run_ok(
+        &svc,
+        "UNWIND range(0, 199) AS i \
+         CREATE (:Junction {i: i, lat: 42.6977 + (i % 7) / 1000.0, lon: 23.3219})",
+    );
+    run_ok(
+        &svc,
+        "UNWIND range(200, 219) AS i CREATE (:Shop:Junction {i: i, lat: 42.6977, lon: 23.3219})",
+    );
+    run_ok(&svc, "CREATE (:Shop {i: 999, lat: 42.6977, lon: 23.3219})");
+    let all = run_ok(&svc, "MATCH (n:Junction) RETURN n.i, n.lat, n.lon, id(n)");
+    let mut sorted: Vec<(f64, i64, Value)> = all
+        .rows
+        .iter()
+        .map(|r| {
+            let (Value::Float(lat), Value::Float(lon), Value::Integer(id)) = (&r[1], &r[2], &r[3])
+            else {
+                panic!("{r:?}");
+            };
+            (haversine_m(CENTRE, (*lat, *lon)), *id, r[0].clone())
+        })
+        .collect();
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let want: Vec<Value> = sorted.into_iter().map(|(_, _, i)| i).collect();
+    assert_eq!(want.len(), 220);
+    for k in [1, 5, 9, 40, 250] {
+        let q = format!(
+            "CALL drevo.spatial.nearest('Junction', {{lat: 42.6977, lon: 23.3219}}, {{k: {k}}}) \
+             YIELD node RETURN node.i"
+        );
+        let got: Vec<Value> = run_ok(&svc, &q)
+            .rows
+            .into_iter()
+            .map(|mut r| r.remove(0))
+            .collect();
+        assert_eq!(got, want[..k.min(want.len())], "k = {k}");
+        let near = svc
+            .nearest(
+                "Junction",
+                CENTRE,
+                &NearestOptions {
+                    k,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(near.len(), k.min(want.len()), "k = {k}");
+    }
+}

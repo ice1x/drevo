@@ -466,6 +466,57 @@ fn a_scan_on_disk_holds_only_the_rows_it_keeps() {
     }
 }
 
+/// Without a point index, `drevo.spatial.nearest` checks the nodes of its
+/// label one at a time and keeps the nearest `k` (#942): it never holds the
+/// graph, nor the nodes of other labels.
+#[test]
+fn nearest_without_a_point_index_holds_only_what_it_keeps() {
+    let _one = serial();
+    for storage in [Storage::Memory, Storage::Disk(ValueCache::new(CACHE))] {
+        let d = tempfile::tempdir().unwrap();
+        {
+            let db = open(d.path(), Storage::Memory);
+            write_journal(&db);
+            run(
+                &db,
+                "UNWIND range(0, 1999) AS i \
+                 CREATE (:Stop {i: i, lat: 46.0 + i / 10000.0, lon: 7.0 + i / 7000.0, \
+                                name: 'Stop ' + toString(i) + ' ' + reduce(s = '', x IN range(1, 40) | s + 'Platz ')})",
+                vec![],
+            );
+            db.graph().compact_wal().unwrap();
+        }
+        let db = open(d.path(), storage);
+        let (all, _) = scan_peak(&db, "MATCH (n) WITH n RETURN count(n)");
+        let q = "CALL drevo.spatial.nearest('Stop', {lat: 46.05, lon: 7.07}, {k: 3}) \
+                 YIELD node RETURN node.i ORDER BY node.i";
+        let (held, rows) = scan_peak(&db, q);
+        eprintln!(
+            "{q}: {:.2} MB (every node kept {:.2} MB)",
+            mb(held),
+            mb(all)
+        );
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert!(
+            held * 4 < all,
+            "nearest holds {:.2} MB, keeping every node {:.2} MB",
+            mb(held),
+            mb(all)
+        );
+        let near = db
+            .nearest(
+                "Stop",
+                (46.05, 7.07),
+                &drevo::spatial::NearestOptions {
+                    k: 3,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(near.len(), 3);
+    }
+}
+
 /// A `RETURN` right after the `MATCH`, sorted or not, holds what it returns
 /// and its sort keys, not the records the rows were made of.
 #[test]
