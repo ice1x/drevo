@@ -213,8 +213,11 @@ fn import_graphml_foreign_folds_unknown_keys_into_properties() {
     assert_eq!(node.title, "Solo");
     // `color` is a string that is not valid JSON on its own → stored as a
     // JSON string; `score` parses as a JSON number.
-    assert_eq!(node.properties.get("color"), Some(&json!("blue")));
-    assert_eq!(node.properties.get("score"), Some(&json!(7.5)));
+    assert_eq!(
+        node.properties.get("color").as_deref(),
+        Some(&json!("blue"))
+    );
+    assert_eq!(node.properties.get("score").as_deref(), Some(&json!(7.5)));
 }
 
 #[test]
@@ -259,8 +262,14 @@ fn import_graphml_decodes_entities_and_unicode() {
     assert_eq!(node.kind, "заметка");
     assert_eq!(node.title, "a < b & c > d \" ' 知识 🌳");
     assert_eq!(node.body, "<tag> & more - Привет");
-    assert_eq!(node.properties.get("标签"), Some(&json!("中文 & <x>")));
-    assert_eq!(node.properties.get("emoji_🔑"), Some(&json!("🌈")));
+    assert_eq!(
+        node.properties.get("标签").as_deref(),
+        Some(&json!("中文 & <x>"))
+    );
+    assert_eq!(
+        node.properties.get("emoji_🔑").as_deref(),
+        Some(&json!("🌈"))
+    );
 }
 
 // ---------------------------------------------------------------

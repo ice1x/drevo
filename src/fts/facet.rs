@@ -153,7 +153,7 @@ pub(crate) fn node_property_text(node: &crate::model::Node, property: &str) -> O
     let text = match property {
         "title" => node.title.clone(),
         "body" => node.body.clone(),
-        other => match node.properties.get(other)? {
+        other => match &*node.properties.get(other)? {
             serde_json::Value::String(s) => s.clone(),
             serde_json::Value::Null => return None,
             value => value.to_string(),

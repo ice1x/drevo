@@ -519,6 +519,30 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Changed
 
+- **A list of numbers in a property takes 4 or 8 bytes a number, not 32**
+  (issues #927, #942; decision D1 of RFC #938). A property map keeps a
+  list whose elements are all whole numbers, or all numbers written as
+  floating point, packed: 4 bytes a number when every one fits 32 bits,
+  else 8, instead of a JSON value each. Every other value is kept as
+  before, and every value reads back exactly as written. On the timetable
+  of #927 the drevo-core graph in memory takes 86.5 MB instead of 192.1 MB
+  (346 MB instead of 769 MB at four times the size). On disk the cache
+  holds the same records in 62 MB instead of 178 MB, so ten timetable
+  searches with the default 64 MB cache take 2.5-3.0 s instead of
+  6.2-7.2 s, as fast as in memory.
+
+  **Breaking, drevo-core 0.3.0:** `Properties::get` returns
+  `Option<Cow<'_, Value>>` (borrowed, or built from the packed numbers),
+  `Properties::iter` and `values` yield `Cow<'_, Value>`, and borrowing
+  `&Properties` yields `(&str, Cow<'_, Value>)`. New:
+  `Properties::get_ref` and `iter_ref` lend a `ValueRef` (`Json(&Value)`
+  or `Numbers`), `Properties::numbers` lends the packed numbers
+  (`Numbers::I32`, `I64` or `F64`) without a copy, `Properties::get_str`
+  lends a string, and `Properties::heap_bytes` estimates the heap a map
+  holds. Gone: `get_mut`, `iter_mut`, `values_mut` and indexing with
+  `properties["key"]`; `retain` takes the name only. The log, snapshots and
+  dumps are written byte for byte as before.
+
 - **The license is Apache-2.0, stated the same way everywhere.** The README
   had an Apache-2.0 badge on top and "MIT" at the bottom, the architecture
   doc said MIT, and the Cargo and Python manifests said "MIT OR Apache-2.0".

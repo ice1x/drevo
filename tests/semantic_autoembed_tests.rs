@@ -95,7 +95,7 @@ fn new_node(kind: &str, title: &str, text: Option<&str>) -> NewNode {
 /// The `embedding` property of the node with `title`, if any.
 fn embedding_of(db: &NativeService, title: &str) -> Option<JsonValue> {
     let node = db.get_node_by_title(title).expect("exists");
-    node.properties.get("embedding").cloned()
+    node.properties.get("embedding").map(|v| v.into_owned())
 }
 
 #[test]

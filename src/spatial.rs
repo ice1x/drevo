@@ -103,7 +103,7 @@ fn passes(node: &Node, options: &NearestOptions) -> bool {
     options.filter.iter().all(|(key, want)| {
         node.properties
             .get(key)
-            .is_some_and(|have| same_value(have, want))
+            .is_some_and(|have| same_value(&have, want))
     })
 }
 

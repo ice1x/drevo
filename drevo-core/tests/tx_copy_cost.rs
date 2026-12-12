@@ -129,7 +129,7 @@ fn a_small_write_transaction_costs_what_it_changes() {
     // The change is there, and the committed store is otherwise unchanged.
     let changed = g.get_node(997 * 2).unwrap().unwrap();
     assert_eq!(
-        changed.properties.get("closed"),
+        changed.properties.get("closed").as_deref(),
         Some(&serde_json::json!(true))
     );
     assert_eq!(g.edge_count(), 100_000);

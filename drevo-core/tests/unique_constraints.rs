@@ -91,8 +91,13 @@ fn updates_are_checked_against_other_nodes_only() {
     );
     assert!(is_violation(&clash), "{clash:?}");
     assert_eq!(
-        g.get_node(b.id).unwrap().unwrap().properties["email"],
-        json!("b@x"),
+        g.get_node(b.id)
+            .unwrap()
+            .unwrap()
+            .properties
+            .get("email")
+            .as_deref(),
+        Some(&json!("b@x")),
         "the rejected update changed nothing"
     );
     // Moving a node onto the label is checked too.

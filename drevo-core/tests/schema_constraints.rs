@@ -132,8 +132,13 @@ fn existence_rejects_a_write_outside_a_transaction() {
     );
     assert!(is_violation(&removed), "{removed:?}");
     assert_eq!(
-        g.get_node(u.id).unwrap().unwrap().properties["email"],
-        json!("a@x")
+        g.get_node(u.id)
+            .unwrap()
+            .unwrap()
+            .properties
+            .get("email")
+            .as_deref(),
+        Some(&json!("a@x"))
     );
     // Other labels are not constrained.
     g.create_node(node("Bot", "b", json!({}))).unwrap();

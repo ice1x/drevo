@@ -176,7 +176,7 @@ pub struct Nearest {
 /// the latitude in −90..=90 and the longitude in −180..=180. `None` otherwise.
 #[must_use]
 pub fn position(node: &Node, lat: &str, lon: &str) -> Option<(f64, f64)> {
-    let number = |key: &str| node.properties.get(key).and_then(serde_json::Value::as_f64);
+    let number = |key: &str| node.properties.get(key).and_then(|v| v.as_f64());
     let (lat, lon) = (number(lat)?, number(lon)?);
     ((-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon)).then_some((lat, lon))
 }

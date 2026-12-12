@@ -211,10 +211,7 @@ fn update_edge_through_the_seam_direct_and_via_cypher() {
     let q = parse("MATCH ()-[r:LINKS]->() SET r.note = 'x' RETURN r").unwrap();
     execute(&q, &db, HashMap::new()).unwrap();
     let stored = db.get_edge(e.id).unwrap().unwrap();
-    assert_eq!(
-        stored.properties.get("note").and_then(|v| v.as_str()),
-        Some("x")
-    );
+    assert_eq!(stored.properties.get_str("note"), Some("x"));
 }
 
 // ---------------------------------------------------------------------------

@@ -59,7 +59,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 use crate::labels::{secondary_labels, SECONDARY_LABELS_KEY};
-use crate::model::Node;
+use crate::model::{Node, ValueRef};
 use crate::native::{NativeGraph, WalOp};
 use crate::native_property_index::{NativePropertyIndex, RangeOp};
 
@@ -352,16 +352,17 @@ fn collect_leaves<'n>(
     let props = &node.properties;
     let Some((first, rest)) = path.segments.split_first() else {
         // `*`: everything nested in every top-level map property.
-        for (key, value) in props {
+        for (key, value) in props.iter_ref() {
             if key != SECONDARY_LABELS_KEY {
-                if let JsonValue::Object(_) = value {
+                if let Some(value @ JsonValue::Object(_)) = value.as_json() {
                     walk(value, &mut vec![key.to_string()], out);
                 }
             }
         }
         return;
     };
-    let Some(mut value) = props.get(first) else {
+    // A packed list of numbers has no paths below it.
+    let Some(mut value) = props.get_ref(first).and_then(ValueRef::as_json) else {
         return;
     };
     for segment in rest {

@@ -172,7 +172,7 @@ fn new_node(kind: &str, title: &str, text: Option<&str>) -> NewNode {
 /// The `embedding` property of the node with `title`, if any.
 fn embedding_of(svc: &NativeService, title: &str) -> Option<JsonValue> {
     let node = svc.get_node_by_title(title).expect("node exists");
-    node.properties.get("embedding").cloned()
+    node.properties.get("embedding").map(|v| v.into_owned())
 }
 
 fn run(svc: &NativeService, src: &str) -> Vec<Vec<Value>> {

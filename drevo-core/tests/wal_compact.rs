@@ -171,13 +171,22 @@ fn a_compact_log_recovers_exactly_what_was_written() {
         assert_eq!(g.get_embedding(*ids.last().unwrap()).unwrap(), embedding);
         // The impostor's properties came back as properties, names intact.
         let imp = g.get_node(*ids.last().unwrap()).unwrap().unwrap();
-        assert_eq!(imp.properties.get("id"), Some(&json!("ticket-7")));
         assert_eq!(
-            imp.properties.get("kind"),
+            imp.properties.get("id").as_deref(),
+            Some(&json!("ticket-7"))
+        );
+        assert_eq!(
+            imp.properties.get("kind").as_deref(),
             Some(&json!({"title": "nested", "properties": [1, 2]}))
         );
-        assert_eq!(imp.properties.get("UpsertNode"), Some(&json!(true)));
-        assert_eq!(imp.properties.get("ops"), Some(&json!([{"gid": "x"}])));
+        assert_eq!(
+            imp.properties.get("UpsertNode").as_deref(),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            imp.properties.get("ops").as_deref(),
+            Some(&json!([{"gid": "x"}]))
+        );
         drop(g);
         let _ = std::fs::remove_dir_all(dir);
     }

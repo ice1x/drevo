@@ -21,7 +21,9 @@ pub const SECONDARY_LABELS_KEY: &str = "_labels";
 /// Empty when the property is absent or malformed.
 pub fn secondary_labels(node: &Node) -> Vec<String> {
     let mut out = Vec::new();
-    if let Some(serde_json::Value::Array(arr)) = node.properties.get(SECONDARY_LABELS_KEY) {
+    if let Some(serde_json::Value::Array(arr)) =
+        node.properties.get(SECONDARY_LABELS_KEY).as_deref()
+    {
         for item in arr {
             if let serde_json::Value::String(s) = item {
                 out.push(s.clone());
