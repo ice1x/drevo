@@ -613,6 +613,16 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Fixed
 
+- **A database on disk whose log rewrites records of a large commit opens
+  in seconds** (issue #960). Replaying a rewrite or a delete of a node reads
+  the record it replaces. On disk, that record was read through the value
+  cache, and each miss decoded the whole log record holding it. A log record
+  larger than the cache was therefore decoded again for every rewrite. Opening
+  2,000 tasks created in one import and retitled four times took 428 s with a
+  1 MB cache; it now takes 2 s. The replaced record is now read with a memo
+  of the last decoded log record, as a compaction reads, not through the
+  cache.
+
 - **A `drevo.path.timetable` search holds about a third of the memory it
   did** (issue #942). A search keeps what it reads of each stop it reaches.
   Per stop it kept a map from every trip id to a list of its own, a set of
