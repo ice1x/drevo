@@ -622,6 +622,15 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Fixed
 
+- **A deleted id is no longer handed out again after a restart** (issue
+  #965). The id counters were rebuilt on open from the records in the log,
+  and a compacted log holds only live records; the server compacts on
+  every open, so after deleting the newest node or relationship and
+  restarting, the next create took its id. A compaction now ends with a
+  record of the last ids handed out (a record with that id created and
+  deleted again, so any reader of the log, including a backup, a replica
+  or an older version, counts past it).
+
 - **A database on disk whose log rewrites records of a large commit opens
   in seconds** (issue #960). Replaying a rewrite or a delete of a node reads
   the record it replaces. On disk, that record was read through the value

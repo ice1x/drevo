@@ -980,6 +980,55 @@ impl Inner {
         ops
     }
 
+    /// Ops that carry the last node and relationship ids handed out into a
+    /// compacted log, when no live record holds them: a record with that id
+    /// is created and deleted again. Replaying them leaves nothing behind
+    /// but the id counters, so an id is never handed out twice after a
+    /// compaction and a restart, whoever reads the log (a backup, a replica,
+    /// an older version).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn id_marks(&self) -> Vec<WalOp> {
+        let (node, edge) = (self.ids.last_node(), self.ids.last_edge());
+        let mut ops = Vec::new();
+        let mark_node = node > 0 && !self.nodes.contains_key(&node);
+        if mark_node {
+            ops.push(WalOp::UpsertNode(Node {
+                id: node,
+                uuid: [0; 16],
+                kind: String::new(),
+                title: String::new(),
+                body: String::new(),
+                body_html: String::new(),
+                created_at: 0,
+                updated_at: 0,
+                properties: crate::model::Properties::new(),
+            }));
+        }
+        // A relationship needs two ends: the marked node, or any live one.
+        let end = if mark_node {
+            Some(node)
+        } else {
+            self.nodes.keys().next()
+        };
+        if let Some(end) = end.filter(|_| edge > 0 && !self.edges.contains_key(&edge)) {
+            ops.push(WalOp::UpsertEdge(Edge {
+                id: edge,
+                uuid: [0; 16],
+                from_id: end,
+                to_id: end,
+                kind: String::new(),
+                weight: 0.0,
+                created_at: 0,
+                properties: crate::model::Properties::new(),
+            }));
+            ops.push(WalOp::DeleteEdge(edge));
+        }
+        if mark_node {
+            ops.push(WalOp::DeleteNode(node));
+        }
+        ops
+    }
+
     /// Hand the snapshot form of the state to `f` one op at a time, in the
     /// order [`to_wal_ops`](Self::to_wal_ops) lists them, so a caller that
     /// writes them out (compaction) never holds a copy of the whole graph.
@@ -5141,6 +5190,11 @@ impl NativeGraph {
                 pos += record.len() as u64;
                 Ok(())
             })?;
+            for op in inner.id_marks() {
+                let record =
+                    crate::wal_format::encode_record_with(target, key, std::slice::from_ref(&op))?;
+                f.write_all(&record)?;
+            }
             f.into_inner()
                 .map_err(|e| std::io::Error::other(e.to_string()))?
                 .sync_all()?;
