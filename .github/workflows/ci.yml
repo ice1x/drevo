@@ -410,6 +410,20 @@ jobs:
         # drevo-core test binary for this feature set, and the steps after
         # it then ran out of disk.
         run: cargo nextest run --no-fail-fast -p drevo-core --features wal-cbor,wal-msgpack,wal-zstd,encryption --lib --test wal_formats --test wal_zstd --test wal_compact --test encryption -E 'binary(wal_formats) | binary(wal_zstd) | binary(wal_compact) | binary(encryption) | (kind(lib) & (test(wal_format) | test(encryption)))'
+      - name: Free disk before the server encryption tests
+        # The feature steps above leave their test executables behind, and
+        # the encryption step below ran the runner out of disk (main ended it
+        # with 589 MB free, #967 with none). Free them as `Free disk after the
+        # full suite` does.
+        run: |
+          df -h "$CARGO_TARGET_DIR"
+          shopt -s nullglob
+          for dir in "$CARGO_TARGET_DIR"/debug/deps "$CARGO_TARGET_DIR"/debug/build/*/*/out; do
+            [ -d "$dir" ] || continue
+            find "$dir" -maxdepth 1 -type f -perm -u+x -name '*-*' ! -name '*.*' \
+              ! -name 'build_script_*' ! -name 'build-script-*' -delete
+          done
+          df -h "$CARGO_TARGET_DIR"
       # Encryption at rest on the server: the key settings, encrypted
       # databases and backups, and encrypt / rotate-key / decrypt.
       - name: Run server encryption tests (nextest)
