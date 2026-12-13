@@ -215,6 +215,16 @@ impl<T: Clone> DenseMap<T> {
     pub(crate) fn values(&self) -> impl Iterator<Item = &T> {
         self.iter().map(|(_, v)| v)
     }
+
+    /// Change every value with `f`. A chunk a clone of the map shares is
+    /// copied first, as on any write.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // used when a log opens
+    pub(crate) fn for_each_mut(&mut self, mut f: impl FnMut(&mut T)) {
+        for chunk in self.chunks.iter_mut().flatten() {
+            Arc::make_mut(chunk).iter_mut().flatten().for_each(&mut f);
+        }
+        self.sparse.values_mut().for_each(f);
+    }
 }
 
 #[cfg(test)]
@@ -228,6 +238,21 @@ impl<T> DenseMap<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn for_each_mut_changes_every_value_and_leaves_a_clone_alone() {
+        let mut m: DenseMap<u64> = DenseMap::default();
+        for id in (0..(3 * CHUNK as u64)).step_by(2) {
+            m.insert(id, id);
+        }
+        m.insert(u64::MAX / 2, 7);
+        let before = m.clone();
+        m.for_each_mut(|v| *v += 1);
+        assert!(m.iter().all(|(id, v)| *v == before.get(&id).unwrap() + 1));
+        assert_eq!(m.len(), before.len());
+        assert_eq!(before.get(&4), Some(&4), "the clone keeps its values");
+        assert_eq!(m.get(&(u64::MAX / 2)), Some(&8));
+    }
 
     #[test]
     fn a_chunk_whose_ids_are_all_removed_is_released() {
