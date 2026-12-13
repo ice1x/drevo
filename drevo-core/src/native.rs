@@ -59,7 +59,7 @@ use crate::delta::{ApplyStats, Delta, StampedChange, StampedEdge, VersionVector}
 use crate::dump::{Dump, DumpError, ImportReport, FORMAT_V1};
 use crate::engine::GraphEngine;
 use crate::error::{CoreError, Result};
-use crate::hlc::HlcClock;
+use crate::hlc::{Hlc, HlcClock};
 use crate::lww::{OriginId, Stamp};
 use crate::model::{now_ms, Direction, Edge, EdgePatch, NewEdge, NewNode, Node, NodePatch};
 
@@ -73,12 +73,18 @@ pub use crate::disk_values::{Storage, ValueCache, ValueCacheStats};
 /// A denormalized adjacency entry: the incident edge, the node at its other
 /// end, and that edge's kind interned to a `u32`. Storing the neighbour id and
 /// kind inline is what lets a fan-out avoid a second map lookup per edge.
+///
+/// Packed to 4-byte alignment: 20 bytes instead of 24, in two lists per
+/// edge. Fields are read by value, never by reference.
 #[derive(Clone, Copy, Debug)]
+#[repr(C, packed(4))]
 struct AdjEntry {
     edge_id: u64,
     neighbor_id: u64,
     kind_id: u32,
 }
+
+const _: () = assert!(std::mem::size_of::<AdjEntry>() == 20);
 
 /// The total order every adjacency list is kept in: interned kind first - so a
 /// relationship-type filter is one contiguous run - then neighbour id, then
@@ -461,6 +467,15 @@ impl Inner {
         if let Some(node) = self.load_uncached(rec, memo) {
             self.nodes.insert(id, Rec::Mem(Arc::new(node)));
         }
+    }
+
+    /// Drop the spare room of every neighbour list. Replaying a log adds
+    /// entries one at a time, so a list grows by doubling and can keep
+    /// nearly half of itself unused.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn trim_adjacency(&mut self) {
+        self.out_adj.for_each_mut(Vec::shrink_to_fit);
+        self.in_adj.for_each_mut(Vec::shrink_to_fit);
     }
 
     /// The nodes and the edges kept on disk.
@@ -1133,11 +1148,16 @@ impl Inner {
         let Some(edge) = self.edges.remove(&id) else {
             return;
         };
-        let (from_id, to_id) = edge.pin();
+        // The slot keeps where the edge starts; where it ends is the
+        // neighbour of its entry there.
+        let from_id = edge.pin();
+        let mut to_id = None;
         if let Some(v) = self.out_adj.get_mut(&from_id) {
-            v.retain(|e| e.edge_id != id);
+            if let Some(at) = v.iter().position(|e| e.edge_id == id) {
+                to_id = Some(v.remove(at).neighbor_id);
+            }
         }
-        if let Some(v) = self.in_adj.get_mut(&to_id) {
+        if let Some(v) = to_id.and_then(|to_id| self.in_adj.get_mut(&to_id)) {
             v.retain(|e| e.edge_id != id);
         }
     }
@@ -1858,41 +1878,92 @@ pub enum StampTarget {
 
 /// The live [`Stamp`] of every node and edge, in id-indexed tables (see
 /// [`crate::dense_map::DenseMap`]) - one slot per entity instead of a hash
-/// table entry.
+/// table entry. A slot keeps the stamp packed ([`PackedStamp`]): the
+/// replica is a number into the table's list of replicas.
 #[derive(Debug, Clone, Default)]
 struct StampTable {
-    nodes: crate::dense_map::DenseMap<Stamp>,
-    edges: crate::dense_map::DenseMap<Stamp>,
+    nodes: crate::dense_map::DenseMap<PackedStamp>,
+    edges: crate::dense_map::DenseMap<PackedStamp>,
+    /// Every replica a stamp names; a packed stamp keeps its place here,
+    /// counted from one.
+    origins: Vec<OriginId>,
 }
 
+/// A [`Stamp`] as a [`StampTable`] slot keeps it, in 16 bytes instead of
+/// 32: the replica is its number in [`StampTable::origins`], counted from
+/// one, so an empty slot needs no tag of its own.
+#[derive(Debug, Clone, Copy)]
+struct PackedStamp {
+    wall_ms: i64,
+    counter: u32,
+    origin: std::num::NonZeroU32,
+}
+
+const _: () = assert!(std::mem::size_of::<Option<PackedStamp>>() == 16);
+
 impl StampTable {
-    fn side(&self, target: StampTarget) -> (&crate::dense_map::DenseMap<Stamp>, u64) {
+    fn side(&self, target: StampTarget) -> (&crate::dense_map::DenseMap<PackedStamp>, u64) {
         match target {
             StampTarget::Node(id) => (&self.nodes, id),
             StampTarget::Edge(id) => (&self.edges, id),
         }
     }
 
-    fn side_mut(&mut self, target: StampTarget) -> (&mut crate::dense_map::DenseMap<Stamp>, u64) {
+    fn side_mut(
+        &mut self,
+        target: StampTarget,
+    ) -> (&mut crate::dense_map::DenseMap<PackedStamp>, u64) {
         match target {
             StampTarget::Node(id) => (&mut self.nodes, id),
             StampTarget::Edge(id) => (&mut self.edges, id),
         }
     }
 
-    fn get(&self, target: &StampTarget) -> Option<&Stamp> {
+    /// `stamp` packed, its replica added to the list if it is new.
+    fn pack(&mut self, stamp: Stamp) -> PackedStamp {
+        let at = match self.origins.iter().position(|o| *o == stamp.origin()) {
+            Some(at) => at,
+            None => {
+                self.origins.push(stamp.origin());
+                self.origins.len() - 1
+            }
+        };
+        let origin = u32::try_from(at + 1)
+            .ok()
+            .and_then(std::num::NonZeroU32::new)
+            .unwrap_or(std::num::NonZeroU32::MAX);
+        PackedStamp {
+            wall_ms: stamp.hlc().wall_ms(),
+            counter: stamp.hlc().counter(),
+            origin,
+        }
+    }
+
+    fn unpack(&self, p: &PackedStamp) -> Stamp {
+        let origin = self
+            .origins
+            .get(p.origin.get() as usize - 1)
+            .copied()
+            .unwrap_or_default();
+        Stamp::new(Hlc::new(p.wall_ms, p.counter), origin)
+    }
+
+    fn get(&self, target: &StampTarget) -> Option<Stamp> {
         let (side, id) = self.side(*target);
-        side.get(&id)
+        side.get(&id).map(|p| self.unpack(p))
     }
 
     fn insert(&mut self, target: StampTarget, stamp: Stamp) -> Option<Stamp> {
+        let packed = self.pack(stamp);
         let (side, id) = self.side_mut(target);
-        side.insert(id, stamp)
+        let old = side.insert(id, packed);
+        old.map(|p| self.unpack(&p))
     }
 
     fn remove(&mut self, target: &StampTarget) -> Option<Stamp> {
         let (side, id) = self.side_mut(*target);
-        side.remove(&id)
+        let old = side.remove(&id);
+        old.map(|p| self.unpack(&p))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1901,14 +1972,18 @@ impl StampTable {
     }
 
     /// Every `(target, stamp)`: nodes, then edges.
-    fn iter(&self) -> impl Iterator<Item = (StampTarget, &Stamp)> {
+    fn iter(&self) -> impl Iterator<Item = (StampTarget, Stamp)> + '_ {
         self.nodes
             .iter()
-            .map(|(id, s)| (StampTarget::Node(id), s))
-            .chain(self.edges.iter().map(|(id, s)| (StampTarget::Edge(id), s)))
+            .map(|(id, s)| (StampTarget::Node(id), self.unpack(s)))
+            .chain(
+                self.edges
+                    .iter()
+                    .map(|(id, s)| (StampTarget::Edge(id), self.unpack(s))),
+            )
     }
 
-    fn values(&self) -> impl Iterator<Item = &Stamp> {
+    fn values(&self) -> impl Iterator<Item = Stamp> + '_ {
         self.iter().map(|(_, s)| s)
     }
 }
@@ -2459,11 +2534,7 @@ impl StampLog {
         let tmp = path.with_extension("jsonl.tmp");
         {
             let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
-            write_stamp_entries(
-                &mut out,
-                stamps.iter().map(|(t, s)| (t, *s)),
-                key.as_deref(),
-            )?;
+            write_stamp_entries(&mut out, stamps.iter(), key.as_deref())?;
             out.flush()?;
         }
         std::fs::rename(&tmp, &path)?;
@@ -2663,7 +2734,6 @@ impl NativeGraph {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(&target)
-            .copied()
     }
 
     /// Record `target`'s causal version after a create/update: it becomes live,
@@ -2836,7 +2906,7 @@ impl NativeGraph {
             .unwrap_or_else(|e| e.into_inner())
             .values()
         {
-            vv.observe(*stamp);
+            vv.observe(stamp);
         }
         // Tombstones are writes too: folding them in tells a peer we have already
         // seen the delete, so it never resends the upsert we have since removed.
@@ -2870,8 +2940,7 @@ impl NativeGraph {
             let stamps = self.stamps.read().unwrap_or_else(|e| e.into_inner());
             stamps
                 .iter()
-                .filter(|(_, stamp)| !remote.dominates(**stamp))
-                .map(|(target, stamp)| (target, *stamp))
+                .filter(|(_, stamp)| !remote.dominates(*stamp))
                 .collect()
         };
         // Tombstones carry the deleted entity's uuid so the receiver can remap.
@@ -4860,6 +4929,7 @@ impl NativeGraph {
         } else {
             Replayed::Empty
         };
+        inner.trim_adjacency();
         if let Some(disk) = &inner.disk {
             let (nodes, edges) = inner.on_disk();
             let left = |(count, bytes): (usize, usize), now: usize| match count {
@@ -5151,7 +5221,6 @@ impl NativeGraph {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .map(|(t, s)| (t, *s))
             .collect();
         drop(sink);
         drop(inner);

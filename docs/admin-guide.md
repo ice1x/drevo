@@ -741,10 +741,10 @@ The graph itself is made of a `Node` record (160 bytes: id, uuid, kind,
 title, body, body_html, two timestamps and the property list, plus a
 16-byte `Arc` header and the heap behind each non-empty string), an `Edge`
 record (104 bytes plus the same), one 48-byte entry per property (a shared
-name and a 32-byte value), two 24-byte adjacency entries per relationship,
-and a 24-byte change stamp per entity. A junction with three numeric
+name and a 32-byte value), two 20-byte adjacency entries per relationship,
+and a 16-byte change stamp per entity. A junction with three numeric
 properties comes to about 340 bytes, a road with two to about 230; the rest
-of the 512 is the tables that hold them. The 64 bytes of uuid, `Arc` header
+of the 512 is the tables that hold them. The 48 bytes of uuid, `Arc` header
 and stamp are the floor every entity has before any content.
 
 Where to start when a graph has to fit a small box:
@@ -781,6 +781,11 @@ the server:
 ```bash
 DREVO_STORAGE=disk drevo-server
 ```
+
+What stays in memory for a relationship is about 100 bytes: where its
+values are in the log and the node it starts from (40), its entry in the
+neighbour list of each end (20 each), and its change stamp (16). A graph of
+450,000 relationships keeps about 45 MB of them, whatever they carry.
 
 The cache is sized to the data. As each database opens, it counts how much
 its values take when read back, and the cache holds a quarter of that total

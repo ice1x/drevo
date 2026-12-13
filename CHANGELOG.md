@@ -540,6 +540,15 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Changed
 
+- **A relationship keeps 100 bytes in memory instead of 161** (issue #962).
+  In disk storage, measured after reopening a store of 40,000
+  relationships. The neighbour lists are trimmed to their length once a
+  store is open (replay left up to half of them unused), a neighbour entry
+  takes 20 bytes instead of 24, a relationship's slot keeps the node it
+  starts from and finds where it ends in that node's neighbour list, and a
+  change stamp takes 16 bytes instead of 32. Memory storage saves the same.
+  Nothing changes on disk or in the API.
+
 - **A list of numbers in a property takes 4 or 8 bytes a number, not 32**
   (issues #927, #942; decision D1 of RFC #938). A property map keeps a
   list whose elements are all whole numbers, or all numbers written as
