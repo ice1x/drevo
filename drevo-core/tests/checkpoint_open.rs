@@ -383,7 +383,7 @@ fn an_encrypted_store_opens_from_a_sealed_checkpoint() {
     let key = || drevo_core::encryption::Key::from_bytes([7u8; 32]);
     {
         let g = NativeGraph::open_durable_encrypted_with_storage(
-            &dir.wal(),
+            dir.wal(),
             WalFormat::Json,
             key(),
             disk(),
@@ -398,13 +398,9 @@ fn an_encrypted_store_opens_from_a_sealed_checkpoint() {
         !bytes.windows(b"Project 2".len()).any(|w| w == b"Project 2"),
         "the checkpoint keeps titles in the clear"
     );
-    let g = NativeGraph::open_durable_encrypted_with_storage(
-        &dir.wal(),
-        WalFormat::Json,
-        key(),
-        disk(),
-    )
-    .unwrap();
+    let g =
+        NativeGraph::open_durable_encrypted_with_storage(dir.wal(), WalFormat::Json, key(), disk())
+            .unwrap();
     assert!(g.open_report().from_checkpoint, "{:?}", g.open_report());
     assert_eq!(g.nodes_by_title("Project 2").len(), 1);
 }
