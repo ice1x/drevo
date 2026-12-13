@@ -254,7 +254,8 @@ mod on_disk {
     /// A record kind whose values can live on disk.
     pub(crate) trait Stored: Sized {
         /// What stays in memory next to the location: what the graph needs
-        /// without reading the record (an edge's endpoints).
+        /// without reading the record (the node an edge starts from; where
+        /// it ends is in that node's neighbour list).
         type Pin: Copy;
         fn pin(&self) -> Self::Pin;
         fn from_op(op: WalOp) -> Option<Self>;
@@ -288,9 +289,9 @@ mod on_disk {
     }
 
     impl Stored for Edge {
-        type Pin = (u64, u64);
-        fn pin(&self) -> (u64, u64) {
-            (self.from_id, self.to_id)
+        type Pin = u64;
+        fn pin(&self) -> u64 {
+            self.from_id
         }
         fn from_op(op: WalOp) -> Option<Self> {
             match op {
