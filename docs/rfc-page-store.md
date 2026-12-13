@@ -1,6 +1,6 @@
 # RFC: Relationships on disk in a page store
 
-**Status:** draft 2026-12-13. D1 is decided; D2 to D5 are open (section 7).
+**Status:** accepted 2026-12-13, decisions D1 to D5 taken (section 7). Phase 1 is next.
 
 **Follows:** [RFC: Disk-backed storage mode](https://github.com/ice1x/drevo/pull/938), whose
 phases 1 to 3 shipped: record values on disk behind one cache (`DREVO_STORAGE=disk`), storage
@@ -178,7 +178,7 @@ close to today's speed; a store larger than its cache traverses from disk, as Ne
   0.4. Proposed: make `Storage` and a new `DiskOptions` non-exhaustive in the same release, so
   later options are not breaking.
 
-## 7. Decisions for the maintainer
+## 7. Decisions
 
 - **D1. Ids.** Decided 2026-12-13: drevo keeps its promise that an id is never handed out
   twice, except through the explicit vacuum (D5). A fixed record addressed by id then leaves a
@@ -188,14 +188,14 @@ close to today's speed; a store larger than its cache traverses from disk, as Ne
   with sparse files (hole punching), file size grows but disk use does not; (c) reuse ids like
   Neo4j, breaking a documented promise. Taken: (b).
 - **D2. One memory budget or two.** One budget for values and pages (simpler to size, the cache
-  serves whatever is hot) or two (predictable for each). Proposal: one.
+  serves whatever is hot) or two (predictable for each). Taken: one.
 - **D3. Adjacency layout.** Blocks per node (proposed above, one read per fan-out) or chains as
-  in Neo4j's record format (simpler writes, one read per relationship).
+  in Neo4j's record format (simpler writes, one read per relationship). Taken: blocks per node.
 - **D4. Default.** Relationships on disk by default for new disk databases (`DREVO_RELATIONSHIPS`
-  unset means `disk`), existing ones unchanged. Proposal: yes, as asked.
+  unset means `disk`), existing ones unchanged. Taken: yes.
 
 - **D5. Vacuum.** Offer the explicit vacuum of 4.8 (ids reused after a safe horizon, with an id
-  epoch and a warning), or never reuse ids. Proposal: offer it, as its own phase; without a call
+  epoch and a warning), or never reuse ids. Taken: offer it, as its own phase; without a call
   nothing changes.
 
 ## 8. Phases (one PR each, each measured on the #927 graph)
