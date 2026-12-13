@@ -156,8 +156,11 @@ fn reopen_compacts_the_log() {
     }
     let history_lines = std::fs::read_to_string(&path).unwrap().lines().count();
     assert!(history_lines >= 21, "history accumulates: {history_lines}");
+    // The reopen compacts a log grown by the compaction threshold since
+    // its checkpoint; 21 ops are past a threshold of 10.
     {
-        let service = NativeService::open(&path).expect("reopen compacts");
+        let service =
+            NativeService::open_with_compact_threshold(&path, 10).expect("reopen compacts");
         assert_eq!(int(&run(&service, "MATCH (n) RETURN count(*)")), 1);
     }
     let compacted_lines = std::fs::read_to_string(&path).unwrap().lines().count();

@@ -664,7 +664,9 @@ pub(crate) struct OpAt {
 
 /// Read a log from `reader` record by record, `chunk` bytes at a time, and
 /// hand every op of every valid record to `apply`, in order, with where it
-/// was read from. Memory stays
+/// was read from. Records before byte `from` are skipped unread (after the
+/// header and, for an encrypted log, the key check); `from` must be where a
+/// record starts, or 0. Memory stays
 /// at about one chunk plus the largest record, whatever the size of the log.
 ///
 /// The recovery rule is that of reading the whole log at once: an incomplete
@@ -675,11 +677,12 @@ pub(crate) struct OpAt {
 /// [`CoreError::Io`] on a read failure, an unreadable header (see
 /// [`detect`]) or a corrupt record; `path` names the log in the message.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn replay<R: std::io::Read>(
+pub(crate) fn replay<R: std::io::Read + std::io::Seek>(
     mut reader: R,
     chunk: usize,
     path: &std::path::Path,
     key: Option<&SealKey>,
+    from: u64,
     mut apply: impl FnMut(WalOp, OpAt),
 ) -> Result<Replayed> {
     let chunk = chunk.max(1);
@@ -688,7 +691,12 @@ pub(crate) fn replay<R: std::io::Read>(
     let mut base: u64 = 0;
     let mut eof = false;
     // Append up to `chunk` more bytes; `false` once the log is exhausted.
-    let mut fill = |buf: &mut Vec<u8>, eof: &mut bool| -> Result<bool> {
+    fn fill<R: std::io::Read>(
+        reader: &mut R,
+        chunk: usize,
+        buf: &mut Vec<u8>,
+        eof: &mut bool,
+    ) -> Result<bool> {
         if *eof {
             return Ok(false);
         }
@@ -705,8 +713,8 @@ pub(crate) fn replay<R: std::io::Read>(
         }
         buf.truncate(start + got);
         Ok(got > 0)
-    };
-    while buf.len() < HEADER_LEN && fill(&mut buf, &mut eof)? {}
+    }
+    while buf.len() < HEADER_LEN && fill(&mut reader, chunk, &mut buf, &mut eof)? {}
     let (format, body_start, sealed) = match detect(&buf)? {
         Detected::TornHeader => return Ok(Replayed::TornHeader),
         Detected::Log { .. } if buf.is_empty() => return Ok(Replayed::Empty),
@@ -745,11 +753,11 @@ pub(crate) fn replay<R: std::io::Read>(
     if let Some(key) = seal {
         // The key check: a crash while the log was being created leaves it
         // incomplete (nothing was ever acknowledged); a wrong key fails it.
-        while buf.len() < pos + FRAME_LEN && fill(&mut buf, &mut eof)? {}
+        while buf.len() < pos + FRAME_LEN && fill(&mut reader, chunk, &mut buf, &mut eof)? {}
         loop {
             match read_frame(&buf, pos) {
                 Err(Record::Incomplete) if !eof => {
-                    fill(&mut buf, &mut eof)?;
+                    fill(&mut reader, chunk, &mut buf, &mut eof)?;
                 }
                 Err(Record::Incomplete) => return Ok(Replayed::TornHeader),
                 Err(_) => return Err(refuse("the encryption key check is damaged".to_string())),
@@ -765,13 +773,22 @@ pub(crate) fn replay<R: std::io::Read>(
             }
         }
     }
-    let mut valid_end = pos as u64;
+    // Records before `from` were read already (a checkpoint holds them):
+    // go straight to it.
+    if from > pos as u64 {
+        reader.seek(std::io::SeekFrom::Start(from))?;
+        buf.clear();
+        base = from;
+        pos = 0;
+        eof = false;
+    }
+    let mut valid_end = base + pos as u64;
     loop {
         if pos >= buf.len() {
             buf.clear();
             base += pos as u64;
             pos = 0;
-            if !fill(&mut buf, &mut eof)? {
+            if !fill(&mut reader, chunk, &mut buf, &mut eof)? {
                 return Ok(Replayed::Log {
                     format,
                     valid_end,
@@ -787,7 +804,7 @@ pub(crate) fn replay<R: std::io::Read>(
             buf.drain(..pos);
             base += pos as u64;
             pos = 0;
-            fill(&mut buf, &mut eof)?;
+            fill(&mut reader, chunk, &mut buf, &mut eof)?;
             continue;
         }
         match read_any(format, seal, &buf, pos) {
@@ -819,7 +836,7 @@ pub(crate) fn replay<R: std::io::Read>(
                 buf.drain(..pos);
                 base += pos as u64;
                 pos = 0;
-                fill(&mut buf, &mut eof)?;
+                fill(&mut reader, chunk, &mut buf, &mut eof)?;
             }
             Record::Incomplete => {
                 return Ok(Replayed::Log {
@@ -839,7 +856,7 @@ pub(crate) fn replay<R: std::io::Read>(
                 let mut more = follows(&buf[next.min(buf.len())..]);
                 while !more {
                     buf.clear();
-                    if !fill(&mut buf, &mut eof)? {
+                    if !fill(&mut reader, chunk, &mut buf, &mut eof)? {
                         break;
                     }
                     more = follows(&buf);
@@ -1449,6 +1466,7 @@ mod tests {
             5,
             std::path::Path::new("test.wal"),
             None,
+            0,
             |op, at| seen.push((op, at.offset, at.len, at.index)),
         )
         .unwrap();
@@ -1458,6 +1476,24 @@ mod tests {
                 (WalOp::DeleteNode(1), first, one.len() as u64, 0),
                 (WalOp::DeleteNode(2), second, two.len() as u64, 0),
                 (WalOp::DeleteEdge(3), second, two.len() as u64, 1),
+            ]
+        );
+        // From the second record on, the first is skipped unread.
+        let mut tail = Vec::new();
+        replay(
+            std::io::Cursor::new(&bytes),
+            5,
+            std::path::Path::new("test.wal"),
+            None,
+            second,
+            |op, at| tail.push((op, at.offset)),
+        )
+        .unwrap();
+        assert_eq!(
+            tail,
+            vec![
+                (WalOp::DeleteNode(2), second),
+                (WalOp::DeleteEdge(3), second)
             ]
         );
         // The bytes at a location decode to the record's ops.
@@ -1475,6 +1511,7 @@ mod tests {
             chunk,
             std::path::Path::new("test.wal"),
             None,
+            0,
             |o, _| ops.push(o),
         )?;
         Ok((r, ops))
@@ -1788,6 +1825,7 @@ mod tests {
                 chunk,
                 std::path::Path::new("test.wal"),
                 k,
+                0,
                 |o, _| ops.push(o),
             )?;
             Ok((r, ops))

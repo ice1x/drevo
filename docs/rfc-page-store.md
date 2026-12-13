@@ -1,6 +1,7 @@
 # RFC: Relationships on disk in a page store
 
-**Status:** accepted 2026-12-13, decisions D1 to D5 taken (section 7). Phase 1 is next.
+**Status:** accepted 2026-12-13, decisions D1 to D5 taken (section 7). Phase 1 done
+(issue #967); phase 2 is next.
 
 **Follows:** [RFC: Disk-backed storage mode](https://github.com/ice1x/drevo/pull/938), whose
 phases 1 to 3 shipped: record values on disk behind one cache (`DREVO_STORAGE=disk`), storage
@@ -202,7 +203,9 @@ close to today's speed; a store larger than its cache traverses from disk, as Ne
 
 1. Checkpoint and log tail for today's layout: an image of the in-memory graph at a checkpoint,
    opened instead of replaying the whole log. Useful alone (G2), and the recovery base the next
-   phases need.
+   phases need. Done (issue #967): a compaction writes `<log>.checkpoint`; a database on disk
+   opens from it in 0.55 s against 2.3 s on the #927 graph at scale 4, and the server compacts
+   at start only a log without a checkpoint, in another format, or 4096 operations past it.
 2. `rels.store` and the page cache: relationship slots leave memory.
 3. `adj.store`: neighbour lists leave memory.
 4. Options in Cypher, server, library and web UI; docs.

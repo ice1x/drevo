@@ -540,6 +540,22 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Changed
 
+- **A database on disk opens from a checkpoint, and a restart no longer
+  rewrites every log** (issue #967). Every compaction leaves
+  `<log>.checkpoint` next to the log: its length and a fingerprint, the id
+  counters, and every record's place in the graph without its values. A
+  database on disk loads it and reads only the log written after it; one
+  in memory still reads its whole log. The server compacts a log at start
+  only when it has no checkpoint, is in another format than
+  `DREVO_WAL_FORMAT`, or grew by 4096 operations since; before, it
+  compacted every log at every start. A log of commits that each hold
+  many records is compacted at open on disk only once they hold 4096
+  records or more after the checkpoint. On the #927 graph at scale 4 (210
+  MB log, 452,000 relationships) a database on disk opens in 0.55 s
+  instead of 2.3 s, and the server opens it in about 1 s instead of 5 s.
+  A restore removes a checkpoint left in the target directory.
+  - drevo-core: `NativeGraph::open_report` and `OpenReport` are new.
+
 - **A relationship keeps 100 bytes in memory instead of 161** (issue #962).
   In disk storage, measured after reopening a store of 40,000
   relationships. The neighbour lists are trimmed to their length once a
