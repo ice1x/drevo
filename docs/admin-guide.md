@@ -187,9 +187,9 @@ while property names stay text; `cbor-zstd` and `cbor-compact-zstd` also
 compress each record with zstd (level 3). All of them are compiled into the
 Docker image (Cargo features `format-cbor` / `format-msgpack` / `wal-zstd`).
 
-- **Switching:** set the variable and restart. The log is compacted at every
-  start, and compaction rewrites it in the configured format, so the switch
-  happens at that restart. It works in both directions, and a log in any
+- **Switching:** set the variable and restart. A log in another format than
+  the configured one is compacted at start, and compaction rewrites it in
+  the configured format, so the switch happens at that restart. It works in both directions, and a log in any
   compiled-in format opens whatever the setting is.
 - **Size:** which format is smallest depends on what the records hold. A
   float that fits in 32 bits takes 5 bytes in CBOR against about 20
@@ -1115,7 +1115,11 @@ Next to each log sit its sidecars, named after the log file (`native.wal.origin.
   peers, which the server does not do (its replicas ship the log), so `tombstones.json` stays
   empty however much is deleted and written again;
 - `<log>.sequences.json`: the sequences;
-- `<log>.semantic.json`: index registrations and constraints.
+- `<log>.semantic.json`: index registrations and constraints;
+- `<log>.checkpoint`: what the log held when it was last compacted, without the values (see
+  [Start from a checkpoint](#start-from-a-checkpoint)). It can be deleted at any time: the
+  database then reads its whole log at the next start. A backup does not carry it, and a restore
+  removes one left in the target directory.
 
 Two stores whose logs share a directory therefore keep their own sidecars. A store written by an
 earlier version has them under fixed names (`origin.json`, …): it takes them over the first time
@@ -1127,6 +1131,28 @@ the other store.
 The users (`security.json`), the embeddings settings (`embeddings_config.json`) and the text-to-Cypher settings (`text2cypher_config.json`) are kept in
 the data directory itself. Every acknowledged write is fsynced to the log before it returns; the
 log is compacted in place as it grows.
+
+### Start from a checkpoint
+
+Every compaction leaves a checkpoint next to the log: the length of the compacted log and a
+fingerprint of its bytes, the id counters, and every record's place in the graph without its
+values (a node: where it is in the log, its kind and its title; a relationship: where it is, its
+two ends and its kind). A database on disk (`DREVO_STORAGE=disk` or `OPTIONS {storage: 'disk'}`)
+loads the checkpoint at start and reads only the log written after it. A database in memory
+reads its whole log, since it keeps every value anyway.
+
+At start, the server compacts a log only when that pays:
+
+- it has no checkpoint (never compacted by this version, or the checkpoint was deleted or does
+  not match the log),
+- it is in another format than `DREVO_WAL_FORMAT`, or
+- 4096 operations or more were written after the checkpoint.
+
+A server restarted many times a day no longer rewrites its logs at every start. On a graph of
+64,000 nodes and 452,000 relationships with a 210 MB log, a database on disk opens in
+0.55 s from its checkpoint (10 MB) against 2.3 s reading its whole log, and the server opens it
+in about 1 s against 5 s, of which 2.7 s were the compaction.
+
 
 ### Physical backups
 

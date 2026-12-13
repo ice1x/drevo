@@ -69,6 +69,8 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod backup;
 pub mod bm25;
+#[cfg(not(target_arch = "wasm32"))]
+mod checkpoint;
 pub mod conflict;
 pub mod csr;
 pub mod delta;

@@ -186,6 +186,28 @@ struct Inner {
 }
 
 /// The id counters of one graph, shared by all copies of its state.
+/// How a store was opened ([`NativeGraph::open_report`]).
+///
+/// A compaction leaves a checkpoint next to the log: how long the compacted
+/// log is, and, for a store opened with [`Storage::Disk`], every record's
+/// place in the graph without its values. Opening such a store loads the
+/// checkpoint and reads only the log written after it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct OpenReport {
+    /// A checkpoint matching this log was found.
+    pub checkpoint: bool,
+    /// The graph was loaded from the checkpoint (disk storage), not by
+    /// reading the whole log.
+    pub from_checkpoint: bool,
+    /// Ops in the log after the checkpoint; every op of the log when there
+    /// is no checkpoint.
+    pub ops_since_checkpoint: u64,
+    /// The log is in another format than the one the store was opened
+    /// with: a compaction rewrites it.
+    pub other_format: bool,
+}
+
 #[derive(Debug, Default)]
 struct IdCounters {
     node: std::sync::atomic::AtomicU64,
@@ -467,6 +489,59 @@ impl Inner {
         if let Some(node) = self.load_uncached(rec, memo) {
             self.nodes.insert(id, Rec::Mem(Arc::new(node)));
         }
+    }
+
+    /// A graph on disk loaded from `checkpoint`: every record where the
+    /// checkpoint says it is in `file`, with the title, kind and
+    /// neighbour indexes and the id counters, and no values. `None` when
+    /// the checkpoint does not decode.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn from_checkpoint(
+        checkpoint: &crate::checkpoint::Checkpoint,
+        file: &Arc<LogFile>,
+        disk: &Arc<DiskValues>,
+    ) -> Option<Inner> {
+        use crate::checkpoint::Entry;
+        let head = &checkpoint.head;
+        let mut inner = Inner {
+            disk: Some(Arc::clone(disk)),
+            ..Inner::default()
+        };
+        for (id, kind) in head.edge_kinds.iter().enumerate() {
+            inner.kind_ids.insert(kind.clone(), u32::try_from(id).ok()?);
+        }
+        checkpoint.visit(|entry| match entry {
+            Entry::Node(n) => {
+                let loc = Loc::new(file, n.offset, u64::from(n.len), 0);
+                inner.nodes.insert(n.id, Rec::Disk(loc, ()));
+                inner.index_title(n.id, &n.title);
+                inner.index_node_kind(n.id, &head.node_kinds[n.kind as usize]);
+            }
+            Entry::Edge(e) => {
+                let loc = Loc::new(file, e.offset, u64::from(e.len), 0);
+                inner.edges.insert(e.id, Rec::Disk(loc, e.from));
+                inner.out_adj.entry_or_default(e.from).push(AdjEntry {
+                    edge_id: e.id,
+                    neighbor_id: e.to,
+                    kind_id: e.kind,
+                });
+                inner.in_adj.entry_or_default(e.to).push(AdjEntry {
+                    edge_id: e.id,
+                    neighbor_id: e.from,
+                    kind_id: e.kind,
+                });
+            }
+        })?;
+        inner
+            .out_adj
+            .for_each_mut(|v| v.sort_unstable_by_key(adj_sort_key));
+        inner
+            .in_adj
+            .for_each_mut(|v| v.sort_unstable_by_key(adj_sort_key));
+        inner.ids.observe_node(head.last_node);
+        inner.ids.observe_edge(head.last_edge);
+        inner.observe_updated_at(head.last_updated_at);
+        Some(inner)
     }
 
     /// Drop the spare room of every neighbour list. Replaying a log adds
@@ -1770,6 +1845,8 @@ pub struct NativeGraph {
     /// in the old format.
     #[cfg(not(target_arch = "wasm32"))]
     wal_file_format: std::sync::atomic::AtomicU8,
+    /// How the store was opened ([`open_report`](Self::open_report)).
+    opened: OpenReport,
     /// Every write is refused ([`set_read_only`](Self::set_read_only)).
     read_only: std::sync::atomic::AtomicBool,
     /// Opened with [`open_read_only`](Self::open_read_only): the log was
@@ -4550,6 +4627,7 @@ impl NativeGraph {
             wal_target: crate::wal_format::WalFormat::Json,
             #[cfg(not(target_arch = "wasm32"))]
             wal_file_format: std::sync::atomic::AtomicU8::new(0),
+            opened: OpenReport::default(),
             read_only: std::sync::atomic::AtomicBool::new(false),
             opened_read_only: false,
             history: std::sync::Mutex::new(CommitHistory::default()),
@@ -4624,9 +4702,16 @@ impl NativeGraph {
         Self::open_log(path.as_ref(), format, false, None, storage)?.one_record_per_entity()
     }
 
+    /// Records in shared log records after a checkpoint from which opening
+    /// a store on disk compacts its log ([`Self::one_record_per_entity`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    const BATCHED_COMPACT_ON_OPEN: u64 = 4096;
+
     /// On disk, a log record a commit wrote holds every record of the
     /// commit, and reading one of them decodes them all. A log with such
-    /// records is compacted once on open, so each record is read alone.
+    /// records is compacted once on open, so each record is read alone:
+    /// after a checkpoint, only once they are
+    /// [`BATCHED_COMPACT_ON_OPEN`](Self::BATCHED_COMPACT_ON_OPEN) or more.
     #[cfg(not(target_arch = "wasm32"))]
     fn one_record_per_entity(self) -> Result<Self> {
         if self.batched_on_disk {
@@ -4712,6 +4797,22 @@ impl NativeGraph {
                 &format!("{INDEX_FILE}{name}-{}-{n}", std::process::id()),
             ))
         }
+    }
+
+    /// How this store was opened: from its checkpoint or by reading its
+    /// whole log, and how much of the log came after the checkpoint.
+    ///
+    /// ```
+    /// use drevo_core::native::NativeGraph;
+    ///
+    /// // A graph that was never opened from disk read no log.
+    /// let report = NativeGraph::new().open_report();
+    /// assert!(!report.from_checkpoint);
+    /// assert_eq!(report.ops_since_checkpoint, 0);
+    /// ```
+    #[must_use]
+    pub fn open_report(&self) -> OpenReport {
+        self.opened
     }
 
     /// Where this graph keeps the values of its records.
@@ -4932,23 +5033,64 @@ impl NativeGraph {
         // Replay the log record by record, a chunk at a time, so opening a
         // store never holds the whole log in memory. On disk, each record
         // read keeps only where it is in the log, not its values.
-        let mut batched = false;
+        // Records read that share their log record with the record before
+        // them.
+        let mut batched = 0u64;
         // How many nodes and edges were spilled while replaying, and the
         // bytes their values take: a record written again or deleted later
         // was counted too, so the estimate of what is left is scaled by the
         // records left, nodes and edges apart (they differ in size).
         let mut spilled = [(0usize, 0usize); 2];
+        let mut report = OpenReport::default();
         let replayed = if read_only || path.exists() {
+            let log = std::fs::File::open(path)?;
             let mut log_file: Option<Arc<LogFile>> = None;
+            // Where the log the checkpoint describes ends, and where to start
+            // reading the log: after the checkpoint's records when the graph
+            // is loaded from it, else from the start.
+            let (mut since, mut from) = (0u64, 0u64);
+            let checkpoint_path = sidecar_path(path, crate::checkpoint::SIDECAR);
+            if let Some(checkpoint) = crate::checkpoint::read(
+                &checkpoint_path,
+                seal_key.as_deref(),
+                &log,
+                log.metadata()?.len(),
+            ) {
+                let head = &checkpoint.head;
+                report.checkpoint = true;
+                since = head.log_len;
+                let format = wal_format_from_u8(head.format);
+                let loaded = inner.disk.clone().and_then(|disk| {
+                    let file = LogFile::open(path, format, seal_key.clone(), &disk).ok()?;
+                    let loaded = Inner::from_checkpoint(&checkpoint, &file, &disk)?;
+                    Some((loaded, file))
+                });
+                if let Some((loaded, file)) = loaded {
+                    inner = loaded;
+                    log_file = Some(file);
+                    from = head.rest_from;
+                    report.from_checkpoint = true;
+                    let count = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+                    spilled = [
+                        (count(head.nodes), count(head.node_bytes)),
+                        (count(head.edges), count(head.edge_bytes)),
+                    ];
+                }
+            }
+            let ops_since = &mut report.ops_since_checkpoint;
             let batched = &mut batched;
             let spilled = &mut spilled;
             let mut memo = ReadMemo::default();
             crate::wal_format::replay(
-                std::fs::File::open(path)?,
+                log,
                 crate::wal_format::REPLAY_CHUNK,
                 path,
                 seal_key.as_deref(),
+                from,
                 |op, at| {
+                    if at.offset >= since {
+                        *ops_since += 1;
+                    }
                     let target = match &op {
                         WalOp::UpsertNode(n) => Some(StampTarget::Node(n.id)),
                         WalOp::UpsertEdge(e) => Some(StampTarget::Edge(e.id)),
@@ -4971,7 +5113,7 @@ impl NativeGraph {
                             inner.spill(target, Loc::new(file, at.offset, at.len, at.index));
                         spilled[kind].0 += 1;
                         spilled[kind].1 = spilled[kind].1.saturating_add(bytes);
-                        *batched |= at.index > 0;
+                        *batched += u64::from(at.index > 0);
                     }
                 },
             )?
@@ -5038,6 +5180,7 @@ impl NativeGraph {
                 format
             }
         };
+        report.other_format = file_format != format;
         // The change feed starts empty, positioned after the recovered state:
         // a feed-tailing subscriber (an index, the value cache) starts before
         // it, finds itself lagged and builds from the graph. Seeding the feed
@@ -5106,6 +5249,7 @@ impl NativeGraph {
             seal_key,
             wal_target: format,
             wal_file_format: std::sync::atomic::AtomicU8::new(wal_format_to_u8(file_format)),
+            opened: report,
             read_only: std::sync::atomic::AtomicBool::new(read_only),
             opened_read_only: read_only,
             history: std::sync::Mutex::new(CommitHistory::default()),
@@ -5114,7 +5258,11 @@ impl NativeGraph {
             isolation: std::sync::atomic::AtomicU8::new(0),
             max_tx_writes: std::sync::atomic::AtomicUsize::new(0),
             storage,
-            batched_on_disk: batched && !read_only,
+            // After a checkpoint, a few commits are read as they are: a
+            // compaction on every open would cost more than they do.
+            batched_on_disk: !read_only
+                && batched > 0
+                && (!report.from_checkpoint || batched >= Self::BATCHED_COMPACT_ON_OPEN),
         })
     }
 
@@ -5165,29 +5313,39 @@ impl NativeGraph {
         // keep only that, not their values.
         let on_disk = inner.disk.is_some();
         let mut landed: Vec<(StampTarget, u64, u64)> = Vec::new();
+        // The checkpoint of the new log, built as it is written.
+        let mut checkpoint = crate::checkpoint::Writer::default();
         {
             let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
             let key = self.seal_key.as_deref();
             let header = crate::wal_format::log_header(target, key)?;
             f.write_all(&header)?;
             let mut pos = header.len() as u64;
+            checkpoint.records_start(pos);
+            let kind_ids = &inner.kind_ids;
             // One record at a time: the snapshot is never held in full.
             inner.for_each_wal_op(|op| {
                 let record =
                     crate::wal_format::encode_record_with(target, key, std::slice::from_ref(&op))?;
                 f.write_all(&record)?;
-                if on_disk {
-                    match &op {
-                        WalOp::UpsertNode(n) => {
-                            landed.push((StampTarget::Node(n.id), pos, record.len() as u64));
+                let len = record.len() as u64;
+                match &op {
+                    WalOp::UpsertNode(n) => {
+                        checkpoint.node(n, pos, len, cached_bytes(n));
+                        if on_disk {
+                            landed.push((StampTarget::Node(n.id), pos, len));
                         }
-                        WalOp::UpsertEdge(e) => {
-                            landed.push((StampTarget::Edge(e.id), pos, record.len() as u64));
-                        }
-                        _ => {}
                     }
+                    WalOp::UpsertEdge(e) => {
+                        let kind = kind_ids.get(&e.kind).copied().unwrap_or(u32::MAX);
+                        checkpoint.edge(e, kind, pos, len, cached_bytes(e));
+                        if on_disk {
+                            landed.push((StampTarget::Edge(e.id), pos, len));
+                        }
+                    }
+                    _ => {}
                 }
-                pos += record.len() as u64;
+                pos += len;
                 Ok(())
             })?;
             for op in inner.id_marks() {
@@ -5199,7 +5357,14 @@ impl NativeGraph {
                 .map_err(|e| std::io::Error::other(e.to_string()))?
                 .sync_all()?;
         }
+        // The old checkpoint goes first: a crash before the new one is in
+        // place leaves no checkpoint, never one of another log.
+        let checkpoint_path = sidecar_path(&sink.path, crate::checkpoint::SIDECAR);
+        crate::checkpoint::remove(&checkpoint_path)?;
         std::fs::rename(&tmp, &sink.path)?;
+        // Without a checkpoint the store opens by reading its whole log, as
+        // before: a failure to write one does not fail the compaction.
+        let _ = self.write_checkpoint(&inner, checkpoint, &checkpoint_path, &sink.path, target);
         if on_disk {
             // Unreadable: the records stay as they are, in memory or in the
             // old log, which stays open while they point into it.
@@ -5238,6 +5403,43 @@ impl NativeGraph {
             bytes_before,
             bytes_after,
         })
+    }
+
+    /// Write `checkpoint` of the log just compacted at `log` to `path`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn write_checkpoint(
+        &self,
+        inner: &Inner,
+        checkpoint: crate::checkpoint::Writer,
+        path: &std::path::Path,
+        log: &std::path::Path,
+        format: crate::wal_format::WalFormat,
+    ) -> std::io::Result<()> {
+        let file = std::fs::File::open(log)?;
+        let len = file.metadata()?.len();
+        let mut kinds: Vec<(u32, String)> = inner
+            .kind_ids
+            .iter()
+            .map(|(k, id)| (*id, k.clone()))
+            .collect();
+        kinds.sort_unstable();
+        let result = checkpoint.finish(
+            path,
+            &file,
+            len,
+            wal_format_to_u8(format),
+            (
+                inner.ids.last_node(),
+                inner.ids.last_edge(),
+                inner.last_updated_at,
+            ),
+            kinds.into_iter().map(|(_, k)| k).collect(),
+            self.seal_key.as_deref(),
+        );
+        if result.is_err() {
+            let _ = crate::checkpoint::remove(path);
+        }
+        result
     }
 
     /// The log and its sidecars at a commit boundary, for a backup: an open

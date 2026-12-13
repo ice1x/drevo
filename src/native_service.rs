@@ -832,6 +832,19 @@ impl NativeService {
         )
     }
 
+    /// Whether opening `graph` compacts its log: when the log has no
+    /// checkpoint, when it is in another format than the configured one
+    /// (issue #582), or when `compact_every_ops` ops or more were written
+    /// after its checkpoint. A log compacted on the last start and barely
+    /// written since is not rewritten again.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn compacts_on_open(graph: &NativeGraph, compact_every_ops: u64) -> bool {
+        let report = graph.open_report();
+        !report.checkpoint
+            || report.other_format
+            || report.ops_since_checkpoint >= compact_every_ops.max(1)
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn open_store(
         path: &std::path::Path,
@@ -858,7 +871,7 @@ impl NativeService {
         #[cfg(not(feature = "encryption"))]
         let graph: Option<NativeGraph> = None;
         let graph = if let Some(graph) = graph {
-            if !read_only {
+            if !read_only && Self::compacts_on_open(&graph, compact_every_ops) {
                 graph.compact_wal()?;
             }
             graph
@@ -867,9 +880,9 @@ impl NativeService {
         } else {
             let graph =
                 NativeGraph::open_durable_with_storage(path, Self::default_wal_format(), storage)?;
-            // Compaction also rewrites a log written in another format in the
-            // configured one (issue #582).
-            graph.compact_wal()?;
+            if Self::compacts_on_open(&graph, compact_every_ops) {
+                graph.compact_wal()?;
+            }
             graph
         };
         let last_compact_head = AtomicU64::new(graph.change_head());

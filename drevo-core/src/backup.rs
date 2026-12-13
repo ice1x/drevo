@@ -544,6 +544,11 @@ pub fn restore<P: AsRef<Path>>(chain: &[P], wal_path: &Path) -> Result<RestoreRe
         std::fs::copy(last_dir.join(&file.name), target(&file.name))?;
         files.push(file.name.clone());
     }
+    // A checkpoint left next to the target belongs to another log.
+    crate::checkpoint::remove(&crate::native::sidecar_path(
+        wal_path,
+        crate::checkpoint::SIDECAR,
+    ))?;
     std::fs::rename(&tmp, wal_path)?;
     Ok(RestoreReport {
         wal_bytes: written,
