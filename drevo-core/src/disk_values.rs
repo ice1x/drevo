@@ -29,13 +29,14 @@ pub enum Storage {
 /// Where a durable graph opened with [`Storage::Disk`] keeps its
 /// relationships.
 ///
-/// With [`Relationships::Disk`], a compaction writes every relationship to
-/// a store file next to the log (`<log>.rels`): one record of fixed size
+/// With [`Relationships::Disk`], a compaction writes two store files next
+/// to the log: every relationship to `<log>.rels`, one record of fixed size
 /// per relationship id, with its two ends, its kind and where its values
-/// are. The graph reads the records in pages through its [`ValueCache`],
-/// and keeps in memory only the relationships written since the last
-/// compaction. Each relationship still keeps its entries in the neighbour
-/// lists of its two ends in memory.
+/// are; and the neighbour lists of every node to `<log>.adj`, each node's
+/// outgoing and incoming lists behind an index by node id. The graph reads
+/// both in pages through its [`ValueCache`], and keeps in memory only the
+/// relationships written and the lists changed since the last compaction.
+/// What stays in memory for a relationship is its version stamp.
 ///
 /// It takes effect for a graph with a log, opened with [`Storage::Disk`]
 /// and not encrypted; any other graph keeps its relationships in memory.
@@ -63,8 +64,8 @@ pub enum Relationships {
     /// Every relationship's place in the graph is held in memory.
     #[default]
     Memory,
-    /// Relationships written before the last compaction are read from the
-    /// store file next to the log.
+    /// Relationships written and neighbour lists changed before the last
+    /// compaction are read from the store files next to the log.
     Disk,
 }
 
