@@ -1,7 +1,7 @@
 # RFC: Relationships on disk in a page store
 
-**Status:** accepted 2026-12-13, decisions D1 to D5 taken (section 7). Phase 1 done
-(issue #967); phase 2 is next.
+**Status:** accepted 2026-12-13, decisions D1 to D5 taken (section 7). Phases 1 and 2
+done (issues #967, #969); phase 3 is next.
 
 **Follows:** [RFC: Disk-backed storage mode](https://github.com/ice1x/drevo/pull/938), whose
 phases 1 to 3 shipped: record values on disk behind one cache (`DREVO_STORAGE=disk`), storage
@@ -206,7 +206,21 @@ close to today's speed; a store larger than its cache traverses from disk, as Ne
    phases need. Done (issue #967): a compaction writes `<log>.checkpoint`; a database on disk
    opens from it in 0.55 s against 2.3 s on the #927 graph at scale 4, and the server compacts
    at start only a log without a checkpoint, in another format, or 4096 operations past it.
-2. `rels.store` and the page cache: relationship slots leave memory.
+2. `rels.store` and the page cache: relationship slots leave memory. Done (issue #969),
+   with a simpler shape than sections 4.3 and 4.4 describe: the store is
+   `<log>.rels`, written whole by every compaction next to the checkpoint and never
+   changed after, so a snapshot keeps the file it was taken from open and no page is
+   ever written under a reader. A record is 40 bytes (the weight is an `f32`), 204 to an
+   8 KB page with a SHA-256 at its end. Pages go through the value cache (D2). What is
+   written after a compaction stays in memory on top of the store until the next one.
+   The log stays the source of truth: the store is tied to the compacted log by its
+   length and fingerprint, and a database whose store is missing or does not match
+   opens as before, so the layout needs no format change and an older version opens
+   the database. Encrypted databases keep relationships in memory, as their indexes.
+   On the #927 graph at scale 4: heap 41.8 MB instead of 60.2 MB, 59 bytes per
+   relationship instead of 100, open 0.6 s and fan-out unchanged, reading
+   relationships with their values from cold pages about 40% slower, compaction 3.2 s
+   instead of 2.8 s. Library only (`Relationships::Disk`); the server's option is phase 4.
 3. `adj.store`: neighbour lists leave memory.
 4. Options in Cypher, server, library and web UI; docs.
 5. Vacuum (4.8), if D5 is taken.

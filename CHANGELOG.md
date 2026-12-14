@@ -8,6 +8,29 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Added
 
+- **Relationships on disk in a store file** (issue #969, phase 2 of
+  `docs/rfc-page-store.md`). A graph opened on disk with
+  `Relationships::Disk` keeps, after a compaction, every relationship in
+  `<log>.rels`: one 40-byte record per relationship id (its two ends, its
+  kind, its weight and where its values are in the log), in 8 KB pages with
+  a SHA-256 each, read through the value cache, the same budget as the
+  values. What is written after the compaction stays in memory on top of
+  the file until the next one; a snapshot keeps reading the file it was
+  taken from. A relationship then keeps 59 bytes in memory instead of 100
+  (its entries in the neighbour lists of both ends and its version stamp).
+  On the #927 graph at scale 4 (452,000 relationships) the heap of an open
+  database is 41.8 MB instead of 60.2 MB; it opens in the same 0.6 s,
+  neighbour fan-out takes the same time, reading relationships with their
+  values from cold pages about 40% longer, and a compaction 0.4 s longer
+  (3.2 s). The file is rebuilt by every compaction from the log, which
+  stays the source of truth: a file that does not match the log or does
+  not check is not used, and an older version opens the database as
+  before. An encrypted database keeps its relationships in memory, as it
+  keeps its indexes. A restore removes a store left in the target
+  directory. The server does not use it yet: its options come in phase 4.
+  - drevo-core: `Relationships`, `NativeGraph::open_durable_with_layout`
+    and `NativeGraph::relationships` are new.
+
 - **The value cache of databases on disk is sized to the data** (issue
   #942). Without `DREVO_VALUE_CACHE_MB`, each database that opens on disk
   counts how much its values take when read back, and the one cache holds
