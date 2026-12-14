@@ -44,7 +44,7 @@ pub(crate) struct Head {
     /// The length of the compacted log.
     pub(crate) log_len: u64,
     /// [`fingerprint`] of the log's first `log_len` bytes.
-    fingerprint: [u8; 32],
+    pub(crate) fingerprint: [u8; 32],
     /// The log's format, as `wal_format_to_u8` gives it.
     pub(crate) format: u8,
     pub(crate) last_node: u64,

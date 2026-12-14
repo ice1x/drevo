@@ -77,6 +77,7 @@ pub mod delta;
 mod dense_map;
 mod disk_values;
 pub mod dump;
+mod edge_table;
 #[cfg(feature = "encryption")]
 pub mod encryption;
 pub mod engine;
@@ -97,6 +98,8 @@ pub mod native_point_index;
 pub mod native_property_index;
 pub mod native_text_index;
 mod properties;
+#[cfg(not(target_arch = "wasm32"))]
+mod rel_store;
 pub mod replica;
 #[cfg(not(target_arch = "wasm32"))]
 mod sealed_file;
