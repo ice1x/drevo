@@ -68,7 +68,7 @@ use crate::disk_values::cached_bytes;
 use crate::disk_values::{DataShare, DiskValues, ReadMemo, Rec, Stored};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::disk_values::{Loc, LogFile};
-pub use crate::disk_values::{Storage, ValueCache, ValueCacheStats};
+pub use crate::disk_values::{Relationships, Storage, ValueCache, ValueCacheStats};
 
 /// A denormalized adjacency entry: the incident edge, the node at its other
 /// end, and that edge's kind interned to a `u32`. Storing the neighbour id and
@@ -120,7 +120,9 @@ struct Inner {
     // cloning the record, and so copy-on-write of `Inner` for a snapshot clones
     // `Arc`s rather than every node body/property map.
     nodes: crate::dense_map::DenseMap<Rec<Node>>,
-    edges: crate::dense_map::DenseMap<Rec<Edge>>,
+    /// With [`Relationships::Disk`], the relationships of the last
+    /// compaction are read from its store; the table holds what came after.
+    edges: crate::edge_table::EdgeTable,
     /// Where records kept on disk are read back from, for a graph opened
     /// with [`Storage::Disk`]. Shared by every copy of this state.
     disk: Option<Arc<DiskValues>>,
@@ -402,7 +404,7 @@ impl Inner {
 
     /// The relationship `id`, as [`node`](Self::node).
     fn edge(&self, id: u64) -> Option<Arc<Edge>> {
-        self.load(self.edges.get(&id)?)
+        self.load(&self.edges.get(&id)?)
     }
 
     fn load<T: Stored>(&self, rec: &Rec<T>) -> Option<Arc<T>> {
@@ -439,7 +441,7 @@ impl Inner {
 
     /// Every relationship, id-ascending.
     fn edge_arcs(&self) -> impl Iterator<Item = Arc<Edge>> + '_ {
-        self.edges.values().filter_map(|r| self.load(r))
+        self.edges.values().filter_map(move |r| self.load(&r))
     }
 
     /// Keep only where the record `target` is on disk, dropping its values
@@ -462,14 +464,14 @@ impl Inner {
                 bytes
             }
             StampTarget::Edge(id) => {
-                let Some(rec) = self.edges.get_mut(&id) else {
+                let Some(rec) = self.edges.get(&id) else {
                     return 0;
                 };
-                let bytes = match rec {
+                let bytes = match &rec {
                     Rec::Mem(edge) => cached_bytes(&**edge),
                     Rec::Disk(..) => 0,
                 };
-                *rec = Rec::Disk(loc, rec.pin());
+                self.edges.insert(id, Rec::Disk(loc, rec.pin()));
                 bytes
             }
         }
@@ -493,18 +495,25 @@ impl Inner {
 
     /// A graph on disk loaded from `checkpoint`: every record where the
     /// checkpoint says it is in `file`, with the title, kind and
-    /// neighbour indexes and the id counters, and no values. `None` when
-    /// the checkpoint does not decode.
+    /// neighbour indexes and the id counters, and no values. With `rels`,
+    /// the relationships are read from that store and only their entries
+    /// in the neighbour lists are kept. `None` when the checkpoint does not
+    /// decode.
     #[cfg(not(target_arch = "wasm32"))]
     fn from_checkpoint(
         checkpoint: &crate::checkpoint::Checkpoint,
         file: &Arc<LogFile>,
         disk: &Arc<DiskValues>,
+        rels: Option<Arc<crate::rel_store::RelStore>>,
     ) -> Option<Inner> {
         use crate::checkpoint::Entry;
         let head = &checkpoint.head;
+        let in_store = rels.is_some();
         let mut inner = Inner {
             disk: Some(Arc::clone(disk)),
+            edges: rels
+                .map(crate::edge_table::EdgeTable::with_base)
+                .unwrap_or_default(),
             ..Inner::default()
         };
         for (id, kind) in head.edge_kinds.iter().enumerate() {
@@ -518,8 +527,10 @@ impl Inner {
                 inner.index_node_kind(n.id, &head.node_kinds[n.kind as usize]);
             }
             Entry::Edge(e) => {
-                let loc = Loc::new(file, e.offset, u64::from(e.len), 0);
-                inner.edges.insert(e.id, Rec::Disk(loc, e.from));
+                if !in_store {
+                    let loc = Loc::new(file, e.offset, u64::from(e.len), 0);
+                    inner.edges.insert(e.id, Rec::Disk(loc, e.from));
+                }
                 inner.out_adj.entry_or_default(e.from).push(AdjEntry {
                     edge_id: e.id,
                     neighbor_id: e.to,
@@ -557,8 +568,7 @@ impl Inner {
     #[cfg(not(target_arch = "wasm32"))]
     fn on_disk(&self) -> (usize, usize) {
         let nodes = self.nodes.values().filter(|r| matches!(r, Rec::Disk(..)));
-        let edges = self.edges.values().filter(|r| matches!(r, Rec::Disk(..)));
-        (nodes.count(), edges.count())
+        (nodes.count(), self.edges.on_disk())
     }
 
     fn neighbor_ids(&self, node_id: u64, direction: Direction, kind: Option<&str>) -> Vec<u64> {
@@ -1120,13 +1130,26 @@ impl Inner {
                 .ok_or_else(|| unreadable("node", id))?;
             f(WalOp::UpsertNode(node))?;
         }
-        let mut edges: Vec<(u64, &Rec<Edge>)> = self.edges.iter().collect();
-        edges.sort_unstable_by_key(|(id, _)| *id);
-        for (id, rec) in edges {
+        let mut edge = |id: u64, rec: &Rec<Edge>| -> Result<()> {
             let edge = self
                 .load_uncached(rec, &mut memo)
                 .ok_or_else(|| unreadable("relationship", id))?;
-            f(WalOp::UpsertEdge(edge))?;
+            f(WalOp::UpsertEdge(edge))
+        };
+        if self.edges.base().is_some() {
+            // Read from the store in id order.
+            for found in self.edges.try_iter() {
+                let (id, rec) = found.map_err(unreadable_page)?;
+                edge(id, &rec)?;
+            }
+        } else {
+            let mut ids: Vec<u64> = self.edges.keys().collect();
+            ids.sort_unstable();
+            for id in ids {
+                if let Some(rec) = self.edges.get(&id) {
+                    edge(id, &rec)?;
+                }
+            }
         }
         // Embeddings last, id-ascending, so compaction/dump preserves the
         // durable embedding store (issue #446).
@@ -1325,6 +1348,14 @@ fn unreadable(what: &str, id: u64) -> CoreError {
     std::io::Error::new(
         std::io::ErrorKind::InvalidData,
         format!("the values of {what} {id} cannot be read back from the write-ahead log"),
+    )
+    .into()
+}
+
+fn unreadable_page(page: u64) -> CoreError {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("page {page} of the relationship store cannot be read or does not check"),
     )
     .into()
 }
@@ -1865,6 +1896,9 @@ pub struct NativeGraph {
     max_tx_writes: std::sync::atomic::AtomicUsize,
     /// Where the values of records are kept.
     storage: Storage,
+    /// Where relationships are kept: [`Relationships::Disk`] only for a
+    /// graph that keeps its values on disk in a log that is not sealed.
+    relationships: Relationships,
     /// Opened on disk from a log whose records hold more than one entity.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // no file system there
     batched_on_disk: bool,
@@ -4636,6 +4670,7 @@ impl NativeGraph {
             isolation: std::sync::atomic::AtomicU8::new(0),
             max_tx_writes: std::sync::atomic::AtomicUsize::new(0),
             storage: Storage::Memory,
+            relationships: Relationships::Memory,
             batched_on_disk: false,
         }
     }
@@ -4685,7 +4720,14 @@ impl NativeGraph {
         path: impl AsRef<std::path::Path>,
         format: crate::wal_format::WalFormat,
     ) -> Result<Self> {
-        Self::open_log(path.as_ref(), format, false, None, Storage::Memory)
+        Self::open_log(
+            path.as_ref(),
+            format,
+            false,
+            None,
+            Storage::Memory,
+            Relationships::Memory,
+        )
     }
 
     /// [`open_durable_with`](Self::open_durable_with), choosing where the
@@ -4699,7 +4741,31 @@ impl NativeGraph {
         format: crate::wal_format::WalFormat,
         storage: Storage,
     ) -> Result<Self> {
-        Self::open_log(path.as_ref(), format, false, None, storage)?.one_record_per_entity()
+        Self::open_log(
+            path.as_ref(),
+            format,
+            false,
+            None,
+            storage,
+            Relationships::Memory,
+        )?
+        .one_record_per_entity()
+    }
+
+    /// [`open_durable_with_storage`](Self::open_durable_with_storage),
+    /// choosing where relationships are kept ([`Relationships`]).
+    ///
+    /// # Errors
+    /// As [`open_durable_with_storage`](Self::open_durable_with_storage).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_durable_with_layout(
+        path: impl AsRef<std::path::Path>,
+        format: crate::wal_format::WalFormat,
+        storage: Storage,
+        relationships: Relationships,
+    ) -> Result<Self> {
+        Self::open_log(path.as_ref(), format, false, None, storage, relationships)?
+            .one_record_per_entity()
     }
 
     /// Records in shared log records after a checkpoint from which opening
@@ -4732,8 +4798,15 @@ impl NativeGraph {
         key: crate::encryption::Key,
         storage: Storage,
     ) -> Result<Self> {
-        Self::open_log(path.as_ref(), format, false, Some(Arc::new(key)), storage)?
-            .one_record_per_entity()
+        Self::open_log(
+            path.as_ref(),
+            format,
+            false,
+            Some(Arc::new(key)),
+            storage,
+            Relationships::Memory,
+        )?
+        .one_record_per_entity()
     }
 
     /// Call `f` with every node, id-ascending, one at a time.
@@ -4821,6 +4894,12 @@ impl NativeGraph {
         self.storage.clone()
     }
 
+    /// Where this graph keeps its relationships.
+    #[must_use]
+    pub fn relationships(&self) -> Relationships {
+        self.relationships
+    }
+
     /// About how many bytes the values this graph keeps on disk take when
     /// read back, counted when it opened; 0 for [`Storage::Memory`].
     #[must_use]
@@ -4877,6 +4956,7 @@ impl NativeGraph {
             false,
             Some(Arc::new(key)),
             Storage::Memory,
+            Relationships::Memory,
         )
     }
 
@@ -4917,7 +4997,14 @@ impl NativeGraph {
         to: Option<crate::encryption::Key>,
     ) -> Result<()> {
         let path = path.as_ref();
-        let mut g = Self::open_log(path, format, false, from.map(Arc::new), Storage::Memory)?;
+        let mut g = Self::open_log(
+            path,
+            format,
+            false,
+            from.map(Arc::new),
+            Storage::Memory,
+            Relationships::Memory,
+        )?;
         let to: Option<Arc<crate::wal_format::SealKey>> = to.map(Arc::new);
         g.seal_key = to.clone();
         if let Some(log) = g
@@ -4954,6 +5041,7 @@ impl NativeGraph {
             true,
             Some(Arc::new(key)),
             Storage::Memory,
+            Relationships::Memory,
         )
     }
 
@@ -4987,6 +5075,7 @@ impl NativeGraph {
             true,
             None,
             Storage::Memory,
+            Relationships::Memory,
         )
     }
 
@@ -4997,8 +5086,16 @@ impl NativeGraph {
         read_only: bool,
         seal_key: Option<Arc<crate::wal_format::SealKey>>,
         storage: Storage,
+        relationships: Relationships,
     ) -> Result<Self> {
         use crate::wal_format::Replayed;
+        // A store of relationships holds where they are in the clear: kept
+        // for a graph whose values are on disk and whose log is not sealed,
+        // as index files are.
+        let relationships = match (&storage, &seal_key) {
+            (Storage::Disk(_), None) if !read_only => relationships,
+            _ => Relationships::Memory,
+        };
         use std::io::Write;
         // Take the exclusive-open lock BEFORE reading/replaying the WAL (#455):
         // a second handle on the same store must be turned away up front, so two
@@ -5062,7 +5159,18 @@ impl NativeGraph {
                 let format = wal_format_from_u8(head.format);
                 let loaded = inner.disk.clone().and_then(|disk| {
                     let file = LogFile::open(path, format, seal_key.clone(), &disk).ok()?;
-                    let loaded = Inner::from_checkpoint(&checkpoint, &file, &disk)?;
+                    let rels = match relationships {
+                        Relationships::Disk => crate::rel_store::RelStore::open(
+                            &sidecar_path(path, crate::rel_store::SIDECAR),
+                            &file,
+                            &disk,
+                            head.log_len,
+                            &head.fingerprint,
+                            head.edges,
+                        ),
+                        _ => None,
+                    };
+                    let loaded = Inner::from_checkpoint(&checkpoint, &file, &disk, rels)?;
                     Some((loaded, file))
                 });
                 if let Some((loaded, file)) = loaded {
@@ -5258,6 +5366,7 @@ impl NativeGraph {
             isolation: std::sync::atomic::AtomicU8::new(0),
             max_tx_writes: std::sync::atomic::AtomicUsize::new(0),
             storage,
+            relationships,
             // After a checkpoint, a few commits are read as they are: a
             // compaction on every open would cost more than they do.
             batched_on_disk: !read_only
@@ -5315,6 +5424,16 @@ impl NativeGraph {
         let mut landed: Vec<(StampTarget, u64, u64)> = Vec::new();
         // The checkpoint of the new log, built as it is written.
         let mut checkpoint = crate::checkpoint::Writer::default();
+        // With relationships on disk, their store, written alongside under
+        // a temporary name. A store that cannot be written leaves them in
+        // memory, as before.
+        let rels_path = sidecar_path(&sink.path, crate::rel_store::SIDECAR);
+        let rels_tmp = sidecar_path(&sink.path, "rels.tmp");
+        let mut rels = match self.relationships {
+            Relationships::Disk if on_disk => crate::rel_store::Writer::create(&rels_tmp).ok(),
+            _ => None,
+        };
+        let mut rels_failed = false;
         {
             let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
             let key = self.seal_key.as_deref();
@@ -5339,6 +5458,17 @@ impl NativeGraph {
                     WalOp::UpsertEdge(e) => {
                         let kind = kind_ids.get(&e.kind).copied().unwrap_or(u32::MAX);
                         checkpoint.edge(e, kind, pos, len, cached_bytes(e));
+                        if let Some(store) = rels.as_mut() {
+                            let record = crate::rel_store::RelRecord {
+                                from: e.from_id,
+                                to: e.to_id,
+                                offset: pos,
+                                len: u32::try_from(len).unwrap_or(u32::MAX),
+                                kind,
+                                weight: e.weight,
+                            };
+                            rels_failed |= store.push(e.id, &record).is_err();
+                        }
                         if on_disk {
                             landed.push((StampTarget::Edge(e.id), pos, len));
                         }
@@ -5361,6 +5491,7 @@ impl NativeGraph {
         // place leaves no checkpoint, never one of another log.
         let checkpoint_path = sidecar_path(&sink.path, crate::checkpoint::SIDECAR);
         crate::checkpoint::remove(&checkpoint_path)?;
+        crate::rel_store::remove(&rels_path)?;
         std::fs::rename(&tmp, &sink.path)?;
         // Without a checkpoint the store opens by reading its whole log, as
         // before: a failure to write one does not fail the compaction.
@@ -5373,11 +5504,30 @@ impl NativeGraph {
                 None => None,
             };
             if let Some(file) = opened {
+                let store = match (rels.take().filter(|_| !rels_failed), &inner.disk) {
+                    (Some(writer), Some(disk)) => {
+                        let edges = inner.edges.len() as u64;
+                        let at = (rels_tmp.as_path(), rels_path.as_path(), sink.path.as_path());
+                        Self::write_rels(writer, at, &file, disk, edges)
+                    }
+                    _ => None,
+                };
                 let state = Arc::make_mut(&mut inner);
+                let in_store = store.is_some();
+                if let Some(store) = store {
+                    state.edges = crate::edge_table::EdgeTable::with_base(store);
+                }
                 for (rec, offset, len) in landed {
+                    if in_store && matches!(rec, StampTarget::Edge(_)) {
+                        continue;
+                    }
                     state.spill(rec, Loc::new(&file, offset, len, 0));
                 }
             }
+        }
+        // A store not used is not left behind.
+        if rels.is_some() || rels_failed {
+            let _ = crate::rel_store::remove(&rels_tmp);
         }
         sink.file = std::fs::OpenOptions::new().append(true).open(&sink.path)?;
         // From here on the log is in the target format.
@@ -5403,6 +5553,35 @@ impl NativeGraph {
             bytes_before,
             bytes_after,
         })
+    }
+
+    /// Finish the relationship store `writer` of the log just compacted at
+    /// `log` (the third of `at`) under its temporary name (the first), put
+    /// it in place (the second) and open it, its records pointing into
+    /// `file`. `None`, and no store left, when that fails.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn write_rels(
+        writer: crate::rel_store::Writer,
+        (tmp, path, log): (&std::path::Path, &std::path::Path, &std::path::Path),
+        file: &Arc<LogFile>,
+        disk: &Arc<DiskValues>,
+        edges: u64,
+    ) -> Option<Arc<crate::rel_store::RelStore>> {
+        let opened = (|| {
+            let log = std::fs::File::open(log)?;
+            let len = log.metadata()?.len();
+            let fingerprint = crate::checkpoint::fingerprint(&log, len)?;
+            writer.finish(len, fingerprint)?;
+            std::fs::rename(tmp, path)?;
+            crate::rel_store::RelStore::open(path, file, disk, len, &fingerprint, edges).ok_or_else(
+                || std::io::Error::other("the relationship store just written does not open"),
+            )
+        })();
+        if opened.is_err() {
+            let _ = crate::rel_store::remove(tmp);
+            let _ = crate::rel_store::remove(path);
+        }
+        opened.ok()
     }
 
     /// Write `checkpoint` of the log just compacted at `log` to `path`.
@@ -6073,13 +6252,14 @@ fn prepared_pending(live: &Inner) -> CommitError {
 /// graph lock still holds valid data).
 /// Call `f` with each of `records` of `inner`, reading one kept on disk
 /// when its turn comes, past the cache, and letting it go after `f`.
-fn visit<'a, T: Stored + Clone + 'a>(
+fn visit<T: Stored + Clone, R: std::borrow::Borrow<Rec<T>>>(
     inner: &Inner,
-    records: impl Iterator<Item = &'a Rec<T>>,
+    records: impl Iterator<Item = R>,
     mut f: impl FnMut(&T),
 ) {
     let mut memo = ReadMemo::default();
     for rec in records {
+        let rec = rec.borrow();
         match rec {
             Rec::Mem(record) => f(record),
             Rec::Disk(..) => {

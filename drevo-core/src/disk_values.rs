@@ -26,6 +26,48 @@ pub enum Storage {
     Disk(ValueCache),
 }
 
+/// Where a durable graph opened with [`Storage::Disk`] keeps its
+/// relationships.
+///
+/// With [`Relationships::Disk`], a compaction writes every relationship to
+/// a store file next to the log (`<log>.rels`): one record of fixed size
+/// per relationship id, with its two ends, its kind and where its values
+/// are. The graph reads the records in pages through its [`ValueCache`],
+/// and keeps in memory only the relationships written since the last
+/// compaction. Each relationship still keeps its entries in the neighbour
+/// lists of its two ends in memory.
+///
+/// It takes effect for a graph with a log, opened with [`Storage::Disk`]
+/// and not encrypted; any other graph keeps its relationships in memory.
+///
+/// ```
+/// use drevo_core::native::{NativeGraph, Relationships, Storage, ValueCache};
+/// use drevo_core::wal_format::WalFormat;
+///
+/// let dir = std::env::temp_dir().join(format!("drevo_rels_doc_{}", std::process::id()));
+/// std::fs::create_dir_all(&dir).unwrap();
+/// let g = NativeGraph::open_durable_with_layout(
+///     dir.join("tracker.wal"),
+///     WalFormat::Json,
+///     Storage::Disk(ValueCache::new(64 << 20)),
+///     Relationships::Disk,
+/// )
+/// .unwrap();
+/// assert_eq!(g.relationships(), Relationships::Disk);
+/// # drop(g);
+/// # std::fs::remove_dir_all(&dir).unwrap();
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Relationships {
+    /// Every relationship's place in the graph is held in memory.
+    #[default]
+    Memory,
+    /// Relationships written before the last compaction are read from the
+    /// store file next to the log.
+    Disk,
+}
+
 /// A cache of record values read back from disk, within a byte budget.
 /// When it is full, a record not read since the last time the eviction
 /// passed it goes out first (the CLOCK approximation of least recently
@@ -117,6 +159,12 @@ mod on_disk {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // no file system there
     static NEXT_FILE: AtomicU64 = AtomicU64::new(1);
 
+    /// A new number for a file whose records are cached.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // no file system there
+    pub(crate) fn next_file_id() -> u64 {
+        NEXT_FILE.fetch_add(1, Ordering::Relaxed)
+    }
+
     /// A log file that records point into: a read handle on it, kept open
     /// while any record refers to it. A compaction renames a new log over
     /// the path; the old file stays readable through this handle until the
@@ -142,7 +190,7 @@ mod on_disk {
             cache: &Arc<DiskValues>,
         ) -> std::io::Result<Arc<Self>> {
             Ok(Arc::new(LogFile {
-                id: NEXT_FILE.fetch_add(1, Ordering::Relaxed),
+                id: next_file_id(),
                 file: std::fs::File::open(path)?,
                 format,
                 key,
@@ -275,7 +323,7 @@ mod on_disk {
         fn from_cached(c: &Cached) -> Option<Arc<Self>> {
             match c {
                 Cached::Node(n) => Some(Arc::clone(n)),
-                Cached::Edge(_) => None,
+                Cached::Edge(_) | Cached::Page(_) => None,
             }
         }
         fn heap_bytes(&self) -> usize {
@@ -302,7 +350,7 @@ mod on_disk {
         fn from_cached(c: &Cached) -> Option<Arc<Self>> {
             match c {
                 Cached::Edge(e) => Some(Arc::clone(e)),
-                Cached::Node(_) => None,
+                Cached::Node(_) | Cached::Page(_) => None,
             }
         }
         fn heap_bytes(&self) -> usize {
@@ -348,10 +396,11 @@ mod on_disk {
         ops: Vec<Option<WalOp>>,
     }
 
-    /// A cached record.
+    /// A cached record, or a page of a store file.
     pub(crate) enum Cached {
         Node(Arc<Node>),
         Edge(Arc<Edge>),
+        Page(Arc<[u8]>),
     }
 
     impl Cached {
@@ -367,6 +416,7 @@ mod on_disk {
             match self {
                 Cached::Node(n) => n.heap_bytes(),
                 Cached::Edge(e) => e.heap_bytes(),
+                Cached::Page(p) => p.len(),
             }
         }
     }
@@ -642,9 +692,47 @@ mod on_disk {
             op.and_then(T::from_op)
         }
 
+        /// Page `page` of the store file numbered `file`, from the cache or
+        /// read by `load`. `None` when `load` finds no page that checks
+        /// (counted).
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // no file system there
+        pub(crate) fn page(
+            &self,
+            file: u64,
+            page: u64,
+            load: impl FnOnce() -> Option<Vec<u8>>,
+        ) -> Option<Arc<[u8]>> {
+            // A page is keyed past every op index of a log record.
+            let key = (file, page, u32::MAX);
+            {
+                let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = lru.entries.get_mut(&key) {
+                    if let Cached::Page(p) = &entry.value {
+                        entry.used = true;
+                        self.hits.fetch_add(1, Ordering::Relaxed);
+                        return Some(Arc::clone(p));
+                    }
+                }
+            }
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            let Some(bytes) = load() else {
+                self.read_errors.fetch_add(1, Ordering::Relaxed);
+                return None;
+            };
+            let found: Arc<[u8]> = Arc::from(bytes);
+            let bytes = found.len() + ENTRY_OVERHEAD;
+            let capacity = self.capacity();
+            if bytes <= capacity {
+                let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+                lru.insert(key, Cached::Page(Arc::clone(&found)), bytes, true);
+                lru.evict_to(capacity);
+            }
+            Some(found)
+        }
+
         /// Drop every record read from log file `file`: nothing points
         /// into it any more.
-        fn forget_file(&self, file: u64) {
+        pub(crate) fn forget_file(&self, file: u64) {
             let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
             let Lru {
                 entries,
