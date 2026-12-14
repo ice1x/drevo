@@ -8,6 +8,25 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Added
 
+- **Neighbour lists on disk in a store file** (issue #971, phase 3 of
+  `docs/rfc-page-store.md`). With `Relationships::Disk`, every compaction
+  also writes `<log>.adj`: each node's outgoing and incoming lists, in the
+  order the graph keeps them (kind, then neighbour), 20-byte entries in
+  8 KB pages behind an index of 16-byte records by node id, every page with
+  a SHA-256. The graph reads a node's lists through the value cache, usually
+  from one page; a list changed after the compaction is copied into memory
+  and changed there until the next one. The lists are written before the
+  new log replaces the old one, so a page that cannot be read fails the
+  compaction with the old log in place. A relationship then keeps 17 bytes
+  in memory (its version stamp) instead of 59. On the #927 graph at scale 4
+  (452,000 relationships, cache 128 MB) the heap of an open database is
+  20.5 MB instead of 60.2 MB with relationships in memory; it opens in
+  0.52 s; a fan-out from every node takes 0.10 to 0.12 s instead of 0.03 s,
+  a two-hop walk from a quarter of the nodes 0.08 s instead of 0.07 s, and
+  a compaction about the same 3.1 s; the file takes 19 MB. A restore
+  removes a neighbour store left in the target directory. No new API: the
+  same option as phase 2, still library only.
+
 - **Relationships on disk in a store file** (issue #969, phase 2 of
   `docs/rfc-page-store.md`). A graph opened on disk with
   `Relationships::Disk` keeps, after a compaction, every relationship in

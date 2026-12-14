@@ -70,45 +70,7 @@ use crate::disk_values::{DataShare, DiskValues, ReadMemo, Rec, Stored};
 use crate::disk_values::{Loc, LogFile};
 pub use crate::disk_values::{Relationships, Storage, ValueCache, ValueCacheStats};
 
-/// A denormalized adjacency entry: the incident edge, the node at its other
-/// end, and that edge's kind interned to a `u32`. Storing the neighbour id and
-/// kind inline is what lets a fan-out avoid a second map lookup per edge.
-///
-/// Packed to 4-byte alignment: 20 bytes instead of 24, in two lists per
-/// edge. Fields are read by value, never by reference.
-#[derive(Clone, Copy, Debug)]
-#[repr(C, packed(4))]
-struct AdjEntry {
-    edge_id: u64,
-    neighbor_id: u64,
-    kind_id: u32,
-}
-
-const _: () = assert!(std::mem::size_of::<AdjEntry>() == 20);
-
-/// The total order every adjacency list is kept in: interned kind first - so a
-/// relationship-type filter is one contiguous run - then neighbour id, then
-/// edge id as a stable tie-break. Maintaining this lets a kind-filtered fan-out
-/// binary-search its run instead of scanning every incident edge.
-fn adj_sort_key(e: &AdjEntry) -> (u32, u64, u64) {
-    (e.kind_id, e.neighbor_id, e.edge_id)
-}
-
-/// Insert `entry` into a kind-sorted adjacency list at the position that keeps
-/// [`adj_sort_key`] ordering. Degrees are small, so the `insert` shift is cheap.
-fn insert_adj_sorted(v: &mut Vec<AdjEntry>, entry: AdjEntry) {
-    let key = adj_sort_key(&entry);
-    let pos = v.partition_point(|e| adj_sort_key(e) < key);
-    v.insert(pos, entry);
-}
-
-/// The contiguous sub-slice of a kind-sorted adjacency list whose entries have
-/// `kind_id == kind`, located by two binary searches (`O(log n)` to the run).
-fn kind_run(v: &[AdjEntry], kind: u32) -> &[AdjEntry] {
-    let start = v.partition_point(|e| e.kind_id < kind);
-    let end = v.partition_point(|e| e.kind_id <= kind);
-    &v[start..end]
-}
+use crate::adjacency::{adj_sort_key, insert_adj_sorted, kind_run, AdjEntry, AdjTable};
 
 /// Interior state of a [`NativeGraph`]. Held behind `Arc` so a snapshot is a
 /// cheap clone and writers copy-on-write via [`Arc::make_mut`]. `Clone` is what
@@ -131,9 +93,9 @@ struct Inner {
     /// one dropped (the graph or a snapshot) gives the share back.
     disk_share: Option<Arc<DataShare>>,
     /// `from_id → entries` (neighbour = the edge's `to_id`), insertion order.
-    out_adj: crate::dense_map::DenseMap<Vec<AdjEntry>>,
+    out_adj: AdjTable,
     /// `to_id → entries` (neighbour = the edge's `from_id`), insertion order.
-    in_adj: crate::dense_map::DenseMap<Vec<AdjEntry>>,
+    in_adj: AdjTable,
     /// `title → ids of the nodes with that title`, ascending. Titles are
     /// ordinary values; any number of nodes may share one. Each set is
     /// behind `Arc`, as below: a transaction's copy of `Inner` shares them,
@@ -299,14 +261,14 @@ impl Inner {
     fn for_each_incident<F: FnMut(&AdjEntry)>(&self, node_id: u64, direction: Direction, mut f: F) {
         if matches!(direction, Direction::Outgoing | Direction::Both) {
             if let Some(v) = self.out_adj.get(&node_id) {
-                for e in v {
+                for e in v.iter() {
                     f(e);
                 }
             }
         }
         if matches!(direction, Direction::Incoming | Direction::Both) {
             if let Some(v) = self.in_adj.get(&node_id) {
-                for e in v {
+                for e in v.iter() {
                     // Under `Both`, the outgoing pass already emitted any
                     // self-loop; skip its mirror here to keep `Drevo`'s count.
                     if matches!(direction, Direction::Both) && e.neighbor_id == node_id {
@@ -331,14 +293,14 @@ impl Inner {
     ) {
         if matches!(direction, Direction::Outgoing | Direction::Both) {
             if let Some(v) = self.out_adj.get(&node_id) {
-                for e in kind_run(v, kind_id) {
+                for e in kind_run(&v, kind_id) {
                     f(e);
                 }
             }
         }
         if matches!(direction, Direction::Incoming | Direction::Both) {
             if let Some(v) = self.in_adj.get(&node_id) {
-                for e in kind_run(v, kind_id) {
+                for e in kind_run(&v, kind_id) {
                     if matches!(direction, Direction::Both) && e.neighbor_id == node_id {
                         continue;
                     }
@@ -505,14 +467,24 @@ impl Inner {
         file: &Arc<LogFile>,
         disk: &Arc<DiskValues>,
         rels: Option<Arc<crate::rel_store::RelStore>>,
+        adj: Option<Arc<crate::adj_store::AdjStore>>,
     ) -> Option<Inner> {
+        use crate::adj_store::Way;
         use crate::checkpoint::Entry;
         let head = &checkpoint.head;
         let in_store = rels.is_some();
+        let lists_in_store = adj.is_some();
         let mut inner = Inner {
             disk: Some(Arc::clone(disk)),
             edges: rels
                 .map(crate::edge_table::EdgeTable::with_base)
+                .unwrap_or_default(),
+            out_adj: adj
+                .clone()
+                .map(|s| AdjTable::with_base(s, Way::Out))
+                .unwrap_or_default(),
+            in_adj: adj
+                .map(|s| AdjTable::with_base(s, Way::In))
                 .unwrap_or_default(),
             ..Inner::default()
         };
@@ -530,6 +502,9 @@ impl Inner {
                 if !in_store {
                     let loc = Loc::new(file, e.offset, u64::from(e.len), 0);
                     inner.edges.insert(e.id, Rec::Disk(loc, e.from));
+                }
+                if lists_in_store {
+                    return;
                 }
                 inner.out_adj.entry_or_default(e.from).push(AdjEntry {
                     edge_id: e.id,
@@ -1356,6 +1331,15 @@ fn unreadable_page(page: u64) -> CoreError {
     std::io::Error::new(
         std::io::ErrorKind::InvalidData,
         format!("page {page} of the relationship store cannot be read or does not check"),
+    )
+    .into()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn unreadable_list_page(page: u64) -> CoreError {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("page {page} of the neighbour store cannot be read or does not check"),
     )
     .into()
 }
@@ -5170,7 +5154,18 @@ impl NativeGraph {
                         ),
                         _ => None,
                     };
-                    let loaded = Inner::from_checkpoint(&checkpoint, &file, &disk, rels)?;
+                    let adj = match relationships {
+                        Relationships::Disk => crate::adj_store::AdjStore::open(
+                            &sidecar_path(path, crate::adj_store::SIDECAR),
+                            &disk,
+                            head.log_len,
+                            &head.fingerprint,
+                            head.nodes,
+                            head.edges,
+                        ),
+                        _ => None,
+                    };
+                    let loaded = Inner::from_checkpoint(&checkpoint, &file, &disk, rels, adj)?;
                     Some((loaded, file))
                 });
                 if let Some((loaded, file)) = loaded {
@@ -5487,12 +5482,42 @@ impl NativeGraph {
                 .map_err(|e| std::io::Error::other(e.to_string()))?
                 .sync_all()?;
         }
+        // With relationships on disk, the neighbour lists are written next,
+        // before the new log replaces the old one: a list that cannot be
+        // read fails the compaction while the old log is still in place.
+        let adj_path = sidecar_path(&sink.path, crate::adj_store::SIDECAR);
+        let adj_tmp = sidecar_path(&sink.path, "adj.tmp");
+        let adj_written = match self.relationships {
+            Relationships::Disk if on_disk => {
+                let written = Self::write_adj(&inner, &tmp, &adj_tmp);
+                if written.is_err() {
+                    let _ = crate::adj_store::remove(&adj_tmp);
+                }
+                Some(written?)
+            }
+            _ => None,
+        };
         // The old checkpoint goes first: a crash before the new one is in
         // place leaves no checkpoint, never one of another log.
         let checkpoint_path = sidecar_path(&sink.path, crate::checkpoint::SIDECAR);
         crate::checkpoint::remove(&checkpoint_path)?;
         crate::rel_store::remove(&rels_path)?;
+        crate::adj_store::remove(&adj_path)?;
         std::fs::rename(&tmp, &sink.path)?;
+        // Not in place: the lists stay as they are, in memory or in the
+        // store the graph read them from, which stays open.
+        let adj = adj_written.and_then(|(len, fingerprint)| {
+            std::fs::rename(&adj_tmp, &adj_path).ok()?;
+            crate::adj_store::AdjStore::open(
+                &adj_path,
+                inner.disk.as_ref()?,
+                len,
+                &fingerprint,
+                inner.nodes.len() as u64,
+                inner.edges.len() as u64,
+            )
+        });
+        let _ = crate::adj_store::remove(&adj_tmp);
         // Without a checkpoint the store opens by reading its whole log, as
         // before: a failure to write one does not fail the compaction.
         let _ = self.write_checkpoint(&inner, checkpoint, &checkpoint_path, &sink.path, target);
@@ -5529,6 +5554,11 @@ impl NativeGraph {
         if rels.is_some() || rels_failed {
             let _ = crate::rel_store::remove(&rels_tmp);
         }
+        if let Some(store) = adj {
+            let state = Arc::make_mut(&mut inner);
+            state.out_adj = AdjTable::with_base(Arc::clone(&store), crate::adj_store::Way::Out);
+            state.in_adj = AdjTable::with_base(store, crate::adj_store::Way::In);
+        }
         sink.file = std::fs::OpenOptions::new().append(true).open(&sink.path)?;
         // From here on the log is in the target format.
         sink.format = target;
@@ -5553,6 +5583,53 @@ impl NativeGraph {
             bytes_before,
             bytes_after,
         })
+    }
+
+    /// Write the neighbour lists of `inner` to `path` for the compacted log
+    /// at `log`, not yet in place. Returns the log's length and fingerprint,
+    /// which the store is tied to.
+    ///
+    /// # Errors
+    /// [`CoreError::Io`] when the file cannot be written, or a list cannot
+    /// be read from the store the graph has now.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn write_adj(
+        inner: &Inner,
+        log: &std::path::Path,
+        path: &std::path::Path,
+    ) -> Result<(u64, [u8; 32])> {
+        if inner.out_adj.lost() || inner.in_adj.lost() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "a neighbour list changed whose stored copy could not be read",
+            )
+            .into());
+        }
+        let mut ids: Vec<u64> = inner.nodes.keys().collect();
+        ids.sort_unstable();
+        let last = ids.last().copied().unwrap_or(0);
+        let mut writer = crate::adj_store::Writer::create(path, last)?;
+        let (mut out_memo, mut in_memo) = Default::default();
+        for id in ids {
+            let out = inner
+                .out_adj
+                .try_get_in_pass(&id, &mut out_memo)
+                .map_err(unreadable_list_page)?;
+            let inc = inner
+                .in_adj
+                .try_get_in_pass(&id, &mut in_memo)
+                .map_err(unreadable_list_page)?;
+            writer.push(
+                id,
+                out.as_deref().unwrap_or(&[]),
+                inc.as_deref().unwrap_or(&[]),
+            )?;
+        }
+        let log = std::fs::File::open(log)?;
+        let len = log.metadata()?.len();
+        let fingerprint = crate::checkpoint::fingerprint(&log, len)?;
+        writer.finish(len, fingerprint)?;
+        Ok((len, fingerprint))
     }
 
     /// Finish the relationship store `writer` of the log just compacted at
@@ -5756,8 +5833,8 @@ impl NativeGraph {
             }
         }
 
-        let out_rows: u64 = inner.out_adj.values().map(|v| v.len() as u64).sum();
-        let in_rows: u64 = inner.in_adj.values().map(|v| v.len() as u64).sum();
+        let out_rows: u64 = inner.out_adj.rows();
+        let in_rows: u64 = inner.in_adj.rows();
         let title_bytes: u64 = inner
             .titles
             .iter()

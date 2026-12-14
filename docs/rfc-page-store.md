@@ -1,7 +1,7 @@
 # RFC: Relationships on disk in a page store
 
-**Status:** accepted 2026-12-13, decisions D1 to D5 taken (section 7). Phases 1 and 2
-done (issues #967, #969); phase 3 is next.
+**Status:** accepted 2026-12-13, decisions D1 to D5 taken (section 7). Phases 1 to 3
+done (issues #967, #969, #971); phase 4 is next.
 
 **Follows:** [RFC: Disk-backed storage mode](https://github.com/ice1x/drevo/pull/938), whose
 phases 1 to 3 shipped: record values on disk behind one cache (`DREVO_STORAGE=disk`), storage
@@ -221,7 +221,18 @@ close to today's speed; a store larger than its cache traverses from disk, as Ne
    relationship instead of 100, open 0.6 s and fan-out unchanged, reading
    relationships with their values from cold pages about 40% slower, compaction 3.2 s
    instead of 2.8 s. Library only (`Relationships::Disk`); the server's option is phase 4.
-3. `adj.store`: neighbour lists leave memory.
+3. `adj.store`: neighbour lists leave memory. Done (issue #971), in the shape of phase
+   2: `<log>.adj` is written whole by every compaction, before the new log replaces
+   the old one (a page that cannot be read fails the compaction with the old log in
+   place). Each node's outgoing then incoming list, 20-byte entries in kind and
+   neighbour order, 408 to a page, behind an index of 16-byte records by node id (start,
+   outgoing length, incoming length), 510 to a page. Instead of moving a list that
+   outgrows its block, a list changed after a compaction is copied into memory whole
+   and written back by the next compaction. A relationship keeps its 16-byte stamp in
+   memory and nothing else. On the #927 graph at scale 4: heap 20.5 MB instead of
+   60.2 MB with everything in memory, open 0.52 s, fan-out from every node 0.10 to
+   0.12 s instead of 0.03 s, a two-hop walk from a quarter of the nodes 0.08 s instead
+   of 0.07 s, compaction 3.1 s, file 19 MB.
 4. Options in Cypher, server, library and web UI; docs.
 5. Vacuum (4.8), if D5 is taken.
 6. (Only if measured) nodes on disk, index images at checkpoints.
