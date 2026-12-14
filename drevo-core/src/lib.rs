@@ -67,6 +67,9 @@
 //!   numbers outside transactions.
 
 #[cfg(not(target_arch = "wasm32"))]
+mod adj_store;
+mod adjacency;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod backup;
 pub mod bm25;
 #[cfg(not(target_arch = "wasm32"))]

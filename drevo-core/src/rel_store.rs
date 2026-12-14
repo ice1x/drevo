@@ -44,7 +44,7 @@ pub(crate) const RECORD: usize = 40;
 const PER_PAGE: u64 = 204;
 
 /// Where a page's checksum starts: after its records.
-const SUM_AT: usize = PER_PAGE as usize * RECORD;
+pub(crate) const SUM_AT: usize = PER_PAGE as usize * RECORD;
 
 const _: () = assert!(SUM_AT + 32 == PAGE);
 
@@ -108,9 +108,15 @@ fn place(id: u64) -> (u64, usize) {
 
 /// Whether `page` holds records that check: its checksum is the SHA-256 of
 /// its records, or it is all zeros (a page never written).
-fn page_checks(page: &[u8]) -> bool {
+pub(crate) fn page_checks(page: &[u8]) -> bool {
     let sum: [u8; 32] = Sha256::digest(&page[..SUM_AT]).into();
     page[SUM_AT..] == sum || page.iter().all(|b| *b == 0)
+}
+
+/// Put the SHA-256 of `page`'s records at its end.
+pub(crate) fn seal_page(page: &mut [u8]) {
+    let sum: [u8; 32] = Sha256::digest(&page[..SUM_AT]).into();
+    page[SUM_AT..].copy_from_slice(&sum);
 }
 
 /// What the store says about one id.
@@ -301,8 +307,7 @@ impl Head {
         page[32..64].copy_from_slice(&self.fingerprint);
         page[64..72].copy_from_slice(&self.edges.to_le_bytes());
         page[72..80].copy_from_slice(&self.last_id.to_le_bytes());
-        let sum: [u8; 32] = Sha256::digest(&page[..SUM_AT]).into();
-        page[SUM_AT..].copy_from_slice(&sum);
+        seal_page(&mut page);
         page
     }
 
@@ -386,8 +391,7 @@ impl Writer {
         if self.at == 0 {
             return Ok(());
         }
-        let sum: [u8; 32] = Sha256::digest(&self.page[..SUM_AT]).into();
-        self.page[SUM_AT..].copy_from_slice(&sum);
+        seal_page(&mut self.page);
         self.file.seek(SeekFrom::Start(self.at * PAGE as u64))?;
         self.file.write_all(&self.page)?;
         self.page.fill(0);
