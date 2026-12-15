@@ -51,6 +51,8 @@ const ORIGIN_FILE: &str = "origin.json";
 const TOMBSTONES_FILE: &str = "tombstones.json";
 const STAMPS_FILE: &str = "stamps.jsonl";
 const SEQUENCES_FILE: &str = "sequences.json";
+/// The free ids and the id epoch, kept once a vacuum ran.
+const IDS_FILE: &str = "ids";
 
 /// Names an extra file may not take.
 const RESERVED: &[&str] = &[
@@ -61,6 +63,7 @@ const RESERVED: &[&str] = &[
     TOMBSTONES_FILE,
     STAMPS_FILE,
     SEQUENCES_FILE,
+    IDS_FILE,
     "native.wal.lock",
 ];
 
@@ -358,6 +361,9 @@ impl NativeGraph {
         files.push(write_file(dir, TOMBSTONES_FILE, &snapshot.tombstones)?);
         files.push(write_file(dir, STAMPS_FILE, &snapshot.stamps)?);
         files.push(write_file(dir, SEQUENCES_FILE, &snapshot.sequences)?);
+        if let Some(ids) = &snapshot.ids {
+            files.push(write_file(dir, IDS_FILE, ids)?);
+        }
         for (name, bytes) in &options.extra_files {
             files.push(write_file(dir, name, bytes)?);
         }
@@ -487,7 +493,15 @@ pub fn restore<P: AsRef<Path>>(chain: &[P], wal_path: &Path) -> Result<RestoreRe
     // called); an extra file of the layers above comes back under its own
     // name, for those layers to place.
     let target = |name: &str| {
-        if [ORIGIN_FILE, TOMBSTONES_FILE, STAMPS_FILE, SEQUENCES_FILE].contains(&name) {
+        if [
+            ORIGIN_FILE,
+            TOMBSTONES_FILE,
+            STAMPS_FILE,
+            SEQUENCES_FILE,
+            IDS_FILE,
+        ]
+        .contains(&name)
+        {
             crate::native::sidecar_path(wal_path, name)
         } else {
             wal_path.with_file_name(name)

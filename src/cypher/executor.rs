@@ -1607,6 +1607,7 @@ pub const READ_PROCEDURES: &[&str] = &[
     "drevo.similarity.neighbours",
     "drevo.spatial.nearest",
     "drevo.stableMatching",
+    "drevo.storage.ids",
     "drevo.text.fuzzy",
     "drevo.triangles",
     "drevo.tx.listPrepared",
@@ -2314,6 +2315,7 @@ fn validate_clause_supported(clause: &Clause) -> ExecResultT<()> {
                           drevo.tx.prepare, drevo.tx.commitPrepared, \
                           drevo.tx.rollbackPrepared, drevo.tx.listPrepared, \
                           drevo.tx.heuristicRollback, \
+                          drevo.storage.ids, drevo.storage.vacuum, \
                           drevo.semantic.registerRel, drevo.semantic.queryRel, \
                           drevo.semantic.reindexRel, drevo.cypher.fromText, \
                           db.index.vector.queryNodes, db.index.fulltext.queryNodes, \
@@ -4374,7 +4376,8 @@ impl<'a> Executor<'a> {
             "drevo.tx.commitPrepared"
             | "drevo.tx.rollbackPrepared"
             | "drevo.tx.heuristicRollback"
-            | "drevo.tx.listPrepared" => {
+            | "drevo.tx.listPrepared"
+            | "drevo.storage.vacuum" => {
                 if !r.context.has_dbms(Action::ExecuteAdminProcedures) {
                     return Err(ExecError::Forbidden {
                         message: format!(
@@ -11740,6 +11743,57 @@ impl<'a> Executor<'a> {
             .collect())
     }
 
+    /// `CALL drevo.storage.vacuum() YIELD nodeIds, relationshipIds, epoch`:
+    /// the ids of deleted records become reusable, lowest first, and the id
+    /// epoch goes up by one (`NativeGraph::vacuum_ids`). Runs outside a
+    /// transaction, and only while no other is open or prepared.
+    fn proc_storage_vacuum(&self, span: Span) -> ExecResultT<Vec<Vec<Value>>> {
+        const NAME: &str = "drevo.storage.vacuum";
+        self.outside_transaction(NAME, span)?;
+        let svc = self
+            .native_semantic
+            .ok_or_else(|| Self::engine_capability(NAME))?;
+        match svc.graph().vacuum_ids() {
+            Ok(freed) => {
+                #[cfg(feature = "http")]
+                tracing::warn!(
+                    node_ids = freed.node_ids,
+                    relationship_ids = freed.relationship_ids,
+                    epoch = freed.epoch,
+                    "ids of deleted records are reused from now on: an id kept from \
+                     an earlier epoch may name another record"
+                );
+                Ok(vec![reusable_ids_row(
+                    freed.node_ids,
+                    freed.relationship_ids,
+                    freed.epoch,
+                )])
+            }
+            Err(crate::native::VacuumError::ReadOnly) => {
+                Err(ExecError::Storage(DrevoError::ReadOnly))
+            }
+            Err(crate::native::VacuumError::Core(e)) => Err(ExecError::Storage(e.into())),
+            Err(e) => Err(ExecError::InvalidProcedureCall {
+                name: NAME.to_string(),
+                message: e.to_string(),
+                span,
+            }),
+        }
+    }
+
+    /// `CALL drevo.storage.ids() YIELD epoch, nodeIds, relationshipIds`: the
+    /// id epoch and how many freed ids are left to hand out.
+    fn proc_storage_ids(&self) -> ExecResultT<Vec<Vec<Value>>> {
+        let svc = self
+            .native_semantic
+            .ok_or_else(|| Self::engine_capability("drevo.storage.ids"))?;
+        let ids = svc.graph().reusable_ids();
+        let mut row = reusable_ids_row(ids.node_ids, ids.relationship_ids, ids.epoch);
+        // `drevo.storage.ids` puts the epoch first.
+        row.rotate_right(1);
+        Ok(vec![row])
+    }
+
     /// `CALL drevo.tx.heuristicRollback($gid) YIELD gid` (#556) - an operator
     /// rolls back an abandoned prepared transaction *heuristically*: unlike
     /// `rollbackPrepared`, the outcome is remembered, so the coordinator's late
@@ -13765,6 +13819,8 @@ impl<'a> Executor<'a> {
             "drevo.semantic.reindexRel" => self.proc_semantic_reindex_rel(args, span),
             "drevo.semantic.status" => self.proc_semantic_status(args, span),
             "drevo.tx.listPrepared" => self.proc_tx_list_prepared(span),
+            "drevo.storage.vacuum" => self.proc_storage_vacuum(span),
+            "drevo.storage.ids" => self.proc_storage_ids(),
             name if name.starts_with("apoc.trigger.") => self.proc_trigger(name, args, span),
             "drevo.sequence.create" | "drevo.sequence.drop" | "drevo.sequence.list" => {
                 self.proc_sequence(name, args, span)
@@ -16586,6 +16642,8 @@ const PROCEDURE_NAMES: &[&str] = &[
     "drevo.similarity.neighbours",
     "drevo.spatial.nearest",
     "drevo.stableMatching",
+    "drevo.storage.ids",
+    "drevo.storage.vacuum",
     "drevo.text.fuzzy",
     "drevo.triangles",
     "drevo.tx.commitPrepared",
@@ -16651,6 +16709,8 @@ fn procedure_columns(name: &str) -> Option<&'static [&'static str]> {
         // embedded" from "writes landed, embeddings missing". #266 adds
         // `target_kind` (node|relationship) so rel targets are distinguishable.
         "drevo.tx.listPrepared" => Some(&["gid", "preparedAt", "opCount"]),
+        "drevo.storage.vacuum" => Some(&["nodeIds", "relationshipIds", "epoch"]),
+        "drevo.storage.ids" => Some(&["epoch", "nodeIds", "relationshipIds"]),
         "drevo.indexes.secondary" | "drevo.indexes.setSecondary" => Some(&["enabled"]),
         "drevo.sequence.create" | "drevo.sequence.drop" | "drevo.sequence.list" => {
             Some(&["name", "start", "step", "current"])
@@ -17010,6 +17070,12 @@ fn trigger_row(trigger: &crate::trigger::Trigger, installed: bool) -> Vec<Value>
     ]
 }
 
+/// `[nodeIds, relationshipIds, epoch]` of the id vacuum's procedures.
+fn reusable_ids_row(nodes: u64, relationships: u64, epoch: u64) -> Vec<Value> {
+    let int = |n: u64| Value::Integer(i64::try_from(n).unwrap_or(i64::MAX));
+    vec![int(nodes), int(relationships), int(epoch)]
+}
+
 fn procedure_arity(name: &str) -> usize {
     match name {
         // db.vector.query(label, property, query, k)
@@ -17039,6 +17105,8 @@ fn procedure_arity(name: &str) -> usize {
         "drevo.semantic.status" => 0,
         // Two-phase commit (#556): listPrepared(); the others take the gid.
         "drevo.tx.listPrepared" => 0,
+        // The id vacuum (page store RFC, section 4.8): no arguments.
+        "drevo.storage.vacuum" | "drevo.storage.ids" => 0,
         "drevo.indexes.secondary" => 0,
         "drevo.indexes.setSecondary" => 1,
         // install(db, name, statement, selector[, config]) / add(name,

@@ -23,6 +23,8 @@ pub(crate) const TOMBSTONES: &[u8] = b"drevo tombstones";
 pub(crate) const STAMPS: &[u8] = b"drevo stamps";
 /// The context `sequences.json` is sealed under.
 pub(crate) const SEQUENCES: &[u8] = b"drevo sequences";
+/// The context `<log>.ids` is sealed under.
+pub(crate) const FREE_IDS: &[u8] = b"drevo free ids";
 
 fn invalid(path: &Path, what: &str) -> std::io::Error {
     std::io::Error::new(
