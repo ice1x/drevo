@@ -1,7 +1,7 @@
 # RFC: Relationships on disk in a page store
 
-**Status:** accepted 2026-12-13, decisions D1 to D5 taken (section 7). Phases 1 to 3
-done (issues #967, #969, #971); phase 4 is next.
+**Status:** accepted 2026-12-13, decisions D1 to D5 taken (section 7). Phases 1 to 4
+done (issues #967, #969, #971, #973); phase 5 (vacuum) is next.
 
 **Follows:** [RFC: Disk-backed storage mode](https://github.com/ice1x/drevo/pull/938), whose
 phases 1 to 3 shipped: record values on disk behind one cache (`DREVO_STORAGE=disk`), storage
@@ -193,7 +193,8 @@ close to today's speed; a store larger than its cache traverses from disk, as Ne
 - **D3. Adjacency layout.** Blocks per node (proposed above, one read per fan-out) or chains as
   in Neo4j's record format (simpler writes, one read per relationship). Taken: blocks per node.
 - **D4. Default.** Relationships on disk by default for new disk databases (`DREVO_RELATIONSHIPS`
-  unset means `disk`), existing ones unchanged. Taken: yes.
+  unset means `disk`), existing ones unchanged. Taken: yes. Changed 2026-12-15: existing
+  databases on disk take the default too, as nothing converts (phase 4).
 
 - **D5. Vacuum.** Offer the explicit vacuum of 4.8 (ids reused after a safe horizon, with an id
   epoch and a warning), or never reuse ids. Taken: offer it, as its own phase; without a call
@@ -233,7 +234,15 @@ close to today's speed; a store larger than its cache traverses from disk, as Ne
    60.2 MB with everything in memory, open 0.52 s, fan-out from every node 0.10 to
    0.12 s instead of 0.03 s, a two-hop walk from a quarter of the nodes 0.08 s instead
    of 0.07 s, compaction 3.1 s, file 19 MB.
-4. Options in Cypher, server, library and web UI; docs.
+4. Options in Cypher, server, library and web UI; docs. Done (issue #973):
+   `DREVO_RELATIONSHIPS=memory|disk`, `disk` unless set; `CREATE DATABASE ... OPTIONS
+   {storage: 'disk', relationships: ...}`, kept in `storage.json`; `POST /databases` takes
+   both, `GET /databases` reports each database's `layout`; the Web UI's New database
+   dialog offers both and its Storage panel shows the layout. D4 changed in one point,
+   decided 2026-12-15: the default applies to every database on disk, those created
+   before included, since phases 2 and 3 need no conversion and an earlier version
+   opens such a database (section 6 assumed a format change). `drevo.info()` stays
+   build information; the layout is in `GET /databases`.
 5. Vacuum (4.8), if D5 is taken.
 6. (Only if measured) nodes on disk, index images at checkpoints.
 

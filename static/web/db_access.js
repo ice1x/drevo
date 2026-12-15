@@ -1,6 +1,7 @@
 // drevo browser - pure helpers for database access in the top bar: whether
 // the active database is read-only, how each one is labelled in the picker,
-// and which write actions stay available. DOM-free so they can be
+// which write actions stay available, where a database keeps its data, and
+// what the New database dialog sends. DOM-free so they can be
 // unit-tested under `node --test` (see db_access.test.js).
 //
 // UMD: attaches to the global `DrevoDbAccess` in the browser (loaded before
@@ -43,5 +44,39 @@
     return null;
   }
 
-  return { READ_ONLY, isReadOnly, optionLabel, canCreateDatabases, writeBlockedReason };
+  // Where `name` keeps the values of its records and its relationships, from
+  // the `layout` of a GET /databases answer
+  // (`{name: {storage: "memory" | "disk", relationships: "memory" | "disk"}}`),
+  // or null when the server does not report it.
+  function layoutText(info, name) {
+    const layout = info && info.layout && typeof info.layout === "object" ? info.layout[name] : null;
+    if (!layout) return null;
+    if (layout.storage !== "disk") return "everything in memory";
+    return layout.relationships === "disk"
+      ? "values and relationships on disk"
+      : "values on disk, relationships in memory";
+  }
+
+  // The body of POST /databases for the New database dialog: the name, and
+  // `storage` / `relationships` only where a choice was made ("" leaves it to
+  // the server). Relationships are a choice for a database on disk only.
+  // null for an empty name.
+  function createRequest(name, storage, relationships) {
+    const trimmed = (name || "").trim();
+    if (!trimmed) return null;
+    const body = { name: trimmed };
+    if (storage) body.storage = storage;
+    if (storage === "disk" && relationships) body.relationships = relationships;
+    return body;
+  }
+
+  return {
+    READ_ONLY,
+    isReadOnly,
+    optionLabel,
+    canCreateDatabases,
+    writeBlockedReason,
+    layoutText,
+    createRequest,
+  };
 });

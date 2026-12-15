@@ -908,6 +908,16 @@ body {
   font: inherit;
 }
 .settings-field input:focus { outline: none; border-color: var(--accent); }
+.settings-field select {
+  padding: 0.4rem 0.5rem;
+  border-radius: var(--radius);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elev);
+  color: var(--text);
+  font: inherit;
+}
+.settings-field select:disabled { opacity: 0.6; }
+.newdb-dialog { width: min(26rem, 92vw); }
 .settings-msg { margin: 0.2rem 0 0; font-size: 0.85rem; color: var(--accent); }
 .settings-msg-error { color: var(--danger, #c0392b); }
 

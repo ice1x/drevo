@@ -185,6 +185,45 @@
     </div>
   </div>
 
+  <!-- New database dialog (modal overlay). Opened from the + next to the
+       database picker; sends POST /databases with the name and, where chosen,
+       where the database keeps its values and (on disk) its relationships. -->
+  <div id="newdb-modal" class="storage-modal" hidden aria-hidden="true"
+       role="dialog" aria-modal="true" aria-labelledby="newdb-title">
+    <div class="storage-dialog newdb-dialog" role="document">
+      <header class="storage-head">
+        <h2 id="newdb-title">New database</h2>
+        <button type="button" id="newdb-close" class="storage-close"
+                title="Close" aria-label="Close new database dialog">✕</button>
+      </header>
+      <form id="newdb-form" class="storage-body settings-form">
+        <label class="settings-field">
+          <span>Name (A-Z, 0-9, _-)</span>
+          <input type="text" id="newdb-name" required autocomplete="off" spellcheck="false" />
+        </label>
+        <label class="settings-field">
+          <span>Values of records</span>
+          <select id="newdb-storage">
+            <option value="">Server default</option>
+            <option value="memory">In memory</option>
+            <option value="disk">On disk</option>
+          </select>
+        </label>
+        <label class="settings-field">
+          <span>Relationships (a database on disk)</span>
+          <select id="newdb-relationships" disabled>
+            <option value="">Server default</option>
+            <option value="disk">On disk</option>
+            <option value="memory">In memory</option>
+          </select>
+        </label>
+        <p class="settings-status">The choice is kept with the database and cannot be changed later.</p>
+        <p id="newdb-msg" class="settings-msg settings-msg-error" hidden></p>
+        <button type="submit" class="storage-shrink">Create</button>
+      </form>
+    </div>
+  </div>
+
   <!-- Storage panel (modal overlay). Opened from the ⛁ topbar button; shows
        the active database's on-disk footprint (from GET /storage/bloat), the
        per-keyspace row/byte breakdown (GET /storage/keyspaces - the `fts` row

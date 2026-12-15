@@ -692,6 +692,10 @@ pub struct DatabaseListResponse {
     pub default: &'static str,
     /// Each database's access, `read-write` or `read-only`, by name.
     pub access: std::collections::BTreeMap<String, &'static str>,
+    /// Where each database keeps the values of its records and its
+    /// relationships, by name: `{"storage": "disk", "relationships": "disk"}`,
+    /// each `memory` or `disk`.
+    pub layout: std::collections::BTreeMap<String, crate::database_registry::DatabaseLayoutLabel>,
     /// The whole server is read-only (`DREVO_READ_ONLY`): no database can be
     /// created or dropped.
     pub read_only_server: bool,
@@ -704,6 +708,16 @@ pub struct CreateDatabaseRequest {
     /// characters of `[A-Za-z0-9_-]`, beginning with a letter, digit, or
     /// underscore.
     pub name: String,
+    /// Where it keeps the values of its records, `memory` or `disk`, as
+    /// `CREATE DATABASE … OPTIONS {storage: …}`; absent, as `DREVO_STORAGE`
+    /// says.
+    #[serde(default)]
+    pub storage: Option<String>,
+    /// Where a database on disk keeps its relationships, `memory` or
+    /// `disk`, as `OPTIONS {relationships: …}`; only with `storage: "disk"`.
+    /// Absent, as `DREVO_RELATIONSHIPS` says.
+    #[serde(default)]
+    pub relationships: Option<String>,
 }
 
 /// The engine-independent body of `POST /v1/embeddings`, shared by the KV

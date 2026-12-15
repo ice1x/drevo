@@ -111,6 +111,28 @@ pub enum StorageConfig {
     },
 }
 
+/// Where databases on disk keep their relationships (`DREVO_RELATIONSHIPS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RelationshipsConfig {
+    /// Every relationship in memory (`DREVO_RELATIONSHIPS=memory`).
+    Memory,
+    /// Relationships and neighbour lists in store files next to each
+    /// database's log (`DREVO_RELATIONSHIPS=disk`, the default).
+    #[default]
+    Disk,
+}
+
+impl RelationshipsConfig {
+    /// The layout drevo-core opens a store with.
+    #[must_use]
+    pub fn layout(self) -> drevo_core::native::Relationships {
+        match self {
+            Self::Memory => drevo_core::native::Relationships::Memory,
+            Self::Disk => drevo_core::native::Relationships::Disk,
+        }
+    }
+}
+
 impl StorageConfig {
     /// The least a cache sized to the data holds, in megabytes.
     pub const CACHE_FLOOR_MB: u64 = crate::native_service::CACHE_FLOOR_MB;
@@ -248,6 +270,9 @@ pub struct Config {
     /// Where databases keep the values of their records, from
     /// `DREVO_STORAGE` and `DREVO_VALUE_CACHE_MB` (default: in memory).
     pub storage: StorageConfig,
+    /// Where databases on disk keep their relationships, from
+    /// `DREVO_RELATIONSHIPS` (default: on disk).
+    pub relationships: RelationshipsConfig,
     /// The size in megabytes of the one cache databases on disk read their
     /// values through, from `DREVO_VALUE_CACHE_MB`: every database with
     /// `DREVO_STORAGE=disk`, and those created with `OPTIONS {storage:
@@ -546,6 +571,12 @@ pub enum ConfigError {
         /// The value as given.
         value: String,
     },
+    /// `DREVO_RELATIONSHIPS` is neither `memory` nor `disk`.
+    #[error("invalid DREVO_RELATIONSHIPS `{value}`: expected memory or disk")]
+    InvalidRelationships {
+        /// The value as given.
+        value: String,
+    },
     /// `DREVO_VALUE_CACHE_MB` is not a positive number of megabytes.
     #[error("invalid DREVO_VALUE_CACHE_MB `{value}`: expected a positive number of megabytes")]
     InvalidValueCache {
@@ -826,6 +857,15 @@ impl Config {
             },
         };
 
+        let relationships = match getter("DREVO_RELATIONSHIPS") {
+            None => RelationshipsConfig::Disk,
+            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "memory" => RelationshipsConfig::Memory,
+                "disk" => RelationshipsConfig::Disk,
+                _ => return Err(ConfigError::InvalidRelationships { value: raw }),
+            },
+        };
+
         let grpc_port = match getter("DREVO_GRPC_PORT") {
             None => None,
             Some(raw) => {
@@ -985,6 +1025,7 @@ impl Config {
             http_formats,
             wal_format,
             storage,
+            relationships,
             value_cache_mb,
             grpc_port,
             flight_port,
@@ -1713,6 +1754,17 @@ async fn serve(
             );
         }
     }
+    // Databases on disk keep their relationships in store files next to
+    // their logs unless DREVO_RELATIONSHIPS=memory; a database created with
+    // `OPTIONS {relationships: …}` keeps what it chose.
+    tracing::info!(
+        relationships = match cfg.relationships {
+            RelationshipsConfig::Memory => "memory",
+            RelationshipsConfig::Disk => "disk",
+        },
+        "relationships of databases on disk"
+    );
+    crate::native_service::NativeService::set_default_relationships(cfg.relationships.layout());
     // Every store opened from here on is encrypted with the configured key.
     #[cfg(feature = "encryption")]
     {

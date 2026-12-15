@@ -620,8 +620,10 @@ async fn list_databases(State(state): State<NativeApiState>) -> Json<DatabaseLis
 }
 
 /// `POST /databases` - create a new named database (issue #523). The body is
-/// `{ "name": "<db>" }`; the name is validated (400 on a bad name, 409 if it
-/// already exists). Returns `201 Created` with the updated database list.
+/// `{ "name": "<db>" }`, optionally with `"storage"` and `"relationships"`
+/// as `CREATE DATABASE … OPTIONS` takes them; the name is validated (400 on
+/// a bad name or option, 409 if it already exists). Returns `201 Created`
+/// with the updated database list.
 ///
 /// The new database is durable when the server is durable (its WAL directory is
 /// created under the data dir, so it survives a restart) and in-memory
@@ -631,8 +633,17 @@ async fn create_database(
     State(state): State<NativeApiState>,
     body: Result<Json<CreateDatabaseRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<DatabaseListResponse>), ApiError> {
-    let Json(CreateDatabaseRequest { name }) = body?;
-    state.registry.create(&name)?;
+    let Json(CreateDatabaseRequest {
+        name,
+        storage,
+        relationships,
+    }) = body?;
+    let options: Vec<(String, String)> = [("storage", storage), ("relationships", relationships)]
+        .into_iter()
+        .filter_map(|(key, value)| Some((key.to_string(), value?)))
+        .collect();
+    let layout = crate::database_registry::DatabaseLayout::from_options(&options)?;
+    state.registry.create_with_layout(&name, layout)?;
     Ok((StatusCode::CREATED, Json(database_list(&state.registry))))
 }
 
@@ -2293,10 +2304,15 @@ fn database_list(registry: &DatabaseRegistry) -> DatabaseListResponse {
         .iter()
         .map(|name| (name.clone(), registry.access_label(name)))
         .collect();
+    let layout = databases
+        .iter()
+        .filter_map(|name| Some((name.clone(), registry.layout_label(name)?)))
+        .collect();
     DatabaseListResponse {
         databases,
         default: registry.default_name(),
         access,
+        layout,
         read_only_server: registry.server_read_only(),
     }
 }
