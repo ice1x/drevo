@@ -84,11 +84,14 @@ fn decode_entry(b: &[u8]) -> AdjEntry {
     }
 }
 
-/// The last page a pass read, so a pass in node order reads each page once
-/// without going through the cache.
+/// The last page of the index and the last page of lists a pass read, so a
+/// pass in node order reads each page once without going through the
+/// cache: a node's list is found through an index page and then read from a
+/// page of lists, one after the other.
 #[derive(Default)]
 pub(crate) struct PageMemo {
-    last: Option<(u64, Arc<[u8]>)>,
+    index: Option<(u64, Arc<[u8]>)>,
+    lists: Option<(u64, Arc<[u8]>)>,
 }
 
 /// An open neighbour store.
@@ -104,6 +107,8 @@ pub(crate) struct AdjStore {
     edges: u64,
     last_node: u64,
     cache: Weak<DiskValues>,
+    /// Pages read from the file.
+    reads: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for AdjStore {
@@ -149,8 +154,15 @@ impl AdjStore {
                 edges: head.edges,
                 last_node: head.last_node,
                 cache: Arc::downgrade(cache),
+                reads: std::sync::atomic::AtomicU64::new(0),
             })
         })
+    }
+
+    /// Pages read from the file since it was opened.
+    #[cfg(test)]
+    pub(crate) fn pages_read(&self) -> u64 {
+        self.reads.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The entries of every list of `way`: one per relationship.
@@ -164,6 +176,8 @@ impl AdjStore {
             return None;
         }
         let mut page = vec![0u8; PAGE];
+        self.reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         read_exact_at(&self.file, &mut page, n * PAGE as u64).ok()?;
         page_checks(&page).then_some(page)
     }
@@ -191,14 +205,20 @@ impl AdjStore {
         way: Way,
         memo: &mut PageMemo,
     ) -> Result<Option<Vec<AdjEntry>>, u64> {
+        let first_list_page = data_from(self.index_pages);
         self.list_with(node, way, &mut |n| {
-            if let Some((at, page)) = &memo.last {
+            let slot = if n < first_list_page {
+                &mut memo.index
+            } else {
+                &mut memo.lists
+            };
+            if let Some((at, page)) = slot {
                 if *at == n {
                     return Some(Arc::clone(page));
                 }
             }
             let page: Arc<[u8]> = Arc::from(self.read_page(n)?);
-            memo.last = Some((n, Arc::clone(&page)));
+            *slot = Some((n, Arc::clone(&page)));
             Some(page)
         })
     }
@@ -507,6 +527,55 @@ mod tests {
             &s.list_in_pass(600, Way::In, &mut memo).unwrap().unwrap(),
             &long
         ));
+        drop(s);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A compaction writes the neighbour lists of every node, in node
+    /// order, one way at a time: reading them from the store, it reads each
+    /// page about once, not a page of the index and a page of lists again
+    /// for every node.
+    #[test]
+    fn a_pass_in_node_order_reads_each_page_about_once() {
+        let dir = std::env::temp_dir().join(format!("drevo_adj_pass_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.adj");
+        // An issue tracker: 3,000 issues, each blocking three and blocked
+        // by three.
+        let nodes = 3_000u64;
+        let mut w = Writer::create(&path, nodes).unwrap();
+        for id in 1..=nodes {
+            let out: Vec<AdjEntry> = (0..3).map(|k| entry(id * 10 + k)).collect();
+            let inc: Vec<AdjEntry> = (5..8).map(|k| entry(id * 10 + k)).collect();
+            w.push(id, &out, &inc).unwrap();
+        }
+        w.finish(77, [5; 32]).unwrap();
+        let cache = Arc::new(DiskValues::new(1 << 20));
+        let s = AdjStore::open(&path, &cache, 77, &[5; 32], nodes, 3 * nodes).unwrap();
+        let (mut out_memo, mut in_memo) = (PageMemo::default(), PageMemo::default());
+        for id in 1..=nodes {
+            assert_eq!(
+                s.list_in_pass(id, Way::Out, &mut out_memo)
+                    .unwrap()
+                    .unwrap()
+                    .len(),
+                3
+            );
+            assert_eq!(
+                s.list_in_pass(id, Way::In, &mut in_memo)
+                    .unwrap()
+                    .unwrap()
+                    .len(),
+                3
+            );
+        }
+        // Each way reads the index and the lists once: twice the file.
+        let pages = s.pages;
+        assert!(
+            s.pages_read() <= 2 * pages,
+            "{} pages read for a file of {pages}",
+            s.pages_read()
+        );
         drop(s);
         std::fs::remove_dir_all(&dir).unwrap();
     }

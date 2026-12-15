@@ -720,6 +720,16 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Fixed
 
+- **Every compaction of a database with its relationships on disk takes
+  about 3 s again, not only the first** (issue #977). A compaction after the
+  first reads the neighbour lists back from `<log>.adj` in node order, with
+  a memory of the last page read; it went back and forth between a page of
+  the index and a page of lists, so it read two pages per node and way. It
+  keeps the last page of each now. On a graph of 64,000 nodes and 452,000
+  relationships a compaction after the first took 10.2 s and takes 3.2 to
+  3.5 s, as the first does; the server holds writes while it compacts,
+  every 4,096 writes.
+
 - **A deleted id is no longer handed out again after a restart** (issue
   #965). The id counters were rebuilt on open from the records in the log,
   and a compacted log holds only live records; the server compacts on
