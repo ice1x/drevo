@@ -62,8 +62,11 @@ pub(crate) const ACCESS_FILE: &str = "database_access.json";
 pub(crate) const ACCESS_CONTEXT: &[u8] = b"drevo database access";
 
 /// The file, in a database's own directory, that says where it keeps the
-/// values of its records when `CREATE DATABASE … OPTIONS {storage: …}` chose:
-/// `{"storage": "memory"}`. Without it the database follows `DREVO_STORAGE`.
+/// values of its records, and on disk its relationships, when `CREATE
+/// DATABASE … OPTIONS {storage: …, relationships: …}` chose: `{"storage":
+/// "disk", "relationships": "memory"}`. Without it the database follows
+/// `DREVO_STORAGE` and `DREVO_RELATIONSHIPS`; without `relationships`, the
+/// latter. `storage` is always there, so an older server reads the file.
 pub(crate) const STORAGE_FILE: &str = "storage.json";
 /// The context `storage.json` is sealed under on an encrypted server.
 #[cfg(not(target_arch = "wasm32"))]
@@ -95,50 +98,146 @@ impl DatabaseStorage {
     ///
     /// # Errors
     ///
-    /// [`RegistryError::InvalidOption`] for an option other than `storage`,
-    /// a storage other than `memory` or `disk`, or `storage` given twice.
+    /// As [`DatabaseLayout::from_options`].
     pub fn from_options(options: &[(String, String)]) -> Result<Option<Self>, RegistryError> {
-        let mut storage = None;
+        DatabaseLayout::from_options(options).map(|layout| layout.storage)
+    }
+}
+
+/// Where a database on disk keeps its relationships, as `CREATE DATABASE …
+/// OPTIONS {storage: 'disk', relationships: 'memory' | 'disk'}` chose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DatabaseRelationships {
+    /// Every relationship in memory.
+    Memory,
+    /// Relationships and neighbour lists in store files next to the log.
+    Disk,
+}
+
+/// What the `OPTIONS` of a `CREATE DATABASE` chose: where the database keeps
+/// the values of its records and, on disk, its relationships; `None` where
+/// they do not say, and the database follows `DREVO_STORAGE` or
+/// `DREVO_RELATIONSHIPS`.
+///
+/// ```
+/// use drevo::database_registry::{DatabaseLayout, DatabaseRelationships, DatabaseStorage};
+///
+/// let options = [
+///     ("storage".to_string(), "disk".to_string()),
+///     ("relationships".to_string(), "memory".to_string()),
+/// ];
+/// let layout = DatabaseLayout::from_options(&options).unwrap();
+/// assert_eq!(layout.storage, Some(DatabaseStorage::Disk));
+/// assert_eq!(layout.relationships, Some(DatabaseRelationships::Memory));
+/// // Relationships are kept on disk only by a database on disk.
+/// let options = [("relationships".to_string(), "disk".to_string())];
+/// assert!(DatabaseLayout::from_options(&options).is_err());
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DatabaseLayout {
+    /// Where the values of records are kept.
+    pub storage: Option<DatabaseStorage>,
+    /// Where relationships are kept; chosen only with
+    /// [`DatabaseStorage::Disk`].
+    pub relationships: Option<DatabaseRelationships>,
+}
+
+impl DatabaseLayout {
+    /// The layout `options` ask for.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::InvalidOption`] for an option other than `storage`
+    /// and `relationships`, a value other than `memory` or `disk`, an option
+    /// given twice, or `relationships` without `storage: 'disk'`.
+    pub fn from_options(options: &[(String, String)]) -> Result<Self, RegistryError> {
+        let invalid = |message: String| Err(RegistryError::InvalidOption(message));
+        let mut layout = Self::default();
         for (key, value) in options {
-            if key != "storage" {
-                return Err(RegistryError::InvalidOption(format!(
-                    "unknown option `{key}`; the one option is `storage`"
-                )));
-            }
-            if storage.is_some() {
-                return Err(RegistryError::InvalidOption(
-                    "`storage` is given twice".to_string(),
-                ));
-            }
-            storage = Some(match value.trim().to_ascii_lowercase().as_str() {
-                "memory" => Self::Memory,
-                "disk" => Self::Disk,
+            let on_disk = match value.trim().to_ascii_lowercase().as_str() {
+                "memory" => false,
+                "disk" => true,
+                _ => return invalid(format!("{key} `{value}`: expected 'memory' or 'disk'")),
+            };
+            let taken = match key.as_str() {
+                "storage" => layout
+                    .storage
+                    .replace(if on_disk {
+                        DatabaseStorage::Disk
+                    } else {
+                        DatabaseStorage::Memory
+                    })
+                    .is_some(),
+                "relationships" => layout
+                    .relationships
+                    .replace(if on_disk {
+                        DatabaseRelationships::Disk
+                    } else {
+                        DatabaseRelationships::Memory
+                    })
+                    .is_some(),
                 _ => {
-                    return Err(RegistryError::InvalidOption(format!(
-                        "storage `{value}`: expected 'memory' or 'disk'"
-                    )))
+                    return invalid(format!(
+                        "unknown option `{key}`; the options are `storage` and `relationships`"
+                    ))
                 }
-            });
+            };
+            if taken {
+                return invalid(format!("`{key}` is given twice"));
+            }
         }
-        Ok(storage)
+        if layout.relationships.is_some() && layout.storage != Some(DatabaseStorage::Disk) {
+            return invalid(
+                "`relationships` is a choice for a database on disk: give it with `storage: 'disk'`"
+                    .to_string(),
+            );
+        }
+        Ok(layout)
     }
 
-    /// Where a store opened with this choice keeps its values: as chosen, or
-    /// as `DREVO_STORAGE` says without a choice.
+    /// Where a store opened with this layout keeps its values and its
+    /// relationships: as chosen, or as `DREVO_STORAGE` and
+    /// `DREVO_RELATIONSHIPS` say without a choice.
     #[cfg(not(target_arch = "wasm32"))]
-    fn resolve(choice: Option<Self>) -> drevo_core::native::Storage {
-        match choice {
-            Some(Self::Memory) => drevo_core::native::Storage::Memory,
-            Some(Self::Disk) => NativeService::disk_storage(),
+    fn resolve(
+        self,
+    ) -> (
+        drevo_core::native::Storage,
+        drevo_core::native::Relationships,
+    ) {
+        use drevo_core::native::{Relationships, Storage};
+        let storage = match self.storage {
+            Some(DatabaseStorage::Memory) => Storage::Memory,
+            Some(DatabaseStorage::Disk) => NativeService::disk_storage(),
             None => NativeService::default_storage(),
-        }
+        };
+        let relationships = match self.relationships {
+            Some(DatabaseRelationships::Memory) => Relationships::Memory,
+            Some(DatabaseRelationships::Disk) => Relationships::Disk,
+            None => NativeService::default_relationships(),
+        };
+        (storage, relationships)
     }
+}
+
+/// Where an open database keeps its values and its relationships, as `GET
+/// /databases` reports it: each `"memory"` or `"disk"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct DatabaseLayoutLabel {
+    /// Where the values of its records are.
+    pub storage: &'static str,
+    /// Where its relationships are.
+    pub relationships: &'static str,
 }
 
 /// What [`STORAGE_FILE`] holds.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct StorageFile {
     storage: DatabaseStorage,
+    /// Absent in a file written before relationships could be chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relationships: Option<DatabaseRelationships>,
 }
 
 /// What [`ACCESS_FILE`] holds.
@@ -423,8 +522,9 @@ impl DatabaseRegistry {
                 let opened = if read_only {
                     NativeService::open_read_only(&wal)
                 } else {
-                    let chosen = Self::load_storage(&entry.path(), &name)?;
-                    NativeService::open_with_storage(&wal, DatabaseStorage::resolve(chosen))
+                    let (storage, relationships) =
+                        Self::load_layout(&entry.path(), &name)?.resolve();
+                    NativeService::open_with_layout(&wal, storage, relationships)
                 };
                 let service = opened.map_err(|e| RegistryError::Storage {
                     name: name.clone(),
@@ -449,19 +549,22 @@ impl DatabaseRegistry {
         Ok(registry)
     }
 
-    /// The storage the database in `dir` was created with, or `None` when it
-    /// follows `DREVO_STORAGE`.
+    /// The layout the database in `dir` was created with; nothing chosen
+    /// when it follows `DREVO_STORAGE` and `DREVO_RELATIONSHIPS`.
     #[cfg(not(target_arch = "wasm32"))]
-    fn load_storage(dir: &Path, name: &str) -> Result<Option<DatabaseStorage>, RegistryError> {
+    fn load_layout(dir: &Path, name: &str) -> Result<DatabaseLayout, RegistryError> {
         let unreadable = |detail: String| RegistryError::Storage {
             name: name.to_string(),
             detail: format!("{STORAGE_FILE}: {detail}"),
         };
         match crate::native_service::read_sidecar(&dir.join(STORAGE_FILE), STORAGE_CONTEXT) {
             Ok(Some(bytes)) => serde_json::from_slice::<StorageFile>(&bytes)
-                .map(|f| Some(f.storage))
+                .map(|f| DatabaseLayout {
+                    storage: Some(f.storage),
+                    relationships: f.relationships,
+                })
                 .map_err(|e| unreadable(e.to_string())),
-            Ok(None) => Ok(None),
+            Ok(None) => Ok(DatabaseLayout::default()),
             Err(e) => Err(unreadable(e.to_string())),
         }
     }
@@ -517,6 +620,25 @@ impl DatabaseRegistry {
     #[must_use]
     pub fn is_read_only(&self, name: &str) -> bool {
         self.read().get(name).is_some_and(|s| s.is_read_only())
+    }
+
+    /// Where the database named `name` keeps its values and its
+    /// relationships as it is open now, or `None` for no such database.
+    #[must_use]
+    pub fn layout_label(&self, name: &str) -> Option<DatabaseLayoutLabel> {
+        let service = self.get(name)?;
+        let graph = service.graph();
+        let on_disk = |yes: bool| if yes { "disk" } else { "memory" };
+        Some(DatabaseLayoutLabel {
+            storage: on_disk(!matches!(
+                graph.storage(),
+                drevo_core::native::Storage::Memory
+            )),
+            relationships: on_disk(matches!(
+                graph.relationships(),
+                drevo_core::native::Relationships::Disk
+            )),
+        })
     }
 
     /// The access of the database named `name` as `SHOW DATABASES` reports
@@ -601,8 +723,8 @@ impl DatabaseRegistry {
                 options,
             } => {
                 manages("CREATE DATABASE needs DATABASE MANAGEMENT")?;
-                let storage = DatabaseStorage::from_options(&options)?;
-                match self.create_with_storage(&name, storage) {
+                let layout = DatabaseLayout::from_options(&options)?;
+                match self.create_with_layout(&name, layout) {
                     Ok(_) => Ok(CatalogOutcome::Done),
                     // `IF NOT EXISTS` makes a name already taken no error.
                     Err(RegistryError::AlreadyExists(_)) if if_not_exists => {
@@ -890,6 +1012,38 @@ impl DatabaseRegistry {
         name: &str,
         storage: Option<DatabaseStorage>,
     ) -> Result<Arc<NativeService>, RegistryError> {
+        self.create_with_layout(
+            name,
+            DatabaseLayout {
+                storage,
+                relationships: None,
+            },
+        )
+    }
+
+    /// [`create`](Self::create), keeping the new database's values and
+    /// relationships as `layout` says; what it does not choose follows
+    /// `DREVO_STORAGE` and `DREVO_RELATIONSHIPS`, now and after every
+    /// restart. A durable registry remembers the choice next to the
+    /// database's log.
+    ///
+    /// # Errors
+    ///
+    /// As [`create_with_storage`](Self::create_with_storage), and
+    /// [`RegistryError::InvalidOption`] for relationships chosen without
+    /// [`DatabaseStorage::Disk`].
+    pub fn create_with_layout(
+        &self,
+        name: &str,
+        layout: DatabaseLayout,
+    ) -> Result<Arc<NativeService>, RegistryError> {
+        if layout.relationships.is_some() && layout.storage != Some(DatabaseStorage::Disk) {
+            return Err(RegistryError::InvalidOption(
+                "`relationships` is a choice for a database on disk: give it with `storage: 'disk'`"
+                    .to_string(),
+            ));
+        }
+        let storage = layout.storage;
         if self.read_only {
             return Err(RegistryError::ReadOnly);
         }
@@ -899,7 +1053,7 @@ impl DatabaseRegistry {
             return Err(RegistryError::AlreadyExists(name.to_string()));
         }
         let service = match &self.data_dir {
-            Some(data_dir) => Arc::new(Self::open_durable(data_dir, name, storage)?),
+            Some(data_dir) => Arc::new(Self::open_durable(data_dir, name, layout)?),
             None if storage == Some(DatabaseStorage::Disk) => {
                 return Err(RegistryError::InvalidOption(
                     "storage 'disk' needs a server with a data directory".to_string(),
@@ -928,7 +1082,7 @@ impl DatabaseRegistry {
     fn open_durable(
         data_dir: &Path,
         name: &str,
-        storage: Option<DatabaseStorage>,
+        layout: DatabaseLayout,
     ) -> Result<NativeService, RegistryError> {
         let failed = |detail: String| RegistryError::Storage {
             name: name.to_string(),
@@ -936,13 +1090,17 @@ impl DatabaseRegistry {
         };
         let dir = Self::db_dir(data_dir, name);
         std::fs::create_dir_all(&dir).map_err(|e| failed(e.to_string()))?;
-        if let Some(storage) = storage {
-            let bytes = serde_json::to_vec_pretty(&StorageFile { storage })
-                .map_err(|e| failed(e.to_string()))?;
+        if let Some(storage) = layout.storage {
+            let file = StorageFile {
+                storage,
+                relationships: layout.relationships,
+            };
+            let bytes = serde_json::to_vec_pretty(&file).map_err(|e| failed(e.to_string()))?;
             crate::native_service::write_sidecar(&dir.join(STORAGE_FILE), STORAGE_CONTEXT, &bytes)
                 .map_err(|e| failed(format!("{STORAGE_FILE}: {e}")))?;
         }
-        NativeService::open_with_storage(dir.join(DB_WAL_FILE), DatabaseStorage::resolve(storage))
+        let (storage, relationships) = layout.resolve();
+        NativeService::open_with_layout(dir.join(DB_WAL_FILE), storage, relationships)
             .map_err(|e| failed(e.to_string()))
     }
 
@@ -954,7 +1112,7 @@ impl DatabaseRegistry {
     fn open_durable(
         _data_dir: &Path,
         name: &str,
-        _storage: Option<DatabaseStorage>,
+        _layout: DatabaseLayout,
     ) -> Result<NativeService, RegistryError> {
         Err(RegistryError::Storage {
             name: name.to_string(),

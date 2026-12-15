@@ -47,6 +47,7 @@ redb file, so it never contends for redb's single-process lock).
 | `DREVO_WAL_FORMAT` | `json` | Encoding of the write-ahead log: `json`, `cbor`, `msgpack`, `cbor-compact` (CBOR with the built-in field names as small integers), `cbor-zstd` or `cbor-compact-zstd` (the same, each record compressed with zstd). See [Write-ahead-log format](#write-ahead-log-format-opt-in). |
 | `DREVO_STORAGE` | `memory` | Where databases keep the values of their records (properties, titles, bodies): `memory`, or `disk` to keep them in the write-ahead log and read them back through a cache. See [Record values on disk](#record-values-on-disk-opt-in). |
 | `DREVO_VALUE_CACHE_MB` | sized to the data | The size in megabytes of the one cache every database on disk reads its values through: all of them with `DREVO_STORAGE=disk`, and those created with `OPTIONS {storage: 'disk'}`. Unset, the cache holds a quarter of the values of the databases open on disk, and never less than 64 MB. |
+| `DREVO_RELATIONSHIPS` | `disk` | Where databases on disk keep their relationships: `disk`, in store files next to the log, or `memory`. Counts only for a database with its values on disk. See [Relationships on disk](#relationships-on-disk). |
 | `DREVO_READ_ONLY` | `false` | Serve every database read-only. See [Read-only databases](#read-only-databases). |
 | `DREVO_AUDIT_LOG` | `off` | Security audit log: `off`, `stdout`, or a file path. See [Audit log](#audit-log). Needs the `auth` feature. |
 | `DREVO_AUDIT_QUERY_TEXT` | `false` | Add a refused statement's text to its audit event. |
@@ -782,10 +783,12 @@ the server:
 DREVO_STORAGE=disk drevo-server
 ```
 
-What stays in memory for a relationship is about 100 bytes: where its
-values are in the log and the node it starts from (40), its entry in the
-neighbour list of each end (20 each), and its change stamp (16). A graph of
-450,000 relationships keeps about 45 MB of them, whatever they carry.
+What stays in memory for a relationship is its change stamp (16 bytes):
+the rest is in store files next to the log (see [Relationships on
+disk](#relationships-on-disk)). With `DREVO_RELATIONSHIPS=memory` it is about
+100 bytes: where its values are in the log and the node it starts from (40),
+its entry in the neighbour list of each end (20 each), and the stamp. A graph
+of 450,000 relationships then keeps about 45 MB of them, whatever they carry.
 
 The cache is sized to the data. As each database opens, it counts how much
 its values take when read back, and the cache holds a quarter of that total
@@ -887,6 +890,59 @@ without it follows `DREVO_STORAGE`, as before. Every database on disk reads
 through the same cache (sized to the data, or of `DREVO_VALUE_CACHE_MB`
 megabytes), on a server in memory too; a database in memory never reads
 through it.
+
+### Relationships on disk
+
+A database on disk keeps its relationships in two store files next to its log, which every
+compaction of the log writes anew: `<log>.rels`, one record of 40 bytes per relationship (its
+two ends, its kind, its weight and where its values are in the log), and `<log>.adj`, the
+neighbour lists of every node, outgoing and incoming, sorted by kind. Both are read in 8 KB
+pages through the value cache, so they share its budget. What changed since the last compaction
+stays in memory on top of them until the next one, so a relationship keeps only its change stamp
+(16 bytes) in memory.
+
+On a graph of 452,000 relationships with a cache of 128 MB, the heap of the open database:
+
+| | `DREVO_RELATIONSHIPS=memory` | `disk` |
+|---|---:|---:|
+| heap of the open database | 60.2 MB | 20.5 MB |
+| opening it | 0.55 s | 0.52 s |
+| the neighbours of every node, one after another | 0.03 s | 0.10-0.12 s |
+| two hops from a quarter of the nodes | 0.07 s | 0.08 s |
+| a compaction | 3.0 s | 3.1 s |
+| store files | - | 37 MB |
+
+A walk that reads the neighbours of many nodes is slower: each list is read from a page of the
+cache instead of from memory. Keep relationships in memory for a database whose queries walk
+most of the graph over and over:
+
+```bash
+DREVO_STORAGE=disk DREVO_RELATIONSHIPS=memory drevo-server
+```
+
+The setting is `disk` unless set, and applies to every database on disk, those created before
+it included. Nothing is converted: the log stays the only record of the data, and the next compaction
+writes the store files (one runs every 4,096 writes, at a start 4,096 operations or more past
+the checkpoint, and on **Shrink** in the Storage panel of the Web UI). A database are missing, damaged or of another log reads its relationships from the
+checkpoint and the log as before. Setting `memory` goes back the same way; the next compaction
+removes the files. An earlier version opens the database as it is. A backup does not carry the
+files, and a restore removes those left in the target directory. An encrypted database keeps
+its relationships in memory, since the files would hold its links in the clear, and so does a
+database in memory or one opened read-only.
+
+One database on disk can keep its relationships otherwise than the rest; `relationships` comes
+with `storage: 'disk'`:
+
+```text
+CREATE DATABASE routes OPTIONS {storage: 'disk', relationships: 'memory'}
+```
+
+The choice is kept in `storage.json` with the storage and holds after every restart, whatever
+`DREVO_RELATIONSHIPS` says then. `POST /databases` takes the same choice
+(`{"name": "routes", "storage": "disk", "relationships": "memory"}`), and so does the New
+database dialog of the Web UI. `GET /databases` reports where each database keeps its values
+and relationships in its `layout` map (`{"routes": {"storage": "disk", "relationships":
+"memory"}}`), and the Storage panel of the Web UI shows it for the active database.
 
 ### Upgrading a server
 
@@ -1119,7 +1175,11 @@ Next to each log sit its sidecars, named after the log file (`native.wal.origin.
 - `<log>.checkpoint`: what the log held when it was last compacted, without the values (see
   [Start from a checkpoint](#start-from-a-checkpoint)). It can be deleted at any time: the
   database then reads its whole log at the next start. A backup does not carry it, and a restore
-  removes one left in the target directory.
+  removes one left in the target directory;
+- `<log>.rels` and `<log>.adj`: the relationships and neighbour lists of a database on disk as
+  of the last compaction (see [Relationships on disk](#relationships-on-disk)). Like the
+  checkpoint, they can be deleted at any time, a backup does not carry them, and a restore
+  removes them.
 
 Two stores whose logs share a directory therefore keep their own sidecars. A store written by an
 earlier version has them under fixed names (`origin.json`, …): it takes them over the first time
@@ -1211,7 +1271,7 @@ on them, over HTTP (`POST /cypher`) and over Bolt alike:
 | Command | What it does |
 |---|---|
 | `SHOW DATABASES` | Lists the databases with their access (`read-write` or `read-only`). |
-| `CREATE DATABASE <name> [IF NOT EXISTS] [OPTIONS {storage: 'memory' \| 'disk'}]` | Creates a database; `storage` keeps its record values in memory or on disk whatever `DREVO_STORAGE` says (see [Record values on disk](#record-values-on-disk-opt-in)). |
+| `CREATE DATABASE <name> [IF NOT EXISTS] [OPTIONS {storage: 'memory' \| 'disk', relationships: 'memory' \| 'disk'}]` | Creates a database; `storage` keeps its record values in memory or on disk whatever `DREVO_STORAGE` says (see [Record values on disk](#record-values-on-disk-opt-in)), and `relationships`, given with `storage: 'disk'`, its relationships whatever `DREVO_RELATIONSHIPS` says (see [Relationships on disk](#relationships-on-disk)). |
 | `ALTER DATABASE <name> SET ACCESS READ ONLY \| READ WRITE` | Switches its access (see [Read-only databases](#read-only-databases)). |
 | `USE <name> <statement>` | Runs the statement on that database. |
 
@@ -1285,7 +1345,8 @@ curl -X POST http://localhost:8080/cypher -H 'content-type: application/json' \
 
 The setting is kept in `<data_dir>/database_access.json`, so it survives a restart.
 `SHOW DATABASES` has an `access` column (`read-only` or `read-write`), and `GET /databases` an
-`access` map and `read_only_server`. The Web UI marks a read-only database in its picker. With
+`access` map, a `layout` map (see [Relationships on disk](#relationships-on-disk)) and
+`read_only_server`. The Web UI marks a read-only database in its picker. With
 logins required, `ALTER DATABASE` needs `DATABASE MANAGEMENT`.
 
 `DREVO_READ_ONLY=true` makes the whole server read-only:

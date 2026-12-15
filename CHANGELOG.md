@@ -8,6 +8,34 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Added
 
+- **Relationships on disk for the server: `DREVO_RELATIONSHIPS`,
+  `CREATE DATABASE ... OPTIONS {relationships: ...}` and the Web UI**
+  (issue #973, phase 4 of `docs/rfc-page-store.md`). A database with its
+  values on disk (`DREVO_STORAGE=disk` or `OPTIONS {storage: 'disk'}`) now
+  keeps its relationships and neighbour lists in `<log>.rels` and
+  `<log>.adj` by default: on a graph of 452,000 relationships the heap of
+  the open database is 20.5 MB instead of 60.2 MB, and a walk over the
+  neighbours of every node takes 0.10 to 0.12 s instead of 0.03 s.
+  `DREVO_RELATIONSHIPS=memory` keeps them in memory, as before; the setting
+  applies to databases created before it too, since nothing is converted
+  (the next compaction writes the files, and removes them under `memory`),
+  and an earlier version opens the database as it is.
+  `CREATE DATABASE <name> OPTIONS {storage: 'disk', relationships: 'memory'
+  | 'disk'}` keeps one database's choice in its `storage.json` whatever
+  `DREVO_RELATIONSHIPS` says later; `relationships` comes with
+  `storage: 'disk'`, so `storage.json` always names the storage and an
+  earlier server still reads it. `POST /databases` takes `storage` and
+  `relationships`, and `GET /databases` reports each database's `layout`
+  (`{"storage": "disk", "relationships": "disk"}`). The Web UI's New
+  database button opens a dialog with the name, the storage and the
+  relationships instead of a name prompt, the picker shows the new
+  database once created, and the Storage panel shows the active database's
+  layout. Library: `NativeService::set_default_relationships`,
+  `default_relationships` (on disk unless changed) and `open_with_layout`;
+  `DatabaseLayout`, `DatabaseRelationships` and
+  `DatabaseRegistry::create_with_layout`. `scripts/drevo-restart.sh`
+  forwards `DREVO_RELATIONSHIPS`.
+
 - **Neighbour lists on disk in a store file** (issue #971, phase 3 of
   `docs/rfc-page-store.md`). With `Relationships::Disk`, every compaction
   also writes `<log>.adj`: each node's outgoing and incoming lists, in the

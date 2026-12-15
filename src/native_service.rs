@@ -623,6 +623,13 @@ static DEFAULT_WAL_FORMAT: std::sync::atomic::AtomicU8 = std::sync::atomic::Atom
 static DEFAULT_STORAGE: RwLock<drevo_core::native::Storage> =
     RwLock::new(drevo_core::native::Storage::Memory);
 
+/// Whether stores on disk keep their relationships in store files next to
+/// their log (`DREVO_RELATIONSHIPS`, on disk unless set to memory).
+/// Process-wide like the storage.
+#[cfg(not(target_arch = "wasm32"))]
+static DEFAULT_RELATIONSHIPS_ON_DISK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
 /// The least a value cache sized to the data holds, in megabytes.
 pub const CACHE_FLOOR_MB: u64 = 64;
 /// The share of the values of the databases open on disk a value cache
@@ -654,6 +661,31 @@ impl NativeService {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn set_default_storage(storage: drevo_core::native::Storage) {
         *DEFAULT_STORAGE.write().unwrap_or_else(|e| e.into_inner()) = storage;
+    }
+
+    /// Keep the relationships of every store on disk opened from now on as
+    /// `relationships` says ([`Relationships`](drevo_core::native::Relationships)):
+    /// in store files next to its log (the default) or in memory. A store
+    /// with its values in memory keeps its relationships in memory too.
+    /// Process-wide, like the storage.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_default_relationships(relationships: drevo_core::native::Relationships) {
+        DEFAULT_RELATIONSHIPS_ON_DISK.store(
+            matches!(relationships, drevo_core::native::Relationships::Disk),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// Where stores on disk opened from now on keep their relationships
+    /// (see [`Self::set_default_relationships`]); on disk unless changed.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn default_relationships() -> drevo_core::native::Relationships {
+        if DEFAULT_RELATIONSHIPS_ON_DISK.load(std::sync::atomic::Ordering::Relaxed) {
+            drevo_core::native::Relationships::Disk
+        } else {
+            drevo_core::native::Relationships::Memory
+        }
     }
 
     /// The storage of a database kept on disk whatever the default: the
@@ -776,6 +808,7 @@ impl NativeService {
             compact_every_ops,
             false,
             Self::default_storage(),
+            Self::default_relationships(),
         )
     }
 
@@ -796,6 +829,7 @@ impl NativeService {
             Self::DEFAULT_COMPACT_EVERY_OPS,
             true,
             Self::default_storage(),
+            Self::default_relationships(),
         )
     }
 
@@ -829,6 +863,43 @@ impl NativeService {
             Self::DEFAULT_COMPACT_EVERY_OPS,
             false,
             storage,
+            Self::default_relationships(),
+        )
+    }
+
+    /// [`Self::open_with_storage`], keeping the store's relationships as
+    /// `relationships` says rather than as [`Self::default_relationships`]
+    /// does. It counts only for a store with its values on disk.
+    ///
+    /// ```
+    /// use drevo::native_service::NativeService;
+    /// use drevo_core::native::Relationships;
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let db = NativeService::open_with_layout(
+    ///     dir.path().join("tracker.wal"),
+    ///     NativeService::disk_storage(),
+    ///     Relationships::Memory,
+    /// )
+    /// .unwrap();
+    /// assert_eq!(db.graph().relationships(), Relationships::Memory);
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_with_layout(
+        path: impl AsRef<std::path::Path>,
+        storage: drevo_core::native::Storage,
+        relationships: drevo_core::native::Relationships,
+    ) -> Result<Self, DrevoError> {
+        Self::open_store(
+            path.as_ref(),
+            Self::DEFAULT_COMPACT_EVERY_OPS,
+            false,
+            storage,
+            relationships,
         )
     }
 
@@ -851,6 +922,7 @@ impl NativeService {
         compact_every_ops: u64,
         read_only: bool,
         storage: drevo_core::native::Storage,
+        relationships: drevo_core::native::Relationships,
     ) -> Result<Self, DrevoError> {
         // The replica identity (issue #389) lives on the store of record:
         // `NativeGraph::open_durable` loads/mints+persists `origin.json` next to
@@ -878,8 +950,12 @@ impl NativeService {
         } else if read_only {
             NativeGraph::open_read_only(path)?
         } else {
-            let graph =
-                NativeGraph::open_durable_with_storage(path, Self::default_wal_format(), storage)?;
+            let graph = NativeGraph::open_durable_with_layout(
+                path,
+                Self::default_wal_format(),
+                storage,
+                relationships,
+            )?;
             if Self::compacts_on_open(&graph, compact_every_ops) {
                 graph.compact_wal()?;
             }
