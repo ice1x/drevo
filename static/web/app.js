@@ -537,6 +537,8 @@
   }
 
   function renderStorage(bloat, keyspaces) {
+    // Where the active database keeps its values and relationships.
+    const layout = DbAccess ? DbAccess.layoutText(databasesInfo, currentDb) : null;
     const rows = (keyspaces || [])
       .filter((k) => k.entries > 0)
       .map((k) => {
@@ -561,6 +563,7 @@
         <div><dt>Bloat ratio</dt><dd>${ratio}</dd></div>
         <div><dt>Nodes</dt><dd>${(bloat.node_count ?? 0).toLocaleString()}</dd></div>
         <div><dt>Edges</dt><dd>${(bloat.edge_count ?? 0).toLocaleString()}</dd></div>
+        ${layout ? `<div><dt>Layout</dt><dd>${layout}</dd></div>` : ""}
       </dl>
       <h3 class="storage-subhead">Keyspaces (largest first)</h3>
       <table class="storage-keyspaces">
@@ -2743,6 +2746,8 @@
   async function switchDatabase(name) {
     if (!name || name === currentDb) return;
     currentDb = name;
+    // The picker follows a switch it did not make (a database just created).
+    if ($dbSelect && $dbSelect.value !== name) $dbSelect.value = name;
     showAccess();
     graphCache = null;
     activeKind = null;
@@ -2753,17 +2758,66 @@
     await loadOverview();
   }
 
-  // Prompt for a name, create the database, then switch to it.
-  async function createDatabase() {
-    const name = (window.prompt("New database name (A-Z, 0-9, _-):") || "").trim();
-    if (!name) return;
+  // The New database dialog: a name, where the values go and, on disk,
+  // where the relationships go. Creates the database, then switches to it.
+  const $newDbModal = document.getElementById("newdb-modal");
+  const $newDbForm = document.getElementById("newdb-form");
+  const $newDbName = document.getElementById("newdb-name");
+  const $newDbStorage = document.getElementById("newdb-storage");
+  const $newDbRelationships = document.getElementById("newdb-relationships");
+  const $newDbMsg = document.getElementById("newdb-msg");
+  const $newDbClose = document.getElementById("newdb-close");
+
+  // Relationships are a choice for a database on disk only.
+  function syncNewDbRelationships() {
+    if (!$newDbStorage || !$newDbRelationships) return;
+    const onDisk = $newDbStorage.value === "disk";
+    $newDbRelationships.disabled = !onDisk;
+    if (!onDisk) $newDbRelationships.value = "";
+  }
+
+  function createDatabase() {
+    if (!$newDbModal) return;
+    $newDbForm.reset();
+    syncNewDbRelationships();
+    $newDbMsg.hidden = true;
+    $newDbModal.hidden = false;
+    $newDbModal.setAttribute("aria-hidden", "false");
+    $newDbName.focus();
+  }
+
+  function closeNewDatabase() {
+    if (!$newDbModal) return;
+    $newDbModal.hidden = true;
+    $newDbModal.setAttribute("aria-hidden", "true");
+  }
+
+  async function submitNewDatabase(e) {
+    e.preventDefault();
+    const body = DbAccess.createRequest(
+      $newDbName.value,
+      $newDbStorage.value,
+      $newDbRelationships.value,
+    );
+    if (!body) return;
     try {
-      await apiPost("/databases", { name });
+      await apiPost("/databases", body);
+      closeNewDatabase();
       await loadDatabases();
-      await switchDatabase(name);
-    } catch (e) {
-      status(`Create database failed: ${e.message}`, "error");
+      await switchDatabase(body.name);
+    } catch (err) {
+      $newDbMsg.textContent = `Create database failed: ${err.message}`;
+      $newDbMsg.hidden = false;
     }
+  }
+
+  if ($newDbModal) {
+    $newDbStorage.addEventListener("change", syncNewDbRelationships);
+    $newDbForm.addEventListener("submit", submitNewDatabase);
+    $newDbClose.addEventListener("click", closeNewDatabase);
+    $newDbModal.addEventListener("click", (e) => {
+      if (e.target === $newDbModal) closeNewDatabase();
+    });
   }
 
   if ($dbSelect) {
@@ -3126,6 +3180,7 @@
     if (e.key === "Escape" && $storageModal && !$storageModal.hidden) closeStorage();
     if (e.key === "Escape" && $settingsModal && !$settingsModal.hidden) closeSettings();
     if (e.key === "Escape" && $reportModal && !$reportModal.hidden) closeReport();
+    if (e.key === "Escape" && $newDbModal && !$newDbModal.hidden) closeNewDatabase();
     if (e.key === "Escape" && !$historyMenu.hidden) closeHistoryMenu();
     if (e.key === "Escape" && !$nodeMenu.hidden) closeNodeMenu();
   });

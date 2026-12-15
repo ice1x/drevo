@@ -393,6 +393,23 @@ mod tests {
             APP_JS.contains("X-Drevo-Database"),
             "app.js must send the database selector header on API calls"
         );
+        // The New database dialog offers where values and relationships go
+        // (#973), and sends the choice through the tested helper.
+        for id in [
+            "newdb-modal",
+            "newdb-name",
+            "newdb-storage",
+            "newdb-relationships",
+        ] {
+            assert!(
+                INDEX_HTML.contains(&format!("id=\"{id}\"")),
+                "index.html must contain #{id}"
+            );
+        }
+        assert!(
+            APP_JS.contains("DbAccess.createRequest") && APP_JS.contains("DbAccess.layoutText"),
+            "app.js must build the create request and show the layout with db_access.js"
+        );
     }
 
     #[test]
