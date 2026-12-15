@@ -909,7 +909,7 @@ On a graph of 452,000 relationships with a cache of 128 MB, the heap of the open
 | opening it | 0.55 s | 0.52 s |
 | the neighbours of every node, one after another | 0.03 s | 0.10-0.12 s |
 | two hops from a quarter of the nodes | 0.07 s | 0.08 s |
-| a compaction | 3.0 s | 3.1 s |
+| a compaction, the first and every one after it | 2.8-3.0 s | 3.1-3.5 s |
 | store files | - | 37 MB |
 
 A walk that reads the neighbours of many nodes is slower: each list is read from a page of the
