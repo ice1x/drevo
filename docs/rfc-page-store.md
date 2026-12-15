@@ -1,7 +1,7 @@
 # RFC: Relationships on disk in a page store
 
-**Status:** accepted 2026-12-13, decisions D1 to D5 taken (section 7). Phases 1 to 4
-done (issues #967, #969, #971, #973); phase 5 (vacuum) is next.
+**Status:** accepted 2026-12-13, decisions D1 to D5 taken (section 7). Phases 1 to 5
+done (issues #967, #969, #971, #973, #975).
 
 **Follows:** [RFC: Disk-backed storage mode](https://github.com/ice1x/drevo/pull/938), whose
 phases 1 to 3 shipped: record values on disk behind one cache (`DREVO_STORAGE=disk`), storage
@@ -243,7 +243,18 @@ close to today's speed; a store larger than its cache traverses from disk, as Ne
    before included, since phases 2 and 3 need no conversion and an earlier version
    opens such a database (section 6 assumed a format change). `drevo.info()` stays
    build information; the layout is in `GET /databases`.
-5. Vacuum (4.8), if D5 is taken.
+5. Vacuum (4.8). Done (issue #975): `CALL drevo.storage.vacuum() YIELD nodeIds,
+   relationshipIds, epoch`, for administrators; `CALL drevo.storage.ids()` reads the epoch
+   and the ids left; `NativeGraph::vacuum_ids` in the library. The free ids and the epoch
+   are kept in `<log>.ids`, written by the vacuum and by every compaction; at open every id
+   the log mentions is taken from them, so an id taken and freed again waits for the next
+   vacuum. Amended from 4.8, decided 2026-12-15 with the phase: the horizon is "no
+   transaction open or prepared" (snapshots are transactions); replicas need no wait, as
+   they apply the log in order, a delete before the record that reuses its id; the epoch
+   is reported by `drevo.storage.ids()`, since `drevo.info()` is build information. On
+   the #927 graph with 6,400 nodes deleted, finding the free ids takes 0.07 s and the
+   vacuum is one compaction; `<log>.ids` is 1.2 MB for 6,399 node ids and 85,657
+   relationship ids, and reopening takes 0.49 s.
 6. (Only if measured) nodes on disk, index images at checkpoints.
 
 ## 9. Risks
