@@ -69,6 +69,7 @@ use crate::disk_values::{DataShare, DiskValues, ReadMemo, Rec, Stored};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::disk_values::{Loc, LogFile};
 pub use crate::disk_values::{Relationships, Storage, ValueCache, ValueCacheStats};
+pub use crate::free_ids::{ReusableIds, VacuumError};
 
 use crate::adjacency::{adj_sort_key, insert_adj_sorted, kind_run, AdjEntry, AdjTable};
 
@@ -176,20 +177,36 @@ pub struct OpenReport {
 struct IdCounters {
     node: std::sync::atomic::AtomicU64,
     edge: std::sync::atomic::AtomicU64,
+    /// The ids the latest vacuum freed and nobody took since, handed out
+    /// before new ones, and the id epoch.
+    free: std::sync::Mutex<crate::free_ids::FreeIds>,
 }
 
 impl IdCounters {
+    fn free(&self) -> std::sync::MutexGuard<'_, crate::free_ids::FreeIds> {
+        self.free.lock().unwrap_or_else(|e| e.into_inner())
+    }
     fn next_node(&self) -> u64 {
+        if let Some(id) = self.free().nodes.pop_first() {
+            return id;
+        }
         self.node.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
     }
     fn next_edge(&self) -> u64 {
+        if let Some(id) = self.free().edges.pop_first() {
+            return id;
+        }
         self.edge.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
     }
+    /// An id in the log is taken: replaying a record created from the free
+    /// ids takes it from them again.
     fn observe_node(&self, id: u64) {
         self.node.fetch_max(id, std::sync::atomic::Ordering::SeqCst);
+        self.free().nodes.remove(id);
     }
     fn observe_edge(&self, id: u64) {
         self.edge.fetch_max(id, std::sync::atomic::Ordering::SeqCst);
+        self.free().edges.remove(id);
     }
     fn last_node(&self) -> u64 {
         self.node.load(std::sync::atomic::Ordering::SeqCst)
@@ -2754,6 +2771,8 @@ pub(crate) struct LogSnapshot {
     pub(crate) stamps: Vec<u8>,
     /// `sequences.json`, as it stands.
     pub(crate) sequences: Vec<u8>,
+    /// `<log>.ids`, the free ids and the id epoch, when a vacuum ran.
+    pub(crate) ids: Option<Vec<u8>>,
 }
 
 /// The write-ahead-log file plus its path (needed so [`compact_wal`] can
@@ -4878,6 +4897,133 @@ impl NativeGraph {
         self.storage.clone()
     }
 
+    /// Make the ids of deleted records reusable: every id below the last
+    /// one handed out, of nodes and of relationships, that names no record
+    /// and no kept tombstone. New records take them lowest first, before
+    /// any new id; a live record keeps its id. Raises the id epoch, so an id
+    /// kept outside the graph since an earlier epoch may name another record
+    /// now. A graph hands out each id once unless this runs.
+    ///
+    /// It compacts the log first, then keeps the free ids and the epoch in
+    /// `<log>.ids`, written durably. Runs only when no transaction is open
+    /// and none is prepared. Returns how many ids became reusable and the
+    /// new epoch.
+    ///
+    /// ```
+    /// use drevo_core::engine::GraphEngine;
+    /// use drevo_core::model::{NewNode, Properties};
+    /// use drevo_core::native::NativeGraph;
+    ///
+    /// let g = NativeGraph::new();
+    /// // Tombstones kept for merging with peers keep their ids taken.
+    /// g.set_tombstone_retention(Some(std::time::Duration::ZERO));
+    /// let task = |title: &str| NewNode {
+    ///     kind: "Task".into(),
+    ///     title: title.into(),
+    ///     body: String::new(),
+    ///     body_html: String::new(),
+    ///     properties: Properties::new(),
+    /// };
+    /// let triage = g.create_node(task("triage")).unwrap().id;
+    /// g.create_node(task("deploy")).unwrap();
+    /// g.delete_node(triage).unwrap();
+    /// assert_eq!(g.vacuum_ids().unwrap().node_ids, 1);
+    /// assert_eq!(g.create_node(task("rollback")).unwrap().id, triage);
+    /// assert_eq!(g.id_epoch(), 1);
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`VacuumError::TransactionsOpen`] or
+    /// [`VacuumError::PreparedTransactionPending`] while transactions are
+    /// open or prepared; [`VacuumError::ReadOnly`]; [`VacuumError::Core`]
+    /// when the log cannot be compacted or the free ids written.
+    pub fn vacuum_ids(&self) -> std::result::Result<ReusableIds, VacuumError> {
+        if self.is_read_only() {
+            return Err(VacuumError::ReadOnly);
+        }
+        self.vacuum_refusal(&read(&self.inner))?;
+        // Tombstones past their retention go first: their ids are free.
+        self.checkpoint_tombstones();
+        // The compacted log no longer mentions the records deleted, so
+        // replaying it does not take their ids back.
+        #[cfg(not(target_arch = "wasm32"))]
+        self.compact_wal()?;
+        let guard = self.write_unless_read_only()?;
+        // No transaction begins while the lock is held.
+        self.vacuum_refusal(&guard)?;
+        let inner: &Inner = &guard;
+        let tombstones = self.tombstones.read().unwrap_or_else(|e| e.into_inner());
+        let (last_node, last_edge) = (inner.ids.last_node(), inner.ids.last_edge());
+        // The ids below `last` that name no record (listed in one pass over
+        // the records: on disk a scan reads the store in order, where a
+        // lookup per id would read a page each) and no kept tombstone. The
+        // last ids stay taken: the compacted log marks them (#965).
+        let unused = |live: Vec<u64>, last: u64, tomb: fn(u64) -> StampTarget| {
+            let mut live = live;
+            live.sort_unstable();
+            let mut live = live.into_iter().peekable();
+            crate::free_ids::IdRanges::from_sorted((1..last).filter(|&id| {
+                while live.next_if(|&l| l < id).is_some() {}
+                live.next_if_eq(&id).is_none() && !tombstones.contains_key(&tomb(id))
+            }))
+        };
+        let nodes = unused(inner.nodes.keys().collect(), last_node, StampTarget::Node);
+        let edges = unused(inner.edges.keys().collect(), last_edge, StampTarget::Edge);
+        drop(tombstones);
+        let free = crate::free_ids::FreeIds {
+            nodes,
+            edges,
+            epoch: inner.ids.free().epoch + 1,
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(wal) = &self.wal {
+            let path = wal.lock().unwrap_or_else(|e| e.into_inner()).path.clone();
+            crate::free_ids::store(
+                &sidecar_path(&path, crate::free_ids::SIDECAR),
+                self.seal_key.as_deref(),
+                &free,
+            )
+            .map_err(crate::error::CoreError::from)?;
+        }
+        let report = free.report();
+        *inner.ids.free() = free;
+        Ok(report)
+    }
+
+    /// Why a vacuum cannot run now, if it cannot.
+    fn vacuum_refusal(&self, inner: &Inner) -> std::result::Result<(), VacuumError> {
+        let open: usize = self
+            .active_bases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .sum();
+        if open > 0 {
+            return Err(VacuumError::TransactionsOpen(open));
+        }
+        if !inner.prepared.is_empty() {
+            return Err(VacuumError::PreparedTransactionPending(
+                inner.prepared.keys().cloned().collect(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The ids this graph hands out again before new ones, and its id epoch
+    /// ([`vacuum_ids`](Self::vacuum_ids)).
+    #[must_use]
+    pub fn reusable_ids(&self) -> ReusableIds {
+        read(&self.inner).ids.free().report()
+    }
+
+    /// How many vacuums this graph has run: 0 for a graph that never
+    /// reused an id ([`vacuum_ids`](Self::vacuum_ids)).
+    #[must_use]
+    pub fn id_epoch(&self) -> u64 {
+        read(&self.inner).ids.free().epoch
+    }
+
     /// Where this graph keeps its relationships.
     #[must_use]
     pub fn relationships(&self) -> Relationships {
@@ -5107,6 +5253,12 @@ impl NativeGraph {
         // races).
         let [origin_path, stamps_path, tombstones_path, sequences_path] =
             adopt_engine_sidecars(path, read_only)?;
+        // The ids a vacuum freed: in place before the log is replayed, which
+        // takes from them every id it mentions.
+        let mut free_ids = Some(crate::free_ids::load(
+            &sidecar_path(path, crate::free_ids::SIDECAR),
+            seal_key.as_deref(),
+        )?);
         let mut inner = Inner::default();
         if let Storage::Disk(cache) = &storage {
             inner.disk = Some(Arc::clone(&cache.0));
@@ -5180,6 +5332,7 @@ impl NativeGraph {
                     ];
                 }
             }
+            *inner.ids.free() = free_ids.take().unwrap_or_default();
             let ops_since = &mut report.ops_since_checkpoint;
             let batched = &mut batched;
             let spilled = &mut spilled;
@@ -5223,6 +5376,9 @@ impl NativeGraph {
         } else {
             Replayed::Empty
         };
+        if let Some(free) = free_ids.take() {
+            *inner.ids.free() = free;
+        }
         inner.trim_adjacency();
         if let Some(disk) = &inner.disk {
             let (nodes, edges) = inner.on_disk();
@@ -5497,6 +5653,14 @@ impl NativeGraph {
             }
             _ => None,
         };
+        // The free ids as they stand, before the new log replaces the old
+        // one: the new log no longer mentions the ids taken from them since
+        // the last time, so it could not take them from the file again.
+        crate::free_ids::store(
+            &sidecar_path(&sink.path, crate::free_ids::SIDECAR),
+            self.seal_key.as_deref(),
+            &inner.ids.free(),
+        )?;
         // The old checkpoint goes first: a crash before the new one is in
         // place leaves no checkpoint, never one of another log.
         let checkpoint_path = sidecar_path(&sink.path, crate::checkpoint::SIDECAR);
@@ -5728,6 +5892,7 @@ impl NativeGraph {
             .iter()
             .map(|(t, tomb)| (*t, *tomb))
             .collect();
+        let free_ids = inner.ids.free().clone();
         let stamps: Vec<(StampTarget, Stamp)> = self
             .stamps
             .read()
@@ -5745,6 +5910,15 @@ impl NativeGraph {
             crate::sealed_file::TOMBSTONES,
             &serde_json::to_vec(&tombstones)?,
         )?;
+        let ids = if free_ids.is_blank() {
+            None
+        } else {
+            Some(crate::sealed_file::encode(
+                key,
+                crate::sealed_file::FREE_IDS,
+                &free_ids.to_bytes(),
+            )?)
+        };
         Ok(Some(LogSnapshot {
             file,
             len,
@@ -5753,6 +5927,7 @@ impl NativeGraph {
             tombstones,
             stamps: stamp_lines,
             sequences: self.sequences.snapshot_bytes(),
+            ids,
         }))
     }
 

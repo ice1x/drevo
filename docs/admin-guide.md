@@ -1179,7 +1179,11 @@ Next to each log sit its sidecars, named after the log file (`native.wal.origin.
 - `<log>.rels` and `<log>.adj`: the relationships and neighbour lists of a database on disk as
   of the last compaction (see [Relationships on disk](#relationships-on-disk)). Like the
   checkpoint, they can be deleted at any time, a backup does not carry them, and a restore
-  removes them.
+  removes them;
+- `<log>.ids`: the ids a vacuum freed and nobody took yet, and the id epoch (see
+  [Reusing the ids of deleted records](#reusing-the-ids-of-deleted-records)). It exists only
+  once a vacuum ran. A backup carries it. Do not delete it: the database would start at epoch 0
+  again. A damaged one stops the database from opening.
 
 Two stores whose logs share a directory therefore keep their own sidecars. A store written by an
 earlier version has them under fixed names (`origin.json`, …): it takes them over the first time
@@ -1212,6 +1216,43 @@ A server restarted many times a day no longer rewrites its logs at every start. 
 64,000 nodes and 452,000 relationships with a 210 MB log, a database on disk opens in
 0.55 s from its checkpoint (10 MB) against 2.3 s reading its whole log, and the server opens it
 in about 1 s against 5 s, of which 2.7 s were the compaction.
+
+### Reusing the ids of deleted records
+
+A database hands out each node id and relationship id once: a deleted record leaves a gap, and the
+ids only grow. To reuse the ids of deleted records, an administrator runs a vacuum:
+
+```cypher
+CALL drevo.storage.vacuum() YIELD nodeIds, relationshipIds, epoch
+```
+
+Every id below the last one handed out that names no record becomes free. New nodes and
+relationships take free ids, lowest first, before any new id. A live record keeps its id. The
+procedure returns how many node and relationship ids became free and the database's new
+**id epoch**. It also logs a warning: an id kept outside the database since an earlier epoch may
+name another record now. An application that stores ids keeps the epoch next to them, or stores
+`uuid` instead. To read the epoch and how many freed ids are left:
+
+```cypher
+CALL drevo.storage.ids() YIELD epoch, nodeIds, relationshipIds
+```
+
+A database that never ran a vacuum is at epoch 0 and reuses nothing.
+
+The vacuum:
+
+- needs `EXECUTE ADMIN PROCEDURES` (the `admin` role), runs in auto-commit mode only, and is
+  refused on a read-only database;
+- runs only while no other transaction is open and none is prepared. Otherwise it fails and
+  changes nothing; run it again when they end;
+- compacts the log first, then writes the free ids to `<log>.ids`. On a graph of 64,000 nodes
+  and 452,000 relationships with 6,400 nodes deleted, finding the free ids takes 0.07 s; the
+  rest is the compaction;
+- frees no id whose tombstone is still kept for merging with peers (the server keeps none).
+
+An id taken after a vacuum and freed again waits for the next vacuum, also across a restart or a
+crash: at start, every id the log mentions is taken from the free ids. Replicas apply the log in
+order, so they apply a delete before a record that reuses its id.
 
 
 ### Physical backups
@@ -1414,7 +1455,7 @@ XChaCha20-Poly1305: the data on disk reads as random bytes, and a changed byte i
 refused. Encrypted:
 
 - every database's log and its sidecars (`.origin.json`, `.tombstones.json`, `.stamps.jsonl`,
-  `.semantic.json`, `.sequences.json`);
+  `.semantic.json`, `.sequences.json`, `.ids`);
 - the server's `database_access.json`, `security.json` (users, password hashes, roles and
   privileges) and `embeddings_config.json` (the embeddings provider and its API key);
 - physical backups, which copy the encrypted files as they are.

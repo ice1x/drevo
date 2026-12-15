@@ -85,6 +85,7 @@ mod edge_table;
 pub mod encryption;
 pub mod engine;
 pub mod error;
+mod free_ids;
 mod fts_store;
 pub mod hlc;
 mod id_set;

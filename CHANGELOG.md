@@ -8,6 +8,18 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Added
 
+- **Reusing the ids of deleted records on request: `CALL
+  drevo.storage.vacuum()`** (issue #975, phase 5 of
+  `docs/rfc-page-store.md`). A database still hands out each id once; an
+  administrator's vacuum makes every id below the last one that names no
+  record reusable, lowest first, and raises the database's id epoch, which
+  it returns with the counts of node and relationship ids freed, and logs a
+  warning. Live records keep their ids. It runs only while no other
+  transaction is open or prepared, compacts the log first and keeps the
+  free ids in `<log>.ids` (sealed on an encrypted store, carried by
+  backups); an id taken and freed again waits for the next vacuum, across a
+  crash too. `CALL drevo.storage.ids()` reads the epoch and the ids left.
+  In drevo-core: `NativeGraph::vacuum_ids`, `reusable_ids` and `id_epoch`.
 - **Relationships on disk for the server: `DREVO_RELATIONSHIPS`,
   `CREATE DATABASE ... OPTIONS {relationships: ...}` and the Web UI**
   (issue #973, phase 4 of `docs/rfc-page-store.md`). A database with its

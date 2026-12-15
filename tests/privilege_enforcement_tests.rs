@@ -232,6 +232,16 @@ async fn administration_procedures_need_execute_admin_procedures() {
     t.ok("admin", "CALL drevo.tx.listPrepared()").await;
 }
 
+/// Reusing ids changes what an id names: only an administrator runs it;
+/// reading the id epoch needs nothing more than running procedures.
+#[tokio::test]
+async fn vacuuming_ids_needs_execute_admin_procedures() {
+    let t = Tracker::seeded().await;
+    t.forbidden("ed", "CALL drevo.storage.vacuum()").await;
+    t.ok("admin", "CALL drevo.storage.vacuum()").await;
+    t.ok("rita", "CALL drevo.storage.ids()").await;
+}
+
 #[tokio::test]
 async fn writing_procedures_need_write() {
     let t = Tracker::seeded().await;
