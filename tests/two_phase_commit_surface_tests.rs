@@ -475,3 +475,27 @@ fn service_resolving_inside_a_transaction_names_the_cause() {
     svc.rollback_tx(tx);
     assert_eq!(svc.list_prepared().len(), 1);
 }
+
+/// A server that stopped with a transaction prepared (an ERP order waiting
+/// for the payment service's decision) restarts with it still prepared, and
+/// a new order placed over Bolt commits: it takes new ids, not the ones the
+/// prepared order holds (issue #976).
+#[test]
+fn after_a_restart_a_transaction_commits_beside_a_prepared_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native.wal");
+    {
+        let svc = NativeService::open(&path).unwrap();
+        ok(&svc, "CREATE (:Customer {name: 'Acme'})");
+        prepare_creating(&svc, "Order", 2, "payment-7");
+    }
+    let svc = Arc::new(NativeService::open(&path).unwrap());
+    assert_eq!(svc.list_prepared().len(), 1, "still prepared");
+    let mut s = hello(&svc);
+    begin(&mut s);
+    assert_eq!(failure_code(&run(&mut s, "CREATE (:Order {n: 3})")), None);
+    assert_eq!(failure_code(&s.handle(ClientMessage::Commit)), None);
+    ok(&svc, "CALL drevo.tx.commitPrepared('payment-7')");
+    assert_eq!(count(&svc, "Order"), 3);
+    assert_eq!(count(&svc, "Customer"), 1);
+}

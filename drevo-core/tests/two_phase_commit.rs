@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use drevo_core::engine::GraphEngine;
 use drevo_core::error::CoreError;
-use drevo_core::model::{NewNode, NodePatch, Properties};
+use drevo_core::model::{NewEdge, NewNode, NodePatch, Properties};
 use drevo_core::native::{
     CommitError, Constraint, NativeGraph, NativeTxId, PrepareError, ResolveError,
 };
@@ -51,6 +51,16 @@ fn node(title: &str) -> NewNode {
         title: title.to_string(),
         body: String::new(),
         body_html: String::new(),
+        properties: Properties::default(),
+    }
+}
+
+fn knows(from: u64, to: u64) -> NewEdge {
+    NewEdge {
+        from_id: from,
+        to_id: to,
+        kind: "KNOWS".into(),
+        weight: 1.0,
         properties: Properties::default(),
     }
 }
@@ -578,4 +588,35 @@ fn tx_has_writes_reports_buffered_writes_of_an_open_transaction() {
         "a closed transaction has no writes"
     );
     assert!(g.tx_rollback(reader));
+}
+
+/// A prepared transaction holds the ids of the records it created until it
+/// is resolved, through a restart too: a transaction after the restart
+/// takes new ids, does not collide with the prepared one and commits.
+#[test]
+fn a_restart_does_not_hand_out_the_ids_a_prepared_transaction_holds() {
+    let dir = TmpDir::new();
+    let (held_node, held_edge);
+    {
+        let g = NativeGraph::open_durable(dir.wal()).unwrap();
+        let alice = g.create_node(node("alice")).unwrap().id;
+        let tx = g.tx_begin();
+        let engine = g.tx_engine(tx).unwrap();
+        held_node = engine.create_node(node("bob")).unwrap().id;
+        held_edge = engine.create_edge(knows(alice, held_node)).unwrap().id;
+        g.tx_prepare(tx, "onboarding").unwrap();
+        // Crash: the graph is dropped with the transaction unresolved.
+    }
+    let g = NativeGraph::open_durable(dir.wal()).unwrap();
+    let tx = g.tx_begin();
+    let engine = g.tx_engine(tx).unwrap();
+    let carol = engine.create_node(node("carol")).unwrap().id;
+    let edge = engine.create_edge(knows(1, carol)).unwrap().id;
+    assert_ne!(carol, held_node, "a new node id");
+    assert_ne!(edge, held_edge, "a new relationship id");
+    g.tx_commit(tx)
+        .expect("touches nothing the prepared transaction wrote");
+    g.commit_prepared("onboarding").unwrap();
+    assert_eq!(titles(&g), vec!["alice", "bob", "carol"]);
+    assert_eq!(g.all_edges().unwrap().len(), 2);
 }
