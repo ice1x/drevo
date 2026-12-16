@@ -406,3 +406,28 @@ fn an_encrypted_store_seals_its_free_ids() {
         "no key, no store"
     );
 }
+
+/// A prepared transaction that took a freed id holds it through a restart:
+/// the id is not handed out again before the transaction is resolved.
+#[test]
+fn a_prepared_transaction_keeps_a_freed_id_through_a_restart() {
+    let dir = TmpDir::new();
+    let path = wal(&dir, "prepared");
+    {
+        let g = open(&path, &Storage::Memory);
+        board(&g);
+        g.vacuum_ids().unwrap();
+        let tx = g.tx_begin();
+        let held = g.tx_engine(tx).unwrap().create_node(task(90)).unwrap().id;
+        assert_eq!(held, 3);
+        g.tx_prepare(tx, "release-12").unwrap();
+    }
+    let g = open(&path, &Storage::Memory);
+    assert_eq!(g.reusable_ids(), reusable(1, 4, 1), "3 is held");
+    let tx = g.tx_begin();
+    let id = g.tx_engine(tx).unwrap().create_node(task(91)).unwrap().id;
+    assert_eq!(id, 4);
+    g.tx_commit(tx).unwrap();
+    g.commit_prepared("release-12").unwrap();
+    assert_eq!(g.get_node(3).unwrap().unwrap().title, "Task 90");
+}
