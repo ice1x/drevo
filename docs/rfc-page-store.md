@@ -3,7 +3,7 @@
 **Status:** accepted 2026-12-13, decisions D1 to D5 taken (section 7). Phases 1 to 5
 done (issues #967, #969, #971, #973, #975).
 
-**Follows:** [RFC: Disk-backed storage mode](https://github.com/ice1x/drevo/pull/938), whose
+**Follows:** [RFC: Disk-backed storage mode](rfc-disk-mode.md), whose
 phases 1 to 3 shipped: record values on disk behind one cache (`DREVO_STORAGE=disk`), storage
 chosen per database, packed number lists, a value cache sized to the data. Its phase 4, topology
 on disk "only if measurements call for it", is this RFC.
