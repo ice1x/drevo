@@ -1251,6 +1251,16 @@ impl Inner {
                 prepared_at_ms,
                 ops,
             } => {
+                // The records it creates hold their ids until it is
+                // resolved: none is handed out again meanwhile, after a
+                // restart either.
+                for op in &ops {
+                    match op {
+                        WalOp::UpsertNode(node) => self.ids.observe_node(node.id),
+                        WalOp::UpsertEdge(edge) => self.ids.observe_edge(edge.id),
+                        _ => {}
+                    }
+                }
                 // A new prepare reusing a gid starts afresh.
                 self.heuristic.remove(&gid);
                 self.prepared.insert(

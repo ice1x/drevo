@@ -739,6 +739,15 @@ history and the in-repo issue tracker; format loosely follows
   deleted again, so any reader of the log, including a backup, a replica
   or an older version, counts past it).
 
+- **After a restart, a transaction no longer takes the ids a prepared
+  transaction holds** (issue #976). Replaying a prepared transaction kept
+  its records for its resolution but did not count their ids, so after a
+  restart (before any compaction) the next transaction to create a node or
+  relationship got one of them, and its commit failed with
+  `PreparedPending` (Bolt `Neo.TransientError.Transaction.LockAcquisitionTimeout`)
+  though it touched nothing the prepared one wrote. The ids are counted
+  when the prepared transaction is replayed.
+
 - **A database on disk whose log rewrites records of a large commit opens
   in seconds** (issue #960). Replaying a rewrite or a delete of a node reads
   the record it replaces. On disk, that record was read through the value
