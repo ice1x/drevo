@@ -1,6 +1,10 @@
 # RFC: Disk-backed storage mode (#927)
 
-**Status:** draft 2026-12-10, for the maintainer's decision on D1 and D2 (section 6).
+**Status:** accepted; decisions taken (section 6): D1 packed number lists, done as drevo-core
+0.3 (#958); D2 values first; D3 one cache per server. Phases 1 to 3 done: values on disk behind
+one cache, `DREVO_STORAGE=disk` (#940), storage chosen per database (#957), full-text postings
+on disk (#943), a smaller property index (#954), a cache sized to the data (#959). Phase 4,
+topology on disk, is [RFC: Relationships on disk in a page store](rfc-page-store.md).
 
 **Motivation:** a database keeps every record, every property value and every index in memory; the
 log on disk is only replayed into memory on open. The memory a server needs therefore grows with
