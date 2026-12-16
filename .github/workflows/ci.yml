@@ -396,6 +396,22 @@ jobs:
       # write a tiny model, nothing is downloaded.
       - name: Run ner-local feature tests (nextest)
         run: cargo nextest run --no-fail-fast --features ner-local --lib --test ner_local_tests -E 'binary(ner_local_tests) | (kind(lib) & test(extract::gliner))'
+      - name: Free disk before the gRPC / Arrow Flight login tests
+        # The feature steps above leave their test executables behind; a
+        # green run had 2.8 GB of 145 GB left after the last of them, and
+        # three runs in a row ran out of disk in the gRPC / Flight TLS step
+        # (#981). The
+        # login and TLS steps build the biggest feature sets. Free them as
+        # `Free disk after the full suite` does.
+        run: |
+          df -h "$CARGO_TARGET_DIR"
+          shopt -s nullglob
+          for dir in "$CARGO_TARGET_DIR"/debug/deps "$CARGO_TARGET_DIR"/debug/build/*/*/out; do
+            [ -d "$dir" ] || continue
+            find "$dir" -maxdepth 1 -type f -perm -u+x -name '*-*' ! -name '*.*' \
+              ! -name 'build_script_*' ! -name 'build-script-*' -delete
+          done
+          df -h "$CARGO_TARGET_DIR"
       # Logging in to gRPC and Arrow Flight (issue #634): needs the users
       # (`auth`) and both services.
       - name: Run gRPC / Arrow Flight login tests (nextest)

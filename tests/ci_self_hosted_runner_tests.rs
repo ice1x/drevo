@@ -1259,6 +1259,62 @@ fn the_step_before_the_doctests_frees_the_feature_steps_test_executables() {
     );
 }
 
+/// The feature steps each link their own test executables into the one
+/// target dir; after the last of them a green run had 2.8 GB of the
+/// runner's 145 GB left, and three runs in a row ran out of disk in the
+/// gRPC / Flight TLS step (#981). The disk is freed before the gRPC / Arrow Flight login step.
+#[test]
+fn the_disk_is_freed_before_the_grpc_and_flight_login_and_tls_steps() {
+    let job = ci_yml_job("test");
+    let step = |name: &str| {
+        job.find(&format!("name: {name}"))
+            .unwrap_or_else(|| panic!("the ci.yml `test` job has no step `{name}`"))
+    };
+    let last_single_feature = step("Run ner-local feature tests");
+    let free = step("Free disk before the gRPC / Arrow Flight login tests");
+    let login = step("Run gRPC / Arrow Flight login tests");
+    let tls = step("Run gRPC / Flight TLS tests");
+    assert!(
+        last_single_feature < free && free < login && login < tls,
+        "the disk must be freed after the single-feature steps and before \
+         the gRPC / Arrow Flight login and TLS steps"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_step_before_the_grpc_and_flight_login_tests_frees_test_executables() {
+    let left = after_step(
+        "Free disk before the gRPC / Arrow Flight login tests",
+        "before_rpc_login",
+        &[
+            (
+                "debug/build/drevo/43f151343986fab3/out/arrow_flight_tests-43f151343986fab3",
+                true,
+            ),
+            (
+                "debug/build/drevo/b64e05888a4ceed6/out/ner_local_tests-b64e05888a4ceed6",
+                true,
+            ),
+            (
+                "debug/build/drevo/43f151343986fab3/out/libdrevo-43f151343986fab3.rlib",
+                false,
+            ),
+            (
+                "debug/build/quote/29ddd80bdc05a35a/out/build_script_build",
+                true,
+            ),
+        ],
+    );
+    assert_eq!(
+        left,
+        [
+            "debug/build/drevo/43f151343986fab3/out/libdrevo-43f151343986fab3.rlib",
+            "debug/build/quote/29ddd80bdc05a35a/out/build_script_build",
+        ]
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn the_free_disk_step_passes_on_a_target_dir_with_nothing_to_free() {
