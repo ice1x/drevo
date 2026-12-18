@@ -4086,6 +4086,70 @@ impl NativeGraph {
         )
     }
 
+    /// Adds to `written` the nodes registered transaction `id` wrote after its
+    /// first `from` writes, and returns how many writes it has made: pass that
+    /// back as `from` next time to read only the newer ones. `None` when
+    /// something was committed since the transaction began, and for a closed
+    /// id, as with [`tx_index_overlay`](Self::tx_index_overlay), which this
+    /// builds up a piece at a time.
+    ///
+    /// A statement that looks nodes up through indexes while it writes calls
+    /// this before each lookup: its own writes so far complete the index
+    /// candidates, at the cost of the writes since the previous lookup.
+    ///
+    /// ```
+    /// use std::collections::HashSet;
+    ///
+    /// use drevo_core::engine::GraphEngine;
+    /// use drevo_core::model::{NewNode, Properties};
+    /// use drevo_core::native::NativeGraph;
+    ///
+    /// let note = |title: &str| NewNode {
+    ///     kind: "note".to_string(),
+    ///     title: title.to_string(),
+    ///     body: String::new(),
+    ///     body_html: String::new(),
+    ///     properties: Properties::default(),
+    /// };
+    /// let g = NativeGraph::new();
+    /// let tx = g.tx_begin();
+    /// let engine = g.tx_engine(tx).unwrap();
+    /// let mut written = HashSet::new();
+    /// let first = engine.create_node(note("first")).unwrap();
+    /// let seen = g.tx_index_overlay_since(tx, 0, &mut written).unwrap();
+    /// assert_eq!(written, HashSet::from([first.id]));
+    /// let second = engine.create_node(note("second")).unwrap();
+    /// let seen = g.tx_index_overlay_since(tx, seen, &mut written).unwrap();
+    /// assert_eq!(written, HashSet::from([first.id, second.id]));
+    /// assert_eq!(seen, 2);
+    /// ```
+    pub fn tx_index_overlay_since(
+        &self,
+        id: NativeTxId,
+        from: usize,
+        written: &mut std::collections::HashSet<u64>,
+    ) -> Option<usize> {
+        // The live graph first, then the transaction list, one lock at a time.
+        let live = Arc::clone(&read(&self.inner));
+        let txs = self.reg_txs.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = txs.get(&id.0)?;
+        if !Arc::ptr_eq(&slot.base, &live) {
+            return None;
+        }
+        for op in slot.ops.get(from..).unwrap_or_default() {
+            match op {
+                WalOp::UpsertNode(n) => {
+                    written.insert(n.id);
+                }
+                WalOp::DeleteNode(id) => {
+                    written.insert(*id);
+                }
+                _ => {}
+            }
+        }
+        Some(slot.ops.len())
+    }
+
     /// What registered transaction `id` has changed so far: the committed and
     /// the in-transaction version of every node and relationship it created,
     /// updated or deleted, including relationships removed together with a
