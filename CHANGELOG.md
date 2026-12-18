@@ -720,6 +720,16 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Fixed
 
+- **A Cypher statement keeps using the indexes after its first write**
+  (issue #986). Once a statement had written, every later node lookup in it
+  walked the whole graph, because the label and property indexes do not yet
+  show the statement's own writes: a batched `UNWIND $rows AS r MERGE (n:L
+  {key: r.key}) SET ...` that creates nodes, or a `MATCH` after a `CREATE`,
+  cost one walk of the graph per row. The lookup now reads the indexes and
+  adds the nodes the transaction has written so far, this statement
+  included, reading only the writes since the previous lookup. drevo-core
+  0.3.2: `NativeGraph::tx_index_overlay_since`.
+
 - **Writing to a database on disk no longer slows down as its full-text
   index grows** (issue #984). A full-text index on disk kept up to 1 MB of
   changes in memory and then rewrote its whole file to merge them, so the
