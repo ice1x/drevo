@@ -3956,6 +3956,10 @@ struct Executor<'a> {
     /// The nodes an explicit transaction wrote in earlier statements, added
     /// to every index lookup (see [`NativeQueryContext::tx_written`]).
     native_tx_written: Option<&'a std::collections::HashSet<u64>>,
+    /// Once the statement has written: the nodes its transaction has written
+    /// so far, this statement included, and how many of the transaction's
+    /// writes they were read from (see [`Self::refresh_written`]).
+    written_so_far: std::cell::RefCell<(usize, std::collections::HashSet<u64>)>,
     /// At most how many rows the MATCH being run has to produce: the next
     /// clause keeps only that many (`WITH … LIMIT k`, see `limit_cap`).
     match_cap: Option<usize>,
@@ -4056,6 +4060,7 @@ impl<'a> Executor<'a> {
             native_points: ctx.points,
             native_values: ctx.values,
             native_tx_written: ctx.tx_written,
+            written_so_far: std::cell::RefCell::default(),
             native_embedder: ctx.embedder,
             native_reranker: ctx.reranker,
             native_semantic: ctx.semantic,
@@ -6108,7 +6113,13 @@ impl<'a> Executor<'a> {
         // writes - a false negative that would drop rows. Falling back to the scan
         // + exact filter (which reads the live engine) keeps a stale index costing
         // only speed, never answers.
-        let indexes_trusted = !self.statement_has_written();
+        // Once this statement has written, the indexes still describe the
+        // graph as it found it; the nodes its transaction has written so far,
+        // read here, complete them. Without a transaction to read them from,
+        // fall back to the scan.
+        let wrote = self.statement_has_written();
+        let fresh = wrote && self.refresh_written();
+        let indexes_trusted = !wrote || fresh;
         let prop_cands = if indexes_trusted {
             self.native_property_candidates(pattern, row)?
         } else {
@@ -6137,13 +6148,13 @@ impl<'a> Executor<'a> {
         // keeps few of them never holds them all: on disk a node is read
         // when its turn comes (#944).
         if let Some(nodes) = prop_cands {
-            for node in &self.with_tx_written(nodes)? {
+            for node in &self.with_tx_written(nodes, fresh)? {
                 if !visit(node)? {
                     break;
                 }
             }
         } else if let Some(ids) = label_cands {
-            for id in self.with_tx_written_ids(ids) {
+            for id in self.with_tx_written_ids(ids, fresh) {
                 if let Some(node) = self.engine().get_node(id)? {
                     if !visit(&node)? {
                         break;
@@ -6166,11 +6177,36 @@ impl<'a> Executor<'a> {
         Ok(())
     }
 
+    /// Reads the nodes the statement's transaction wrote since the last
+    /// call into [`Self::written_so_far`]; `false` when there is no
+    /// transaction, or something was committed since it began, so the
+    /// indexes cannot be completed.
+    fn refresh_written(&self) -> bool {
+        let Some((graph, tx)) = self.native_tx else {
+            return false;
+        };
+        let mut written = self.written_so_far.borrow_mut();
+        let (seen, nodes) = &mut *written;
+        match graph.tx_index_overlay_since(tx, *seen, nodes) {
+            Some(now) => {
+                *seen = now;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Label candidate ids, completed with the nodes the explicit
     /// transaction wrote in earlier statements, as
-    /// [`with_tx_written`](Self::with_tx_written) does with nodes.
-    fn with_tx_written_ids(&self, mut ids: Vec<u64>) -> Vec<u64> {
-        let Some(written) = self.native_tx_written.filter(|w| !w.is_empty()) else {
+    /// [`with_tx_written`](Self::with_tx_written) does with nodes; with
+    /// `fresh`, with every node it has written, this statement included.
+    fn with_tx_written_ids(&self, mut ids: Vec<u64>, fresh: bool) -> Vec<u64> {
+        let so_far = fresh.then(|| self.written_so_far.borrow());
+        let written = match &so_far {
+            Some(so_far) => Some(&so_far.1),
+            None => self.native_tx_written,
+        };
+        let Some(written) = written.filter(|w| !w.is_empty()) else {
             return ids;
         };
         let have: std::collections::HashSet<u64> = ids.iter().copied().collect();
@@ -6184,9 +6220,19 @@ impl<'a> Executor<'a> {
     }
 
     /// Index candidates `nodes`, completed with the nodes the explicit
-    /// transaction wrote in earlier statements, as the transaction sees them.
-    fn with_tx_written(&self, mut nodes: Vec<Arc<Node>>) -> ExecResultT<Vec<Arc<Node>>> {
-        let Some(written) = self.native_tx_written.filter(|w| !w.is_empty()) else {
+    /// transaction wrote in earlier statements, as the transaction sees them;
+    /// with `fresh`, with every node it has written, this statement included.
+    fn with_tx_written(
+        &self,
+        mut nodes: Vec<Arc<Node>>,
+        fresh: bool,
+    ) -> ExecResultT<Vec<Arc<Node>>> {
+        let so_far = fresh.then(|| self.written_so_far.borrow());
+        let written = match &so_far {
+            Some(so_far) => Some(&so_far.1),
+            None => self.native_tx_written,
+        };
+        let Some(written) = written.filter(|w| !w.is_empty()) else {
             return Ok(nodes);
         };
         let have: std::collections::HashSet<u64> = nodes.iter().map(|n| n.id).collect();
@@ -8500,13 +8546,15 @@ impl<'a> Executor<'a> {
         f: &mut dyn FnMut(Arc<Node>) -> bool,
     ) -> Result<(), DrevoError> {
         let engine = self.engine();
-        match self.native_labels.filter(|_| !self.statement_has_written()) {
+        let wrote = self.statement_has_written();
+        let fresh = wrote && self.refresh_written();
+        match self.native_labels.filter(|_| !wrote || fresh) {
             Some(label_idx) => {
                 let mut ids = engine.node_ids_by_kind(label)?;
                 ids.extend(label_idx.node_ids(label));
                 ids.sort_unstable();
                 ids.dedup();
-                for id in self.with_tx_written_ids(ids) {
+                for id in self.with_tx_written_ids(ids, fresh) {
                     if let Some(node) = engine.get_node(id)? {
                         if !f(node) {
                             break;
@@ -12676,7 +12724,7 @@ impl<'a> Executor<'a> {
                         nodes.push(node);
                     }
                 }
-                self.with_tx_written(nodes)?
+                self.with_tx_written(nodes, false)?
             }
             None => self.engine().all_nodes()?,
         };
