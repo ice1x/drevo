@@ -430,6 +430,50 @@ fn a_disk_index_answers_every_search_like_the_memory_index() {
     g.tx_rollback(tx);
 }
 
+/// A notebook written one note per commit, the index catching up after each
+/// one as the server does after every statement. The index file grows past
+/// 16 MB, where the changes it keeps before a merge grow with the file
+/// (#984); the answers stay those of the index in memory.
+#[test]
+fn a_large_notebook_written_note_by_note_is_searched_like_in_memory() {
+    let _one = serial();
+    let dir = TmpDir::new();
+    let g = open(dir.path(), disk());
+    let mut rng = Rng(0x5eed_0984);
+    let mut memory = NativeFtsIndex::without_labels(["ImportJob"]);
+    let path = g.disk_index_path("fts-nodes").unwrap();
+    let mut disk = NativeFtsIndex::without_labels(["ImportJob"])
+        .on_disk(path.clone())
+        .unwrap();
+    let mut ids = Vec::new();
+    for i in 0..3_000u64 {
+        ids.push(g.create_node(note(&mut rng, i)).unwrap().id);
+        disk.sync(&g);
+        if i % 500 == 499 {
+            // Someone tidies up: an old note is rewritten, another deleted.
+            let id = ids[rng.below(ids.len() as u64) as usize];
+            g.update_node(
+                id,
+                NodePatch {
+                    body: Some(rng.words(40)),
+                    ..NodePatch::default()
+                },
+            )
+            .unwrap();
+            let gone = ids.swap_remove(rng.below(ids.len() as u64) as usize);
+            g.delete_node(gone).unwrap();
+            disk.sync(&g);
+        }
+    }
+    memory.sync(&g);
+    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    assert!(
+        size > 16 << 20,
+        "the index file is {size} bytes, too small to reach a larger budget"
+    );
+    same_answers("note by note", &memory, &disk);
+}
+
 #[test]
 fn a_disk_index_that_fell_behind_the_feed_rebuilds_the_same() {
     let _one = serial();

@@ -418,8 +418,13 @@ pub(crate) mod on_disk {
     use super::{Base, ChangedDoc, Posting};
 
     /// How much memory the changes not yet merged may take before they are
-    /// written into a new segment.
+    /// written into a new segment, at least.
     const CHANGES_BUDGET: usize = 1 << 20;
+    /// A merge rewrites the whole segment, so the changes may also take this
+    /// share of the segment file: each merge is paid for by changes
+    /// proportional to what it rewrites, and the bytes written stay linear in
+    /// the data.
+    const SEGMENT_SHARE: u64 = 16;
     /// What one changed document costs next to its trigrams.
     const DOC_COST: usize = 96;
     /// What one trigram of a changed document costs.
@@ -461,6 +466,12 @@ pub(crate) mod on_disk {
         n: u64,
         /// Sum of document lengths, counting the changes.
         total_len: u64,
+        /// The smallest budget for the changes, [`CHANGES_BUDGET`] but in
+        /// tests.
+        min_budget: usize,
+        /// Bytes written into segments since the store was made.
+        #[cfg(test)]
+        written: u64,
     }
 
     fn read_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
@@ -483,6 +494,9 @@ pub(crate) mod on_disk {
                 changes_bytes: 0,
                 n: 0,
                 total_len: 0,
+                min_budget: CHANGES_BUDGET,
+                #[cfg(test)]
+                written: 0,
             })
         }
 
@@ -563,11 +577,19 @@ pub(crate) mod on_disk {
                 self.changes_bytes += cost(&doc);
                 self.changes.insert(id, doc);
             }
-            if self.changes_bytes > CHANGES_BUDGET {
+            if self.changes_bytes > self.budget() {
                 // A failed merge keeps the changes in memory; the next one
                 // tries again.
                 let _ = self.merge();
             }
+        }
+
+        /// How much memory the changes may take before a merge: the larger of
+        /// the smallest budget and a [`SEGMENT_SHARE`]th of the segment file.
+        fn budget(&self) -> usize {
+            let segment = self.seg.docs_at + self.seg.docs * DOC as u64;
+            self.min_budget
+                .max(usize::try_from(segment / SEGMENT_SHARE).unwrap_or(usize::MAX))
         }
 
         /// Write the segment and the changes into a new segment, and drop
@@ -593,6 +615,10 @@ pub(crate) mod on_disk {
                 }
             };
             std::fs::rename(&next_path, &self.path)?;
+            #[cfg(test)]
+            {
+                self.written += next.metadata()?.len();
+            }
             self.file = next;
             self.seg = seg;
             self.changes = HashMap::new();
@@ -818,5 +844,84 @@ pub(crate) mod on_disk {
         id.copy_from_slice(&b[..8]);
         dl.copy_from_slice(&b[8..12]);
         (u64::from_le_bytes(id), u32::from_le_bytes(dl))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// A store in a fresh file under the temp dir; its `Drop` removes it.
+        fn store(case: &str, min_budget: usize) -> DiskStore {
+            let path =
+                std::env::temp_dir().join(format!("drevo_fts_store_{case}_{}", std::process::id()));
+            let mut store = DiskStore::new(path).unwrap();
+            store.min_budget = min_budget;
+            store
+        }
+
+        /// Document `i`: 40 trigrams, 8 of them its own, the rest shared.
+        fn doc(i: u64) -> ChangedDoc {
+            let mut freqs = HashMap::new();
+            for t in 0..8 {
+                freqs.insert(format!("u{i}.{t}"), 1);
+            }
+            for t in 0..32 {
+                freqs.insert(format!("s{}", (i + t) % 500), 1);
+            }
+            Some((freqs, 40))
+        }
+
+        /// Indexing a large number of documents writes each of their bytes a
+        /// bounded number of times. With a fixed budget for the changes, every
+        /// merge rewrote the whole segment: the bytes written grew with the
+        /// square of the segment, and loading 100,000 nodes into a database
+        /// on disk took more than an hour.
+        #[test]
+        fn indexing_writes_each_byte_a_bounded_number_of_times() {
+            let mut store = store("bounded", 16 << 10);
+            for i in 0..6_000 {
+                store.insert(i, doc(i));
+            }
+            store.merge().unwrap();
+            let size = store.file.metadata().unwrap().len();
+            let ratio = store.written as f64 / size as f64;
+            assert!(
+                ratio < 150.0,
+                "{} bytes written for a {size}-byte segment: {ratio:.0} times its size",
+                store.written
+            );
+        }
+
+        /// A larger budget does not change what a search reads.
+        #[test]
+        fn the_postings_are_the_same_after_any_number_of_merges() {
+            let mut store = store("same", 4 << 10);
+            for i in 0..2_000 {
+                store.insert(i, doc(i));
+            }
+            for i in (0..2_000).step_by(3) {
+                store.insert(i, None);
+            }
+            let live: Vec<u64> = (0..2_000).filter(|i| i % 3 != 0).collect();
+            assert_eq!(store.n(), live.len() as u64);
+            let ids = |store: &DiskStore, t: &str| -> Vec<u64> {
+                match store.posting(t) {
+                    Some(p) => p.ids().collect(),
+                    None => Vec::new(),
+                }
+            };
+            let s7: Vec<u64> = live
+                .iter()
+                .copied()
+                .filter(|i| (0..32).any(|t| (i + t) % 500 == 7))
+                .collect();
+            assert_eq!(ids(&store, "s7"), s7);
+            assert_eq!(ids(&store, "u1.3"), vec![1]);
+            assert!(ids(&store, "u3.3").is_empty());
+            store.merge().unwrap();
+            assert_eq!(ids(&store, "s7"), s7);
+            assert_eq!(store.doc_len(1), Some(40));
+            assert_eq!(store.doc_len(3), None);
+        }
     }
 }

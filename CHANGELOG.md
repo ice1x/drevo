@@ -720,6 +720,15 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Fixed
 
+- **Writing to a database on disk no longer slows down as its full-text
+  index grows** (issue #984). A full-text index on disk kept up to 1 MB of
+  changes in memory and then rewrote its whole file to merge them, so the
+  bytes written grew with the square of the index: loading 100,000 nodes
+  with ten text properties each had not finished after an hour. The changes
+  may now take a sixteenth of the file once it is larger than 16 MB, and the
+  same load takes 31 s. Memory for an index's changes is still bounded:
+  6 MB for a 94 MB index file.
+
 - **Every compaction of a database with its relationships on disk takes
   about 3 s again, not only the first** (issue #977). A compaction after the
   first reads the neighbour lists back from `<log>.adj` in node order, with
