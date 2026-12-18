@@ -833,8 +833,10 @@ What stays in memory with `disk`:
 - the values written since the last compaction of the log, which runs every
   4,096 writes and when a database opens;
 - the cache, up to its size;
-- for each full-text index, the list of its trigrams and up to 1 MB of
-  changes not yet merged into its file.
+- for each full-text index, the list of its trigrams and the changes not yet
+  merged into its file: up to 1 MB, or a sixteenth of the file once the file
+  is larger than 16 MB, so that each merge, which rewrites the file, comes
+  after changes in proportion to it.
 
 The full-text indexes over nodes and relationships keep their postings in
 files next to the log (`native.wal.index-fts-*`). The files are rebuilt
