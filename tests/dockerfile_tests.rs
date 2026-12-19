@@ -281,6 +281,34 @@ fn dockerfile_threads_the_version_build_arg() {
     );
 }
 
+/// Issue #988: an image pulled on its own is health-checked on readiness,
+/// so `depends_on: condition: service_healthy` waits until the store is open
+/// and Bolt accepts connections. The probe uses the `wget` the image installs
+/// and the configured port, and gives a large store time to open.
+#[test]
+fn the_image_is_health_checked_on_readiness() {
+    let dockerfile = read_dockerfile();
+    let line = dockerfile
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("HEALTHCHECK"))
+        .expect("the runtime stage declares a HEALTHCHECK");
+    let check: String = dockerfile
+        .lines()
+        .map(str::trim)
+        .skip_while(|l| !l.starts_with("HEALTHCHECK"))
+        .take_while(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(line.contains("--start-period="), "{check}");
+    assert!(check.contains("wget"), "{check}");
+    assert!(
+        check.contains("/ready"),
+        "probes readiness, not liveness: {check}"
+    );
+    assert!(check.contains("DREVO_PORT"), "follows DREVO_PORT: {check}");
+}
+
 fn read_dockerfile() -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Dockerfile");
     fs::read_to_string(path).expect("failed to read Dockerfile")

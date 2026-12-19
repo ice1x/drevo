@@ -40,10 +40,13 @@ services:
       # the host at ${DREVO_DATA_DIR:-./data}/drevo.redb.
       - ${DREVO_DATA_DIR:-./data}:/data
     healthcheck:
-      # GET /health is intentionally cheap and DB-independent (task 00042),
-      # so it stays green even when the DB is under contention.
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/health || exit 1"]
-      interval: 30s
+      # GET /ready answers 503 with the startup step until the store is open
+      # and Bolt accepts connections, then 200, so a service with
+      # `depends_on: {drevo: {condition: service_healthy}}` starts once drevo
+      # can serve it. A large store can take minutes to open; failed probes
+      # in the start period do not count.
+      test: ["CMD-SHELL", "wget -qO /dev/null http://127.0.0.1:8080/ready || exit 1"]
+      interval: 10s
       timeout: 5s
       retries: 3
-      start_period: 10s
+      start_period: 10m
