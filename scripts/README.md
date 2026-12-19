@@ -5,7 +5,7 @@ Operational helpers for running drevo outside Kubernetes.
 | Script | What it does |
 | --- | --- |
 | [`release.sh`](release.sh) | Compute the next `vX.Y.Z`, create the annotated git tag, and push it - the CI [`docker-publish`](../.github/workflows/docker-publish.yml) workflow then builds and publishes the image. |
-| [`drevo-restart.sh`](drevo-restart.sh) | One-command bare-`docker run` (re)start for single-host setups that don't use Compose. Carries `--restart unless-stopped`. |
+| [`drevo-restart.sh`](drevo-restart.sh) | One-command bare-`docker run` (re)start for single-host setups that don't use Compose. Carries `--restart unless-stopped`; returns once `GET /ready` answers 200 (`DREVO_READY_TIMEOUT_SECS`, default 600). |
 | [`drevo-watchdog.sh`](drevo-watchdog.sh) | Recreate the local container if it is missing or not running - self-heals even an accidental `docker rm -f` that a restart policy cannot cover. |
 | [`watchdog/`](watchdog/) | launchd (macOS) and systemd (Linux) templates that run the watchdog on a 30s schedule. |
 

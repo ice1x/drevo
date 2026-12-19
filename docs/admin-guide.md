@@ -719,6 +719,13 @@ DREVO_IMAGE=ice1x/drevo:0.0.88 scripts/drevo-restart.sh
 Exported empty (`DREVO_AUTH= scripts/drevo-restart.sh`), a variable leaves
 that setting out for the one restart.
 
+The script returns once `GET /ready` answers `200`, that is once the store and
+every database are open, and prints the step the server is on while it waits
+(`starting: opening databases`). It fails at once when the container stops
+running (for example a server that exits on a bad setting and is restarted by
+the policy), and after `DREVO_READY_TIMEOUT_SECS` seconds (default 600) when
+the server is still not ready; both errors point at `docker logs`.
+
 ### Memory after large deletes
 
 The image sets `MALLOC_ARENA_MAX=2`. glibc's allocator otherwise keeps one
