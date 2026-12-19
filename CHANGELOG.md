@@ -720,6 +720,20 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Fixed
 
+- **The HTTP port answers while the server starts, and `/ready` is a real
+  readiness signal** (issue #988). The port is now bound before the store
+  is opened: `/health` answers `200` at once, and `/ready`, like every other
+  request, answers `503` with `Retry-After: 1` and the step the server is on,
+  e.g. `{"ready":false,"phase":"opening databases"}`, until the store and
+  the other databases are open and Bolt accepts connections; then `200`.
+  Before, nothing listened for the whole startup (37 s for 400,000 nodes),
+  so a client could not tell a starting server from a dead one. Each step
+  and each database opened is logged. The image has a `HEALTHCHECK` on
+  `/ready` (start period 10 minutes), so `depends_on: condition:
+  service_healthy` works without copying one; `docker-compose.yml` probes
+  `/ready` too. `drevo::server::run_with_startup` and `drevo::startup`
+  report the startup to an embedding program.
+
 - **A Cypher statement keeps using the indexes after its first write**
   (issue #986). Once a statement had written, every later node lookup in it
   walked the whole graph, because the label and property indexes do not yet

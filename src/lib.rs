@@ -350,6 +350,11 @@ pub mod problems;
 pub mod semantic_index;
 #[cfg(feature = "http")]
 pub mod server;
+/// What the HTTP port answers while the server starts: `/health` is up
+/// at once, `/ready` names the startup step until the server is ready.
+/// Compiled with the `http` feature.
+#[cfg(feature = "http")]
+pub mod startup;
 /// Phase 15 task `00096` - streaming ingestion. A transport-agnostic engine
 /// that turns a broker firehose of change events into graph mutations: an
 /// [`streaming::IngestConsumer`] polls a [`streaming::StreamSource`] (Kafka /

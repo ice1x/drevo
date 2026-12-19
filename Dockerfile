@@ -129,5 +129,12 @@ ENV MALLOC_ARENA_MAX=2
 
 EXPOSE 8080 7687
 
+# Healthy once the store is open and Bolt accepts connections: GET /ready
+# answers 503 with the startup step until then, and 503 again while the
+# server shuts down. A large store can take minutes to open; failed probes in
+# the start period do not count. With DREVO_TLS_CERT the port serves HTTPS.
+HEALTHCHECK --interval=10s --timeout=5s --start-period=10m --retries=3 \
+    CMD wget -qO /dev/null --no-check-certificate "http${DREVO_TLS_CERT:+s}://127.0.0.1:${DREVO_PORT:-8080}/ready" || exit 1
+
 # Use exec form so the binary receives SIGTERM directly from Docker
 ENTRYPOINT ["drevo-server"]

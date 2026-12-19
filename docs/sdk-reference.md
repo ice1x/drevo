@@ -221,8 +221,8 @@ curl -H "Authorization: Bearer $token" http://localhost:8080/databases
 | `POST` | `/auth/logout` | End the caller's session and clear the cookie. |
 | `GET` | `/auth/me` | The signed-in user: `{user, passwordChangeRequired}` (`user` is `null` when no login is required). |
 | `GET` | `/` | Server metadata (name, version). |
-| `GET` | `/health` | Liveness (503 while shutting down). |
-| `GET` | `/ready` | Readiness - exercises the backend. |
+| `GET` | `/health` | Liveness: `200` from the moment the port is bound, `503` while shutting down. |
+| `GET` | `/ready` | Readiness: `503` with `{"ready":false,"phase":"opening store"}` (the startup step) until the server is ready, then `200`; `503` while shutting down. While starting, every other request also answers `503` with that body. |
 | `GET` | `/status` | Uptime and process info. |
 | `GET` | `/metrics` | Prometheus exposition format. |
 | `POST` | `/nodes` | Create a node. |

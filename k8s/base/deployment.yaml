@@ -23,9 +23,11 @@
 #   first, releasing the volume, then starts the new pod.
 #
 # Probes:
-#   * livenessProbe → /health (cheap, no DB touch - task 00042)
-#   * readinessProbe → /ready (probes redb - task 00048; flips to 503
-#     during SIGTERM drain so Endpoints withdraws traffic before SIGKILL)
+#   * livenessProbe → /health (cheap, no DB touch - task 00042; 200 from
+#     the moment the port is bound, also while a large store opens)
+#   * readinessProbe → /ready (503 with the startup step until the store
+#     is open and Bolt is up; flips to 503 during SIGTERM drain so Endpoints
+#     withdraws traffic before SIGKILL)
 apiVersion: apps/v1
 kind: Deployment
 metadata:
