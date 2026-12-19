@@ -23,6 +23,11 @@
 #   DREVO_HTTP_PORT       host port -> container 8080     (default: 8080)
 #   DREVO_BOLT_PORT_HOST  host port -> container 7687     (default: 7687)
 #   DREVO_ENV_FILE        extra env file to source        (default: ~/.drevo.env if present)
+#   DREVO_READY_TIMEOUT_SECS  how long to wait for the server to get ready (default: 600)
+#
+# The script returns once `GET /ready` answers 200, that is once the store and
+# every database are open, and prints the startup step while it waits. It
+# fails when the container stops running or the server is not ready in time.
 #
 # Server settings passed on to the container when set (see FORWARD_VARS):
 #   DREVO_EMBEDDINGS_UPSTREAM / _API_KEY / _MODEL     embeddings proxy
@@ -128,14 +133,38 @@ echo "Recreating '${NAME}' from ${IMAGE}  (HTTP :${HTTP_PORT}, Bolt :${BOLT_PORT
   -v "${DATA_DIR}:/data" \
   "${IMAGE}" >/dev/null
 
-healthy=0
-for _ in $(seq 1 30); do
-  if curl -fsS "http://localhost:${HTTP_PORT}/health" >/dev/null 2>&1; then healthy=1; break; fi
+# Wait until the server serves queries. `/health` answers as soon as the HTTP
+# port is bound, while the store and the databases are still being opened;
+# `/ready` answers 503 with the startup step until they are open, then 200.
+# A container that stops running will never get ready, so that ends the
+# wait at once.
+READY_TIMEOUT="${DREVO_READY_TIMEOUT_SECS:-600}"
+case "$READY_TIMEOUT" in
+  ''|*[!0-9]*) echo "DREVO_READY_TIMEOUT_SECS must be a whole number of seconds, got '${READY_TIMEOUT}'" >&2; exit 1 ;;
+esac
+phase=""
+shown=""
+waited=0
+while :; do
+  reply="$(curl -s -w '\n%{http_code}' "http://localhost:${HTTP_PORT}/ready" 2>/dev/null || true)"
+  [ "${reply##*$'\n'}" = 200 ] && break
+  step="$(printf '%s' "$reply" | sed -n 's/.*"phase":"\([^"]*\)".*/\1/p')"
+  [ -n "$step" ] && phase="$step"
+  if [ -n "$phase" ] && [ "$phase" != "$shown" ]; then
+    echo "starting: ${phase}"
+    shown="$phase"
+  fi
+  state="$("$DOCKER" inspect -f '{{.State.Status}}' "${NAME}" 2>/dev/null || true)"
+  if [ "$state" != running ]; then
+    echo "drevo container is ${state:-missing}, not running - check: ${DOCKER} logs ${NAME}" >&2
+    exit 1
+  fi
+  if [ "$waited" -ge "$READY_TIMEOUT" ]; then
+    echo "drevo not ready within ${READY_TIMEOUT}s (last step: ${phase:-none reported}) - check: ${DOCKER} logs ${NAME}" >&2
+    exit 1
+  fi
   sleep 1
+  waited=$((waited + 1))
 done
-if [ "$healthy" -ne 1 ]; then
-  echo "drevo did not become healthy within 30s - check: ${DOCKER} logs ${NAME}" >&2
-  exit 1
-fi
 
 echo "drevo up:  HTTP http://localhost:${HTTP_PORT}   Bolt bolt://localhost:${BOLT_PORT}   data ${DATA_DIR}"

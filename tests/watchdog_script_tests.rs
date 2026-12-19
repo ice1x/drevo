@@ -152,11 +152,11 @@ fn restart_run_arguments_with_env_file(
     let docker = stub(
         "docker",
         format!(
-            "#!/usr/bin/env bash\nif [ \"$1\" = run ]; then printf '%s\\n' \"$@\" > '{}'; fi\nexit 0\n",
+            "#!/usr/bin/env bash\nif [ \"$1\" = run ]; then printf '%s\\n' \"$@\" > '{}'; fi\nif [ \"$1\" = inspect ]; then echo running; fi\nexit 0\n",
             log.display()
         ),
     );
-    stub("curl", "#!/usr/bin/env bash\nexit 0\n".to_string());
+    stub_readiness_curl(dir.path(), &dir.path().join("curl.log"), Some(0));
     let path = format!(
         "{}:{}",
         dir.path().display(),
@@ -564,5 +564,158 @@ fn watchdog_respects_disable_sentinel() {
     assert!(
         !marker.exists(),
         "the disable sentinel must suppress all recreation"
+    );
+}
+
+/// A stub `curl` for the readiness wait of `scripts/drevo-restart.sh`: it
+/// appends every URL it is asked for to `log`, answers `/ready` with 503 and
+/// the startup step `opening databases` for the first `ready_after` calls
+/// (always when `ready_after` is `None`) and with 200 after that, answers
+/// `/health` with 200 at once (the HTTP port is up while the server starts),
+/// and behaves like curl for `-o`, `-w` with `%{http_code}`, and `-f`.
+fn stub_readiness_curl(dir: &Path, log: &Path, ready_after: Option<u32>) {
+    let limit = ready_after.map_or_else(|| "999999".to_string(), |n| n.to_string());
+    let body = format!(
+        r#"#!/usr/bin/env bash
+out=/dev/stdout; url=; fail=0; fmt=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift ;;
+    -w) fmt="$2"; shift ;;
+    http*) url="$1" ;;
+    -*f*) fail=1 ;;
+  esac
+  shift
+done
+echo "$url" >> '{log}'
+case "$url" in
+  */ready)
+    n=$(grep -c '/ready$' '{log}')
+    if [ "$n" -gt {limit} ]; then body='{{"ready":true}}'; code=200
+    else body='{{"ready":false,"phase":"opening databases"}}'; code=503; fi ;;
+  *) body=ok; code=200 ;;
+esac
+if [ "$fail" = 1 ] && [ "$code" -ge 400 ]; then
+  [ -n "$fmt" ] && printf "${{fmt//'%{{http_code}}'/$code}}"
+  exit 22
+fi
+printf '%s' "$body" > "$out"
+[ -n "$fmt" ] && printf "${{fmt//'%{{http_code}}'/$code}}"
+exit 0
+"#,
+        log = log.display(),
+        limit = limit,
+    );
+    let path = dir.join("curl");
+    fs::write(&path, body).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Run `scripts/drevo-restart.sh` against a stub `docker` whose `inspect`
+/// reports the container as `status` and a [`stub_readiness_curl`]; return
+/// the script's output, the URLs it asked for, and how long it took.
+fn run_restart_waiting_for(
+    status: &str,
+    ready_after: Option<u32>,
+    settings: &[(&str, &str)],
+) -> (std::process::Output, String, std::time::Duration) {
+    let dir = tempfile::tempdir().unwrap();
+    let docker = dir.path().join("docker");
+    fs::write(
+        &docker,
+        format!("#!/usr/bin/env bash\nif [ \"$1\" = inspect ]; then echo '{status}'; fi\nexit 0\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+    let log = dir.path().join("curl.log");
+    stub_readiness_curl(dir.path(), &log, ready_after);
+    let path = format!(
+        "{}:{}",
+        dir.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let started = std::time::Instant::now();
+    let out = Command::new("bash")
+        .arg(repo_root().join("scripts/drevo-restart.sh"))
+        .env_clear()
+        .env("PATH", path)
+        .env("HOME", dir.path())
+        .env("DREVO_DOCKER", &docker)
+        .env("DREVO_DATA_DIR", dir.path().join("data"))
+        .env("DREVO_ENV_FILE", dir.path().join("no-such.env"))
+        .envs(settings.iter().copied())
+        .output()
+        .expect("run the restart script");
+    let elapsed = started.elapsed();
+    let urls = fs::read_to_string(&log).unwrap_or_default();
+    (out, urls, elapsed)
+}
+
+#[test]
+fn a_restart_returns_only_once_the_server_is_ready() {
+    // The HTTP port answers `/health` while the server is still opening its
+    // store and databases; the script must wait for `/ready`.
+    let (out, urls, _) = run_restart_waiting_for("running", Some(2), &[]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "the restart failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ready_calls = urls.lines().filter(|u| u.ends_with("/ready")).count();
+    assert_eq!(
+        ready_calls, 3,
+        "the script must poll /ready until it answers 200 (2 x 503, then 200); it asked for: {urls}"
+    );
+    assert!(
+        stdout.contains("opening databases"),
+        "while waiting the script must show the startup step: {stdout}"
+    );
+    let up = stdout
+        .find("drevo up")
+        .expect("the script reports the server up");
+    assert!(
+        up > stdout.find("opening databases").unwrap(),
+        "the server is reported up only after the wait: {stdout}"
+    );
+}
+
+#[test]
+fn a_restart_stops_waiting_when_the_container_is_not_running() {
+    // A container that exited (or is crash-looping) will never be ready:
+    // the script says so at once instead of waiting the whole timeout.
+    let (out, _, elapsed) =
+        run_restart_waiting_for("exited", None, &[("DREVO_READY_TIMEOUT_SECS", "60")]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "a container that is not running must fail the restart"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(15),
+        "the script must not wait out the timeout for a stopped container: {elapsed:?}"
+    );
+    assert!(
+        stderr.contains("exited") && stderr.contains("logs"),
+        "the error names the container state and where to look: {stderr}"
+    );
+}
+
+#[test]
+fn a_restart_gives_up_after_the_ready_timeout() {
+    let (out, _, elapsed) =
+        run_restart_waiting_for("running", None, &[("DREVO_READY_TIMEOUT_SECS", "2")]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "a server that never gets ready must fail the restart"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(15),
+        "DREVO_READY_TIMEOUT_SECS bounds the wait: {elapsed:?}"
+    );
+    assert!(
+        stderr.contains("not ready within 2s") && stderr.contains("opening databases"),
+        "the error names the timeout and the last startup step: {stderr}"
     );
 }

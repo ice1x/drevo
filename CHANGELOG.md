@@ -720,6 +720,16 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Fixed
 
+- **`scripts/drevo-restart.sh` returns once the server is ready** (issue
+  #990). The script waited for `/health`, which now answers as soon as the
+  HTTP port is bound, so it printed `drevo up` while the store and the
+  databases were still being opened; on older servers a store that took more
+  than 30 s to open failed the restart although the server was fine. It now
+  waits for `GET /ready` (present on every version), prints the startup step
+  while it waits, stops at once when the container is no longer running, and
+  gives up after `DREVO_READY_TIMEOUT_SECS` (default 600, the start period of
+  the image's `HEALTHCHECK`).
+
 - **The HTTP port answers while the server starts, and `/ready` is a real
   readiness signal** (issue #988). The port is now bound before the store
   is opened: `/health` answers `200` at once, and `/ready`, like every other
