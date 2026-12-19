@@ -519,6 +519,10 @@ impl DatabaseRegistry {
                     continue;
                 }
                 let wal = entry.path().join(DB_WAL_FILE);
+                #[cfg(feature = "http")]
+                let started = std::time::Instant::now();
+                #[cfg(feature = "http")]
+                tracing::info!(database = %name, "opening database");
                 let opened = if read_only {
                     NativeService::open_read_only(&wal)
                 } else {
@@ -530,6 +534,12 @@ impl DatabaseRegistry {
                     name: name.clone(),
                     detail: e.to_string(),
                 })?;
+                #[cfg(feature = "http")]
+                tracing::info!(
+                    database = %name,
+                    ms = started.elapsed().as_millis() as u64,
+                    "database open"
+                );
                 restored.insert(name, Arc::new(service));
             }
         }

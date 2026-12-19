@@ -1646,7 +1646,7 @@ fn configure_ner(cfg: &Config) -> Result<(), RunError> {
 /// caller (`main`) is expected to log the error and exit with a
 /// non-zero status.
 pub async fn run(cfg: Config) -> Result<(), RunError> {
-    serve(cfg, None).await
+    serve(cfg, None, crate::startup::Startup::new()).await
 }
 
 /// The addresses a started server listens on. With port `0` in the
@@ -1691,12 +1691,37 @@ pub async fn run_announcing(
     cfg: Config,
     announce: tokio::sync::oneshot::Sender<Listening>,
 ) -> Result<(), RunError> {
-    serve(cfg, Some(announce)).await
+    serve(cfg, Some(announce), crate::startup::Startup::new()).await
+}
+
+/// [`run`], reporting its startup to `startup`: the HTTP address once it is
+/// bound, the step it is on, and when it is ready.
+///
+/// ```no_run
+/// # async fn demo(cfg: drevo::server::Config) -> Result<(), Box<dyn std::error::Error>> {
+/// let startup = drevo::startup::Startup::new();
+/// tokio::spawn(drevo::server::run_with_startup(cfg, startup.clone()));
+/// while !startup.is_ready() {
+///     println!("starting: {:?}", startup.phase());
+///     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+/// }
+/// # Ok(()) }
+/// ```
+///
+/// # Errors
+///
+/// As [`run`].
+pub async fn run_with_startup(
+    cfg: Config,
+    startup: crate::startup::Startup,
+) -> Result<(), RunError> {
+    serve(cfg, None, startup).await
 }
 
 async fn serve(
     cfg: Config,
     announce: Option<tokio::sync::oneshot::Sender<Listening>>,
+    startup: crate::startup::Startup,
 ) -> Result<(), RunError> {
     // Announce the running build up front so every log stream records which
     // drevo binary is serving - parity with the version reported by `/`,
@@ -1774,7 +1799,7 @@ async fn serve(
         );
         crate::native_service::NativeService::set_encryption_key(cfg.encryption_key.clone());
     }
-    run_native_durable(cfg, addr, announce).await
+    run_native_durable(cfg, addr, announce, startup).await
 }
 
 /// How often context traces past `DREVO_RAG_TRACE_RETENTION_DAYS` are
@@ -1824,6 +1849,7 @@ async fn run_native_durable(
     cfg: Config,
     addr: SocketAddr,
     announce: Option<tokio::sync::oneshot::Sender<Listening>>,
+    startup: crate::startup::Startup,
 ) -> Result<(), RunError> {
     let mut listening = Listening {
         http: addr,
@@ -1834,15 +1860,32 @@ async fn run_native_durable(
     // Read the certificate first, so a bad one stops the server before it
     // opens anything.
     let tls = load_tls(&cfg)?;
+    // The HTTP port answers from here on (issue #988): `/health` at once,
+    // `/ready` with the startup step until the API is served below.
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|source| RunError::Bind { addr, source })?;
+    let addr = listener.local_addr().unwrap_or(addr);
+    listening.http = addr;
+    startup.bound(addr);
+    tracing::info!(%addr, https = tls.is_some(), "http port bound; /ready answers 503 until the server is ready");
+    let http = spawn_http(listener, tls.as_ref(), startup.clone());
+
+    startup.enter(crate::startup::Phase::OpeningStore);
     let wal = cfg.data_dir.join("native.wal");
     tracing::info!(wal = %wal.display(), read_only = cfg.read_only, "engine=native-durable - opening the durable native store");
-    let opened = if cfg.read_only {
-        crate::native_service::NativeService::open_read_only(&wal)
-    } else {
-        crate::native_service::NativeService::open(&wal)
-    };
+    let read_only = cfg.read_only;
+    let opened = blocking(move || {
+        if read_only {
+            crate::native_service::NativeService::open_read_only(&wal)
+        } else {
+            crate::native_service::NativeService::open(&wal)
+        }
+    })
+    .await;
     let service = std::sync::Arc::new(opened.map_err(RunError::NativeOpen)?);
     tracing::info!("durable native store ready");
+    startup.enter(crate::startup::Phase::Configuring);
     // Shared, persisted embeddings config store (Web-UI-settable), same as the
     // KV path: file wins over `DREVO_EMBEDDINGS_*`.
     let embeddings_store = build_embeddings_store(&cfg)?;
@@ -1873,22 +1916,22 @@ async fn run_native_durable(
     // which protocol created them. Durable: non-default databases persist in
     // `<data_dir>/databases/<name>/`, and every one from a previous run is
     // re-opened here on startup.
-    let opened = if cfg.read_only {
-        crate::database_registry::DatabaseRegistry::with_durable_dir_read_only(
-            std::sync::Arc::clone(&service),
-            cfg.data_dir.clone(),
-        )
-    } else {
-        crate::database_registry::DatabaseRegistry::with_durable_dir(
-            std::sync::Arc::clone(&service),
-            cfg.data_dir.clone(),
-        )
-    };
-    let registry = std::sync::Arc::new(opened.map_err(|e| {
-        RunError::NativeOpen(crate::error::DrevoError::Io(std::io::Error::other(
-            e.to_string(),
-        )))
-    })?);
+    startup.enter(crate::startup::Phase::OpeningDatabases);
+    let default = std::sync::Arc::clone(&service);
+    let data_dir = cfg.data_dir.clone();
+    let opened = blocking(move || {
+        if read_only {
+            crate::database_registry::DatabaseRegistry::with_durable_dir_read_only(
+                default, data_dir,
+            )
+        } else {
+            crate::database_registry::DatabaseRegistry::with_durable_dir(default, data_dir)
+        }
+        .map_err(|e| crate::error::DrevoError::Io(std::io::Error::other(e.to_string())))
+    })
+    .await;
+    let registry = std::sync::Arc::new(opened.map_err(RunError::NativeOpen)?);
+    tracing::info!(databases = registry.list().len(), "databases open");
     // Opt-in statement timeout (#547): every database, including ones created
     // later through the catalog, stops a statement past this limit.
     registry.set_statement_timeout(cfg.query_timeout);
@@ -1918,6 +1961,7 @@ async fn run_native_durable(
     crate::ingest::configure(cfg.ingest);
     // Context traces past their retention are pruned now and every 24 h.
     if cfg.rag_trace_retention_days > 0 && !cfg.read_only {
+        startup.enter(crate::startup::Phase::PruningTraces);
         let days = cfg.rag_trace_retention_days;
         prune_rag_traces(&registry, days);
         let pruned = std::sync::Arc::clone(&registry);
@@ -1933,6 +1977,13 @@ async fn run_native_durable(
             }
         });
     }
+    // A shutdown signal while starting: the HTTP port has stopped, start
+    // nothing more.
+    if http.is_finished() {
+        tracing::info!("shutdown signal received while starting");
+        return finish_http(http).await;
+    }
+    startup.enter(crate::startup::Phase::StartingListeners);
     // The server's users, shared by HTTP, Bolt, gRPC and Flight (issue #633).
     let security = configure_security(&cfg)?;
     // The Web UI's signed-in sessions are listed by `SHOW CONNECTIONS`.
@@ -2163,14 +2214,7 @@ async fn run_native_durable(
     let state = state.with_text2cypher_config_store(text2cypher_store.clone());
     let state = state.with_extract_config_store(extract_store.clone());
     let state = serve_embeddings(state, local_model, embeddings_store)?;
-    let shutdown_state = state.clone();
-    let router = crate::native_api::build_native_router(state);
-
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|source| RunError::Bind { addr, source })?;
-    let addr = listener.local_addr().unwrap_or(addr);
-    listening.http = addr;
+    startup.serve(crate::native_api::build_native_router(state));
     tracing::info!(%addr, https = tls.is_some(), "listening (native-durable)");
     if let Some(announce) = announce {
         // The caller may have stopped waiting; the server serves regardless.
@@ -2181,29 +2225,59 @@ async fn run_native_durable(
         "http body formats"
     );
 
+    finish_http(http).await
+}
+
+/// Runs `open` off the async runtime, so the HTTP port keeps answering
+/// while a store opens.
+async fn blocking<T: Send + 'static>(
+    open: impl FnOnce() -> Result<T, crate::error::DrevoError> + Send + 'static,
+) -> Result<T, crate::error::DrevoError> {
+    tokio::task::spawn_blocking(open).await.unwrap_or_else(|e| {
+        Err(crate::error::DrevoError::Io(std::io::Error::other(
+            e.to_string(),
+        )))
+    })
+}
+
+/// Serves `startup`'s router on `listener` (over TLS with a certificate)
+/// until a shutdown signal, after which `/health` and `/ready` answer `503`
+/// while the requests in flight finish.
+fn spawn_http(
+    listener: tokio::net::TcpListener,
+    tls: Option<&TlsSetup>,
+    startup: crate::startup::Startup,
+) -> tokio::task::JoinHandle<std::io::Result<()>> {
+    let router = startup.router();
     let drain = async move {
         shutdown_signal().await;
-        shutdown_state.signal_shutdown();
+        startup.drain();
         tracing::info!("shutdown signal received, draining");
     };
+    let service = router.into_make_service_with_connect_info::<crate::native_api::ClientAddr>();
     match tls {
         #[cfg(feature = "bolt-tls")]
-        Some(tls) => axum::serve(
-            crate::https::TlsListener::new(listener, &tls.0),
-            router.into_make_service_with_connect_info::<crate::native_api::ClientAddr>(),
-        )
-        .with_graceful_shutdown(drain)
-        .await
-        .map_err(RunError::Serve)?,
-        _ => axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<crate::native_api::ClientAddr>(),
-        )
-        .with_graceful_shutdown(drain)
-        .await
-        .map_err(RunError::Serve)?,
+        Some(tls) => {
+            let listener = crate::https::TlsListener::new(listener, &tls.0);
+            tokio::spawn(async move {
+                axum::serve(listener, service)
+                    .with_graceful_shutdown(drain)
+                    .await
+            })
+        }
+        _ => tokio::spawn(async move {
+            axum::serve(listener, service)
+                .with_graceful_shutdown(drain)
+                .await
+        }),
     }
+}
 
+/// Waits for the HTTP port to stop.
+async fn finish_http(http: tokio::task::JoinHandle<std::io::Result<()>>) -> Result<(), RunError> {
+    http.await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())))
+        .map_err(RunError::Serve)?;
     tracing::info!("shut down cleanly");
     Ok(())
 }

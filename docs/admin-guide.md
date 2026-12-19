@@ -22,6 +22,22 @@ cargo build --release --bin drevo-server --features http,redb-backend
 and shuts down gracefully on `SIGTERM` / `Ctrl-C` - flipping `/health` and `/ready` to `503`
 and draining in-flight requests before exiting.
 
+The HTTP port is bound before the store is opened. While the server starts, `GET /health`
+answers `200` and every other request, `GET /ready` included, answers `503` with
+`Retry-After: 1` and the step it is on; once the store and the other databases are open and
+Bolt accepts connections, `/ready` answers `200` and the API is served:
+
+```text
+$ curl -s http://localhost:8080/ready
+{"ready":false,"phase":"opening store"}
+```
+
+The steps are `opening store`, `configuring`, `opening databases`, `pruning context traces`
+and `starting listeners`; each is logged as `startup phase=...`, and each database as it
+opens (`opening database` / `database open ... ms=...`). The image's `HEALTHCHECK` probes
+`/ready`, so `depends_on: {drevo: {condition: service_healthy}}` in Compose waits until drevo
+can serve.
+
 The MCP server for AI agents is a separate process maintained in its own
 repository - [github.com/ice1x/drevo-mcp](https://github.com/ice1x/drevo-mcp) -
 which connects to a running `drevo-server` over HTTP / Bolt (it never opens the
@@ -1009,8 +1025,10 @@ Key constraints - **drevo is single-writer** (redb holds an exclusive file lock)
 - `replicas: 1`, `strategy.type: Recreate` (a RollingUpdate would deadlock on the RWO PVC).
 - The PersistentVolumeClaim is `ReadWriteOnce`; size it for the graph **plus** FTS indices
   (which can be several times the raw graph size).
-- Liveness probe → `GET /health` (cheap, DB-independent); readiness → `GET /ready` (exercises
-  redb, returns `503` during a SIGTERM drain).
+- Liveness probe → `GET /health` (cheap, DB-independent, `200` from the moment the port is
+  bound, so a large store opening is not mistaken for a hung process); readiness →
+  `GET /ready` (`503` with the startup step until the store is open and Bolt is up, and
+  during a SIGTERM drain).
 - `terminationGracePeriodSeconds: 30` matches the server's drain window.
 - Pod runs non-root (`runAsUser: 999`, `fsGroup: 999`).
 

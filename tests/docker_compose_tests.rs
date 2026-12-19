@@ -172,18 +172,23 @@ fn docker_compose_has_restart_policy() {
 #[test]
 fn docker_compose_declares_healthcheck() {
     let content = read_compose();
-    // The HTTP API already exposes GET /health (task 00042). A healthcheck
-    // hook keeps Docker / orchestrators aware of liveness status.
+    // GET /ready is 503 until the store is open and Bolt is up (issue
+    // #988), so a service that `depends_on` drevo with `condition:
+    // service_healthy` starts once drevo can serve it.
     let has_healthcheck = content
         .lines()
         .any(|l| l.trim_start().starts_with("healthcheck:"));
     assert!(
         has_healthcheck,
-        "docker-compose.yml must declare a `healthcheck:` block hitting GET /health"
+        "docker-compose.yml must declare a `healthcheck:` block hitting GET /ready"
     );
     assert!(
-        content.contains("/health"),
-        "healthcheck command must hit the /health endpoint"
+        content.contains("/ready"),
+        "healthcheck command must hit the /ready endpoint"
+    );
+    assert!(
+        content.contains("start_period:"),
+        "a large store needs a start period before failed probes count"
     );
 }
 
