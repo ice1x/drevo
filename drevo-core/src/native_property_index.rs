@@ -249,20 +249,7 @@ impl NativePropertyIndex {
     /// enclosing integers. All widening is outward, so the result can only ever
     /// be a superset.
     pub fn range_ids(&self, key: &str, op: RangeOp, bound: &JsonValue) -> Option<BTreeSet<u64>> {
-        let (int_bound, float_bound): (Option<i64>, f64) = match bound {
-            JsonValue::Number(n) => {
-                if let Some(i) = n.as_i64() {
-                    (Some(i), i as f64)
-                } else {
-                    let f = n.as_f64()?;
-                    if !f.is_finite() {
-                        return None;
-                    }
-                    (None, f)
-                }
-            }
-            _ => return None,
-        };
+        let (int_bound, float_bound) = numeric_bound(bound)?;
 
         // A key that also holds a non-numeric value cannot be range-served
         // without diverging from drevo's type-error semantics (see the field
@@ -283,6 +270,83 @@ impl NativePropertyIndex {
         if let Some(map) = self.numeric_float.get(key) {
             for (_, ids) in map.range(float_map_bounds(int_bound, float_bound, op)) {
                 out.extend(ids.iter().copied());
+            }
+        }
+        Some(out)
+    }
+
+    /// Node ids whose `key` property satisfies both `value LOWER_OP lower` and
+    /// `value UPPER_OP upper`, in one bounded scan.
+    ///
+    /// The answer is the intersection of [`range_ids`](Self::range_ids) for
+    /// each bound, with the same superset rules and the same `None` cases,
+    /// but it is read from the part of the ordered maps between the two
+    /// bounds only, so its cost follows the values in the range. `lower`
+    /// takes `Gt` or `Ge` and `upper` `Lt` or `Le`; other operators are
+    /// answered by intersecting the two one-sided scans.
+    ///
+    /// ```
+    /// # use drevo_core::engine::GraphEngine;
+    /// # use drevo_core::model::{NewNode, Properties};
+    /// # use drevo_core::native::NativeGraph;
+    /// use drevo_core::native_property_index::{NativePropertyIndex, RangeOp};
+    /// use serde_json::json;
+    ///
+    /// let g = NativeGraph::new();
+    /// for age in [17, 25, 31, 44] {
+    ///     let mut properties = Properties::default();
+    ///     properties.insert("age", json!(age));
+    ///     g.create_node(NewNode { kind: "User".into(), title: String::new(), body: String::new(),
+    ///         body_html: String::new(), properties }).unwrap();
+    /// }
+    /// let mut index = NativePropertyIndex::new();
+    /// index.sync(&g);
+    /// // 18 <= age < 40
+    /// let ids = index
+    ///     .range_ids_between("age", (RangeOp::Ge, &json!(18)), (RangeOp::Lt, &json!(40)))
+    ///     .unwrap();
+    /// assert_eq!(ids.len(), 2);
+    /// ```
+    pub fn range_ids_between(
+        &self,
+        key: &str,
+        lower: (RangeOp, &JsonValue),
+        upper: (RangeOp, &JsonValue),
+    ) -> Option<BTreeSet<u64>> {
+        let ((lower_op, lower), (upper_op, upper)) = (lower, upper);
+        if !matches!(lower_op, RangeOp::Gt | RangeOp::Ge)
+            || !matches!(upper_op, RangeOp::Lt | RangeOp::Le)
+        {
+            let a = self.range_ids(key, lower_op, lower)?;
+            let b = self.range_ids(key, upper_op, upper)?;
+            return Some(a.intersection(&b).copied().collect());
+        }
+        let (lo_int, lo_float) = numeric_bound(lower)?;
+        let (hi_int, hi_float) = numeric_bound(upper)?;
+        let Some(key) = self.key_ids.get(key) else {
+            return Some(BTreeSet::new());
+        };
+        if self.range_blocked.get(key).copied().unwrap_or(0) > 0 {
+            return None;
+        }
+
+        let mut out = BTreeSet::new();
+        if let Some(map) = self.numeric_int.get(key) {
+            let (start, _) = int_map_bounds(lo_int, lo_float, lower_op);
+            let (_, end) = int_map_bounds(hi_int, hi_float, upper_op);
+            if let Some(range) = nonempty_range(start, end) {
+                for (_, ids) in map.range(range) {
+                    out.extend(ids.iter().copied());
+                }
+            }
+        }
+        if let Some(map) = self.numeric_float.get(key) {
+            let (start, _) = float_map_bounds(lo_int, lo_float, lower_op);
+            let (_, end) = float_map_bounds(hi_int, hi_float, upper_op);
+            if let Some(range) = nonempty_range(start, end) {
+                for (_, ids) in map.range(range) {
+                    out.extend(ids.iter().copied());
+                }
             }
         }
         Some(out)
@@ -515,6 +579,32 @@ fn remove_from_ordered<K: Ord>(
             maps.remove(&key);
         }
     }
+}
+
+/// A numeric range bound: the integer when it is one, and its value as a
+/// float; `None` for anything else, a non-finite float included.
+fn numeric_bound(bound: &JsonValue) -> Option<(Option<i64>, f64)> {
+    let JsonValue::Number(n) = bound else {
+        return None;
+    };
+    if let Some(i) = n.as_i64() {
+        return Some((Some(i), i as f64));
+    }
+    let f = n.as_f64()?;
+    f.is_finite().then_some((None, f))
+}
+
+/// `(start, end)` as a range [`BTreeMap::range`] accepts, or `None` when it
+/// holds no key: the start above the end, or both on one key with an
+/// excluded end (`range` panics on the first and on two excluded ends).
+fn nonempty_range<K: Ord>(start: Bound<K>, end: Bound<K>) -> Option<(Bound<K>, Bound<K>)> {
+    let nonempty = match (&start, &end) {
+        (Bound::Included(a) | Bound::Excluded(a), Bound::Included(b) | Bound::Excluded(b)) => {
+            a < b || (a == b && matches!((&start, &end), (Bound::Included(_), Bound::Included(_))))
+        }
+        _ => true,
+    };
+    nonempty.then_some((start, end))
 }
 
 /// Bounds selecting the integer map keys that satisfy `OP bound`. An integer

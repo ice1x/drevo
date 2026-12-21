@@ -6462,7 +6462,13 @@ impl<'a> Executor<'a> {
         // surfaces any error, so a term we cannot push simply does not narrow.
         if let Some(var) = &pattern.variable {
             if let Some(constraints) = self.pushdown.get(var) {
-                for constraint in constraints {
+                // A lower and an upper bound on one path are one bounded
+                // index scan: the upper is served with its lower.
+                let partners = range_partners(constraints);
+                for (at, constraint) in constraints.iter().enumerate() {
+                    if partners.iter().any(|pair| pair.1 == at) {
+                        continue;
+                    }
                     let allowed = match constraint {
                         PushConstraint::Eq { path, value } => {
                             let Some((idx, key)) = index_for(path) else {
@@ -6495,7 +6501,26 @@ impl<'a> Executor<'a> {
                             let Ok(bound) = self.eval(bound, row) else {
                                 continue;
                             };
-                            match range_allowed(idx, &key, *op, &bound) {
+                            let upper =
+                                partners.iter().find(|pair| pair.0 == at).and_then(|pair| {
+                                    match &constraints[pair.1] {
+                                        PushConstraint::Range { op, bound, .. } => {
+                                            Some((*op, self.eval(bound, row).ok()?))
+                                        }
+                                        _ => None,
+                                    }
+                                });
+                            let served = match &upper {
+                                Some((upper_op, upper)) => range_between_allowed(
+                                    idx,
+                                    &key,
+                                    (*op, &bound),
+                                    (*upper_op, upper),
+                                )
+                                .or_else(|| range_allowed(idx, &key, *op, &bound)),
+                                None => range_allowed(idx, &key, *op, &bound),
+                            };
+                            match served {
                                 Some(a) => a,
                                 None => continue,
                             }
@@ -17673,6 +17698,47 @@ fn in_allowed(
 /// index, or `None` when `bound` is not numeric (a numeric range never matches a
 /// non-numeric property, and a non-numeric bound is not served - leave it to the
 /// exact filter). The result is a superset; the exact `WHERE` trims it.
+/// The `(lower, upper)` positions in `constraints` of range constraints on
+/// one path that bound it from below (`>` / `>=`) and from above (`<` /
+/// `<=`), each constraint in at most one pair.
+fn range_partners(constraints: &[PushConstraint]) -> Vec<(usize, usize)> {
+    use crate::native_property_index::RangeOp;
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for (lower, c) in constraints.iter().enumerate() {
+        let PushConstraint::Range {
+            path,
+            op: RangeOp::Gt | RangeOp::Ge,
+            ..
+        } = c
+        else {
+            continue;
+        };
+        let upper = constraints.iter().enumerate().position(|(at, other)| {
+            matches!(other, PushConstraint::Range { path: p, op: RangeOp::Lt | RangeOp::Le, .. } if p == path)
+                && !pairs.iter().any(|pair| pair.1 == at)
+        });
+        if let Some(upper) = upper {
+            pairs.push((lower, upper));
+        }
+    }
+    pairs
+}
+
+/// [`range_allowed`] for a lower and an upper bound at once, in one scan.
+fn range_between_allowed(
+    idx: &crate::native_property_index::NativePropertyIndex,
+    key: &str,
+    lower: (crate::native_property_index::RangeOp, &Value),
+    upper: (crate::native_property_index::RangeOp, &Value),
+) -> Option<std::collections::BTreeSet<u64>> {
+    if matches!(lower.1, Value::Temporal(_)) || matches!(upper.1, Value::Temporal(_)) {
+        return None;
+    }
+    let lo = value_to_json(lower.1)?;
+    let hi = value_to_json(upper.1)?;
+    idx.range_ids_between(key, (lower.0, &lo), (upper.0, &hi))
+}
+
 fn range_allowed(
     idx: &crate::native_property_index::NativePropertyIndex,
     key: &str,
