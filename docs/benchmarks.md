@@ -1,11 +1,12 @@
 # Benchmarks - drevo vs. competitors
 
-> Phase 15 task `00101`. This guide pairs with the executable harness
-> [`benches/comparison_bench.rs`](https://github.com/ice1x/drevo/tree/main/benches/comparison_bench.rs). The whole point
-> is **reproducibility**: drevo's numbers are measured by the harness on *your*
-> machine, and the identical workload is specified below as runnable code against
-> each competitor, so a comparison is something you *run* - never a figure copied
-> from a vendor slide.
+This guide describes the benches in
+[`benches/`](https://github.com/ice1x/drevo/tree/main/benches), each with a
+reference run, and a cross-engine workload written as Cypher that runs the same
+way on drevo, Neo4j and Memgraph (and as Python for KuzuDB). The whole point is
+**reproducibility**: every drevo number here is printed by a bench or a query you
+can run on *your* machine, and a comparison is something you *run* - never a
+figure copied from a vendor slide.
 
 ## Why this exists
 
@@ -45,49 +46,34 @@ The operations measured, and what each is meant to expose:
 | **FTS - selective** | full-text query returning one row |
 | **FTS - broad** | full-text query matching every node (worst case) |
 
-## Running drevo's side
+## Running the benches
 
-> **Note (epic #444):** the `comparison_bench` criterion harness drove the KV
-> `Drevo` engine and was removed with it. The cross-database methodology below
-> is retained for reference; re-run the drevo side through the server's Bolt
-> endpoint (the same path the Memgraph comparison uses) rather than an
-> in-process KV bench.
+Each bench below is run with `cargo bench --bench <name>` and prints its own
+table. The benches on real data read the path to their input from an
+environment variable named in their section and print how to get the data when
+it is not set. Benches run only under `cargo bench`, never under `cargo test`,
+so they stay out of the checks of a pull request. The nightly
+[`bench.yml`](https://github.com/ice1x/drevo/tree/main/.github/workflows/bench.yml)
+workflow runs `cargo bench --all-features` every day at 04:00 UTC on a
+GitHub-hosted runner and keeps the criterion reports for 90 days; it has no data
+files, so the real-data benches exit there, and its timings are a coarse signal
+rather than numbers to quote.
 
-Criterion prints a confidence interval per operation and writes HTML reports to
-`target/criterion/`. This bench is **not** in the per-PR test path - criterion
-benches only run under `cargo bench`, never `cargo test` - so it never contends
-for the shared CI runner. The scheduled / manual
-[`benchmarks.yml`](https://github.com/ice1x/drevo/tree/main/.github/workflows/benchmarks.yml) workflow is the only place
-it runs in CI.
+### The cross-engine workload on drevo
 
-### Reference run (in-memory backend)
+The standard workload runs on drevo through Bolt, exactly as on Neo4j and
+Memgraph: start a server, for example
 
-Measured on the project's development machine (Apple Silicon, `--release`,
-`MemoryBackend`). **These are illustrative - re-run on your hardware before
-quoting them.** The competitor columns are deliberately left blank: fill them by
-running the recipes below in the *same* environment rather than copying numbers
-here.
+```bash
+docker run --rm -p 7687:7687 -p 8080:8080 \
+  -e DREVO_AUTH=neo4j/choose-a-password ice1x/drevo:latest
+```
 
-| Operation | drevo (in-memory) | Neo4j | Memgraph | KuzuDB |
-|-----------|------------------:|:-----:|:--------:|:------:|
-| Bulk load (10k nodes + 40k edges) | ~700 ms | - | - | - |
-| Point lookup by id | ~0.8 µs | - | - | - |
-| Point lookup by indexed title | ~1.1 µs | - | - | - |
-| Lookup by property (`city`, ~1,250 rows) | ~1.3 ms | - | - | - |
-| 1-hop neighbours | ~5.8 µs | - | - | - |
-| 2-hop BFS | ~18 µs | - | - | - |
-| FTS - selective (top 10) | ~29 ms | - | - | - |
-| FTS - broad (top 10, all match) | ~135 ms | - | - | - |
-
-> The broad-FTS cost reflects the known trigram-scan hotspot flagged in
-> [`audit/AUDIT-fts.md`](https://github.com/ice1x/drevo/tree/main/audit/AUDIT-fts.md) (Performance Watch List); the
-> [SDK reference](sdk-reference.md) documents `search_fts` semantics.
-
-The redb-backed (persistent) backend is intentionally **not** in this table:
-redb opens one ACID transaction per write (~5 ms), so durable bulk-load latency
-is a separate axis from the cross-engine *query* comparison this workload targets.
-Benchmark persistence separately with batched transactions if that is the axis
-you care about.
+then log in as `neo4j` with that password, load the graph and time the eight
+queries with the same client and the same statements as in [Reproducing against competitors](#reproducing-against-competitors).
+drevo indexes every property on its own; the `CREATE CONSTRAINT` and
+`CREATE INDEX` statements of the recipe are accepted, so one script serves all
+three servers.
 
 ## Routing on a real road network
 
@@ -446,9 +432,10 @@ a number.
   only filled by a run you did, on one machine, with pinned versions.
 - **Pin and record versions** (drevo commit, Neo4j/Memgraph/KuzuDB release) next
   to any table you publish.
-- **Report the backend.** drevo's in-memory and redb backends have very different
-  write profiles; say which one a number came from.
+- **Report the storage mode.** drevo keeps a database in memory or on disk
+  (`DREVO_STORAGE=memory|disk`), with different memory and latency profiles;
+  say which one a number came from.
 - **Note capability gaps** (e.g. KuzuDB FTS) instead of fabricating parity.
 
-See the [SDK reference](sdk-reference.md) for the drevo APIs the harness calls and
+See the [SDK reference](sdk-reference.md) for the drevo APIs the benches call and
 the [Cypher reference](cypher-reference.md) for drevo's query surface.
