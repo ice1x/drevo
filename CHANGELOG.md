@@ -738,6 +738,14 @@ history and the in-repo issue tracker; format loosely follows
   gives up after `DREVO_READY_TIMEOUT_SECS` (default 600, the start period of
   the image's `HEALTHCHECK`).
 
+- **The Storage panel's routes work on the database the request selects**
+  (issue #992). `GET /storage/bloat`, `POST /storage/shrink` and
+  `GET /storage/keyspaces` always acted on the default database: **Shrink**
+  with another database selected in the Web UI compacted the default one and
+  answered with its report. They now follow `X-Drevo-Database` / `?db=` like
+  the other per-database routes, a name that is no database is a `404`, and a
+  user's privileges are checked on the selected database.
+
 - **The HTTP port answers while the server starts, and `/ready` is a real
   readiness signal** (issue #988). The port is now bound before the store
   is opened: `/health` answers `200` at once, and `/ready`, like every other

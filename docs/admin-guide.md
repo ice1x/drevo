@@ -948,7 +948,8 @@ DREVO_STORAGE=disk DREVO_RELATIONSHIPS=memory drevo-server
 The setting is `disk` unless set, and applies to every database on disk, those created before
 it included. Nothing is converted: the log stays the only record of the data, and the next compaction
 writes the store files (one runs every 4,096 writes, at a start 4,096 operations or more past
-the checkpoint, and on **Shrink** in the Storage panel of the Web UI). A database are missing, damaged or of another log reads its relationships from the
+the checkpoint, and on **Shrink** in the Storage panel of the Web UI, `POST /storage/shrink`, for the database
+selected there). A database whose files are missing, damaged or of another log reads its relationships from the
 checkpoint and the log as before. Setting `memory` goes back the same way; the next compaction
 removes the files. An earlier version opens the database as it is. A backup does not carry the
 files, and a restore removes those left in the target directory. An encrypted database keeps
@@ -1380,8 +1381,10 @@ database.
 
 The other routes that work on one database's graph follow the header as well: the exports
 (`GET /export/json`, `/export/overview`, `/export/graphml`), the imports (`POST /import/json`,
-`/import/graphml`), full-text search (`POST /search/fts`), `/facets`, `/paths/shortest` and the
-REST graph routes (`/nodes`, `/edges` and the routes under them). Where a header cannot be set, as
+`/import/graphml`), full-text search (`POST /search/fts`), `/facets`, `/paths/shortest`, the
+REST graph routes (`/nodes`, `/edges` and the routes under them) and the storage routes of the
+Web UI's Storage panel (`GET /storage/bloat`, `POST /storage/shrink`, `GET /storage/keyspaces`).
+Where a header cannot be set, as
 in a download link, `?db=<name>` says the same; a header and a `?db=` naming different databases
 are a `400`. No header and no `?db=` means the default database. A user's privileges for these
 routes are checked on the database the request selects, so a user without access to a database
