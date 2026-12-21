@@ -400,3 +400,11 @@ harness = false
 [[bench]]
 name = "spatial_nearest_bench"
 harness = false
+
+
+# The Pokec social network (#994): property-index memory and build time,
+# load and open time, and read latencies on SNAP's 1.6M users / 30.6M
+# friendships. Env-gated on `DREVO_POKEC_DIR`; no-ops without the download.
+[[bench]]
+name = "pokec_bench"
+harness = false

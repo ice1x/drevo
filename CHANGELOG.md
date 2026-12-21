@@ -8,6 +8,14 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Added
 
+- **A benchmark on the Pokec social network** (issue #994).
+  `benches/pokec_bench.rs` loads SNAP's Pokec network (1.6M users, 30.6M
+  friendships) at chosen sizes and prints the memory and build time of the
+  property index that serves range queries, the time to load and to open the
+  store in memory and on disk, the heap of the open server, and p50 / p95 /
+  p99 of a fixed read mix. `docs/benchmarks.md` has the recipe and a
+  reference run on 100,000 and 1,000,000 users.
+
 - **Reusing the ids of deleted records on request: `CALL
   drevo.storage.vacuum()`** (issue #975, phase 5 of
   `docs/rfc-page-store.md`). A database still hands out each id once; an

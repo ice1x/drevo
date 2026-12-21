@@ -347,6 +347,78 @@ The store itself is the same size (102 MB vs 103 MB). The test
 `drevo-core/tests/tx_copy_cost.rs` keeps the peak under 1 MB on 50,000
 junctions with embeddings.
 
+## The Pokec social network
+
+[`benches/pokec_bench.rs`](https://github.com/ice1x/drevo/tree/main/benches/pokec_bench.rs)
+loads the public Pokec social network from SNAP (1,632,803 users, 30,622,564
+directed friendships) and measures what graph databases usually publish for it:
+the memory and build time of the index that serves range queries, and read
+latencies. Every user becomes `:User {id, age, gender, region,
+completion_percentage}` (fields the user left empty are left out) and every
+friendship a `:FRIEND` relationship. A size `N` is the users `1..=N` with the
+friendships between them.
+
+```bash
+curl -O https://snap.stanford.edu/data/soc-pokec-profiles.txt.gz
+curl -O https://snap.stanford.edu/data/soc-pokec-relationships.txt.gz
+DREVO_POKEC_DIR=$PWD DREVO_POKEC_SIZES=100000,1000000 cargo bench --bench pokec_bench
+```
+
+`DREVO_POKEC_SIZES` takes user counts and `all` (default `100000,1000000,all`),
+`DREVO_POKEC_STORAGE` `memory`, `disk` or both, `DREVO_POKEC_QUERIES` the queries
+of each kind (default 300), and `DREVO_POKEC_STORE` the directory the stores are
+written to. Scaled up from the 1,000,000-user run below, the whole network
+needs about 20 GB of free disk for one store at a time and, in memory, about
+16 GB of RAM.
+
+drevo indexes every top-level node property on its own, so the range index is
+the property index; `CREATE INDEX` on a property is accepted and does nothing.
+The bench measures that index over users with only `id` and `age` (the cost of
+one range index) and over users with every field, and times its build. The
+read mix, with the same seeded users and 5-year age ranges on every run:
+
+| Query | Statement |
+|-------|-----------|
+| point lookup | `MATCH (u:User {id: $id}) RETURN u` |
+| age range, count | `MATCH (u:User) WHERE u.age >= $lo AND u.age < $hi RETURN count(u) AS n` |
+| age range, 100 rows | `... RETURN u.id LIMIT 100` |
+| friends | `MATCH (:User {id: $id})-[:FRIEND]->(f) RETURN count(DISTINCT f) AS n` |
+| friends of friends | `MATCH (:User {id: $id})-[:FRIEND]->()-[:FRIEND]->(f) RETURN count(DISTINCT f) AS n` |
+| regions in an age range | `... RETURN u.region AS region, count(*) AS n ORDER BY n DESC LIMIT 10` |
+
+### Reference run
+
+Apple M1 Max, 32 GB, macOS 26.7, release build, drevo 62cf5c09 with the bench of
+#994; 300 queries of each kind.
+
+The property index:
+
+| Users | `id` and `age` | every field | built in (every field) |
+|------:|---------------:|------------:|-----------------------:|
+| 100,000 | 18.6 MB | 33.3 MB | 0.14 s |
+| 1,000,000 | 204 MB | 352 MB | 2.5 s |
+
+Loading and opening, 1,000,000 users and 25,769,131 friendships:
+
+| | memory | disk |
+|---|---:|---:|
+| load | 345 s | 308 s |
+| first open after the load (compacts the log) | 258 s | 545 s |
+| reopen | 219 s | 245 s |
+| heap of the open server | 11.6 GB | 0.87 GB |
+| log / all store files | 5.2 GB / 8.3 GB | 5.2 GB / 10.9 GB |
+
+Reads, 1,000,000 users (p50 / p99):
+
+| Query | memory | disk | rows (median) |
+|-------|-------:|-----:|------:|
+| point lookup | 41 us / 113 us | 235 us / 609 us | 1 |
+| age range, count | 24.5 ms / 246 ms | 19.3 ms / 441 ms | 15,335 |
+| age range, 100 rows | 3.8 ms / 35.6 ms | 5.0 ms / 70.9 ms | 100 |
+| friends | 57 us / 238 us | 688 us / 3.7 ms | 18 |
+| friends of friends | 1.3 ms / 15.8 ms | 7.5 ms / 103 ms | 618 |
+| regions in an age range | 22.3 ms / 275 ms | 17.2 ms / 307 ms | 10 |
+
 ## Reproducing against competitors
 
 Each competitor runs the **same** graph and the **same** eight operations. Use a
