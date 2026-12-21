@@ -982,20 +982,19 @@ async fn track_metrics(
     response
 }
 
-/// `GET /storage/bloat` - physical WAL size vs compacted (logical) size, in the
+/// `GET /storage/bloat` - physical WAL size vs compacted (logical) size of the
+/// database the request selects (`X-Drevo-Database` / `?db=`), in the
 /// same [`BloatReport`](crate::report::BloatReport) contract as the KV router, so the
 /// Web UI's storage panel is engine-agnostic.
-async fn storage_bloat(State(state): State<NativeApiState>) -> Json<crate::report::BloatReport> {
-    Json(state.service.storage_bloat())
+async fn storage_bloat(Db(db): Db) -> Json<crate::report::BloatReport> {
+    Json(db.service.storage_bloat())
 }
 
-/// `POST /storage/shrink` - compact the append-only WAL to its current state and
-/// report reclaimed bytes (same [`CompactReport`](crate::report::CompactReport)
+/// `POST /storage/shrink` - compact the append-only WAL of the database the
+/// request selects to its current state and report reclaimed bytes (same [`CompactReport`](crate::report::CompactReport)
 /// contract as the KV router).
-async fn storage_shrink(
-    State(state): State<NativeApiState>,
-) -> Result<Json<crate::report::CompactReport>, ApiError> {
-    Ok(Json(state.service.compact()?))
+async fn storage_shrink(Db(db): Db) -> Result<Json<crate::report::CompactReport>, ApiError> {
+    Ok(Json(db.service.compact()?))
 }
 
 /// The body of `POST /admin/backup`.
@@ -1086,13 +1085,14 @@ async fn admin_backups(
     })))
 }
 
-/// `GET /storage/keyspaces` - the KV router breaks its redb file into per-prefix
+/// `GET /storage/keyspaces` (of the database the request selects) - the KV
+/// router breaks its redb file into per-prefix
 /// keyspaces; the WAL store keeps its indexes in memory (rebuilt from the log on
 /// open), so this reports the live in-memory index structures - records plus the
 /// adjacency, title and kind indexes - in the same `{ "keyspaces": [...] }`
 /// shape, keeping the panel's Keyspaces table populated and engine-agnostic.
-async fn storage_keyspaces(State(state): State<NativeApiState>) -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "keyspaces": state.service.keyspace_stats() }))
+async fn storage_keyspaces(Db(db): Db) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "keyspaces": db.service.keyspace_stats() }))
 }
 
 /// `POST /storage/benchmark` - the same self-contained probe as the KV router:
@@ -1900,7 +1900,8 @@ struct Selected {
 }
 
 /// Whether the route works on one database's graph, the one a request
-/// selects: Cypher, the exports and imports, and the REST graph routes. The
+/// selects: Cypher, the exports and imports, the REST graph routes, and the
+/// storage panel's size report, compaction and keyspaces. The
 /// server's own routes (status, databases, configuration, administration)
 /// ignore the selection, so a picker still naming a dropped database does not
 /// lock the Web UI out of them.
@@ -1915,6 +1916,10 @@ fn per_database_route(path: &str) -> bool {
         || path.starts_with("/nodes/")
         || path == "/edges"
         || path.starts_with("/edges/")
+        || matches!(
+            path,
+            "/storage/bloat" | "/storage/shrink" | "/storage/keyspaces"
+        )
 }
 
 /// The database a request names: the `X-Drevo-Database` header, else the
