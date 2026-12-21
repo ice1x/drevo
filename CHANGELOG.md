@@ -720,6 +720,14 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Fixed
 
+- **The benchmark guide and the nightly benchmark workflow describe what
+  exists** (issue #993). `docs/benchmarks.md` no longer links the removed
+  `comparison_bench` harness and `benchmarks.yml`, nor quotes numbers measured
+  on the removed key-value engine; it says how to run the benches and the
+  cross-engine workload on a drevo server. The header of `bench.yml` names the
+  benches and the GitHub-hosted runner it has. `tests/bench_docs_tests.rs`
+  checks that both name only files and benches that exist.
+
 - **`scripts/drevo-restart.sh` returns once the server is ready** (issue
   #990). The script waited for `/health`, which now answers as soon as the
   HTTP port is bound, so it printed `drevo up` while the store and the
