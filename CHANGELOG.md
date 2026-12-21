@@ -744,6 +744,15 @@ history and the in-repo issue tracker; format loosely follows
   `/ready` too. `drevo::server::run_with_startup` and `drevo::startup`
   report the startup to an embedding program.
 
+- **A range with both bounds on one property is one index scan** (issue
+  #997). `WHERE n.age >= $lo AND n.age < $hi` took every node above the
+  lower bound and every node below the upper bound from the property index
+  and intersected them, so its cost followed half the label rather than the
+  rows in the range (11 ms for ~600 of 100,000 Pokec users, against 20 us
+  for an equality lookup). The two bounds, in either order and on either
+  side of the operator, are now read from the index as one bounded range
+  (`NativePropertyIndex::range_ids_between`).
+
 - **A Cypher statement keeps using the indexes after its first write**
   (issue #986). Once a statement had written, every later node lookup in it
   walked the whole graph, because the label and property indexes do not yet
