@@ -3981,6 +3981,7 @@ impl NativeGraph {
                     working: Arc::clone(&base),
                     base,
                     ops: Vec::new(),
+                    writes: 0,
                     isolation,
                     limited,
                 },
@@ -4033,7 +4034,7 @@ impl NativeGraph {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&id.0)
-            .map(|slot| slot.ops.len())
+            .map(|slot| slot.writes)
     }
 
     /// The nodes registered transaction `id` has created, updated or deleted,
@@ -4087,8 +4088,9 @@ impl NativeGraph {
     }
 
     /// Adds to `written` the nodes registered transaction `id` wrote after its
-    /// first `from` writes, and returns how many writes it has made: pass that
-    /// back as `from` next time to read only the newer ones. `None` when
+    /// first `from` writes, and returns how many writes it keeps (writes of
+    /// one record in a row count once): pass that back as `from` next time
+    /// to read only the newer ones. `None` when
     /// something was committed since the transaction began, and for a closed
     /// id, as with [`tx_index_overlay`](Self::tx_index_overlay), which this
     /// builds up a piece at a time.
@@ -6163,12 +6165,42 @@ struct TxSlot {
     base: Arc<Inner>,
     /// The private working copy (copy-on-write on first mutation).
     working: Arc<Inner>,
-    /// The WAL ops produced so far, in causal order.
+    /// The WAL ops produced so far, in causal order; see [`TxSlot::push`].
     ops: Vec<WalOp>,
+    /// Every write made so far, including the ones folded into the op
+    /// before them.
+    writes: usize,
     /// When it may commit after others committed.
     isolation: Isolation,
     /// Whether [`NativeGraph::set_max_tx_writes`] applies.
     limited: bool,
+}
+
+impl TxSlot {
+    /// Record one write. A new version of the node or relationship the
+    /// previous op wrote replaces that op: each version is the whole record,
+    /// so the latest alone commits the same graph, and the items of one
+    /// `SET n.a = .., n.b = ..` keep one copy of the record instead of one
+    /// per item until the commit.
+    fn push(&mut self, op: WalOp) {
+        self.writes += 1;
+        match (self.ops.last_mut(), op) {
+            (Some(WalOp::UpsertNode(last)), WalOp::UpsertNode(node)) if last.id == node.id => {
+                *last = node;
+            }
+            (Some(WalOp::UpsertEdge(last)), WalOp::UpsertEdge(edge)) if last.id == edge.id => {
+                *last = edge;
+            }
+            (_, op) => self.ops.push(op),
+        }
+    }
+
+    /// Record the ops of one write that takes several (a node deleted with
+    /// its relationships).
+    fn extend(&mut self, ops: Vec<WalOp>) {
+        self.writes += 1;
+        self.ops.extend(ops);
+    }
 }
 
 /// Handle to a registered (session-owned) transaction - see
@@ -6248,10 +6280,10 @@ impl GraphEngine for NativeTxEngine<'_> {
     fn create_node(&self, new_node: NewNode) -> Result<Node> {
         self.with_slot(|slot| {
             if slot.limited {
-                self.graph.check_tx_room(slot.ops.len())?;
+                self.graph.check_tx_room(slot.writes)?;
             }
             let node = Arc::make_mut(&mut slot.working).create_node(new_node)?;
-            slot.ops.push(WalOp::UpsertNode(node.clone()));
+            slot.push(WalOp::UpsertNode(node.clone()));
             Ok(node)
         })
     }
@@ -6263,10 +6295,10 @@ impl GraphEngine for NativeTxEngine<'_> {
     fn update_node(&self, id: u64, patch: NodePatch) -> Result<Node> {
         self.with_slot(|slot| {
             if slot.limited {
-                self.graph.check_tx_room(slot.ops.len())?;
+                self.graph.check_tx_room(slot.writes)?;
             }
             let node = Arc::make_mut(&mut slot.working).update_node(id, patch)?;
-            slot.ops.push(WalOp::UpsertNode(node.clone()));
+            slot.push(WalOp::UpsertNode(node.clone()));
             Ok(node)
         })
     }
@@ -6274,11 +6306,11 @@ impl GraphEngine for NativeTxEngine<'_> {
     fn delete_node(&self, id: u64) -> Result<()> {
         self.with_slot(|slot| {
             if slot.limited {
-                self.graph.check_tx_room(slot.ops.len())?;
+                self.graph.check_tx_room(slot.writes)?;
             }
             let ops = slot.working.delete_node_ops(id);
             Arc::make_mut(&mut slot.working).delete_node(id)?;
-            slot.ops.extend(ops);
+            slot.extend(ops);
             Ok(())
         })
     }
@@ -6286,10 +6318,10 @@ impl GraphEngine for NativeTxEngine<'_> {
     fn create_edge(&self, new_edge: NewEdge) -> Result<Edge> {
         self.with_slot(|slot| {
             if slot.limited {
-                self.graph.check_tx_room(slot.ops.len())?;
+                self.graph.check_tx_room(slot.writes)?;
             }
             let edge = Arc::make_mut(&mut slot.working).create_edge(new_edge)?;
-            slot.ops.push(WalOp::UpsertEdge(edge.clone()));
+            slot.push(WalOp::UpsertEdge(edge.clone()));
             Ok(edge)
         })
     }
@@ -6301,10 +6333,10 @@ impl GraphEngine for NativeTxEngine<'_> {
     fn update_edge(&self, id: u64, patch: EdgePatch) -> Result<Edge> {
         self.with_slot(|slot| {
             if slot.limited {
-                self.graph.check_tx_room(slot.ops.len())?;
+                self.graph.check_tx_room(slot.writes)?;
             }
             let edge = Arc::make_mut(&mut slot.working).update_edge(id, patch)?;
-            slot.ops.push(WalOp::UpsertEdge(edge.clone()));
+            slot.push(WalOp::UpsertEdge(edge.clone()));
             Ok(edge)
         })
     }
@@ -6312,10 +6344,10 @@ impl GraphEngine for NativeTxEngine<'_> {
     fn delete_edge(&self, id: u64) -> Result<()> {
         self.with_slot(|slot| {
             if slot.limited {
-                self.graph.check_tx_room(slot.ops.len())?;
+                self.graph.check_tx_room(slot.writes)?;
             }
             Arc::make_mut(&mut slot.working).delete_edge(id)?;
-            slot.ops.push(WalOp::DeleteEdge(id));
+            slot.push(WalOp::DeleteEdge(id));
             Ok(())
         })
     }
