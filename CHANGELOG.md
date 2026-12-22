@@ -728,6 +728,16 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Fixed
 
+- **A statement that sets many properties of each node holds one copy of
+  the node per row** (issue #1000, found while probing #983). A transaction
+  kept the whole node for every write to it, and `SET n.a = .., n.b = ..`
+  writes once per item, so `UNWIND $rows .. SET` of K properties held rows x
+  K copies of every node until it committed: 128 MB for 40 properties of 500
+  nodes, against 10 MB for one. Writes of one node or relationship in a row
+  now keep its latest version only; every write still counts towards the
+  transaction's write limit. A re-sync of 4,400 nodes that adds properties
+  each time peaks at about half the memory and runs about four times faster.
+
 - **The benchmark guide and the nightly benchmark workflow describe what
   exists** (issue #993). `docs/benchmarks.md` no longer links the removed
   `comparison_bench` harness and `benchmarks.yml`, nor quotes numbers measured
