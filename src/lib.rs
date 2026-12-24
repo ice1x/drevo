@@ -44,6 +44,13 @@
 //! toward Cypher (Phase 10), Bolt wire protocol (Phase 11), and native
 //! vector search (Phase 12).
 #![warn(missing_docs)]
+// Module docs (`//!`) name items by their full path, e.g.
+// [`Gate`](crate::limits::Gate): rustdoc before 1.101 resolved a module's
+// inner docs in the parent's scope, so the short form did not resolve there.
+// From 1.101 they resolve in the module's own scope, where the full path is
+// redundant but still correct; allowing the lint keeps one form that builds
+// on both.
+#![allow(rustdoc::redundant_explicit_links)]
 
 /// The version string the running server reports - from `GET /`, `GET /status`,
 /// the Bolt `server` agent, and the metrics `version` label.
