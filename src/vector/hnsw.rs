@@ -38,7 +38,7 @@
 //! *similarity* runs the other way, so [`Metric::Cosine`] is stored as
 //! `1 - cosine_similarity` to turn "most similar" into "least distant". All
 //! measures reuse the validated kernels in
-//! [`distance`], so a dimension mismatch or a
+//! [`distance`](crate::vector::distance), so a dimension mismatch or a
 //! zero-magnitude vector surfaces as a recoverable
 //! [`VectorError`] exactly as it does there.
 
