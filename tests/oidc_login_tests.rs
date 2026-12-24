@@ -175,8 +175,16 @@ impl Server {
         let security = security
             .with_oidc(validator(&provider))
             .with_audit(sink.clone(), false);
-        let state = NativeApiState::new(Arc::new(NativeService::in_memory()))
-            .with_security(security.clone());
+        // The graph knows the label `Task` and the key `title`, so an editor
+        // (WRITE without NAME MANAGEMENT) may write them.
+        let service = NativeService::in_memory();
+        service
+            .execute(
+                &drevo::cypher::parser::parse("CREATE (:Task {title: 'seed'})").unwrap(),
+                Default::default(),
+            )
+            .unwrap();
+        let state = NativeApiState::new(Arc::new(service)).with_security(security.clone());
         Self {
             provider,
             users,
@@ -332,7 +340,7 @@ async fn a_change_to_a_mapped_role_applies_at_once() {
         .grant(drevo_auth::privileges::Access::Grant, &grant, "triage")
         .unwrap();
     let (_, json) = s.cypher(&token, count).await;
-    assert_eq!(json["rows"][0][0], 1, "{json}");
+    assert_eq!(json["rows"][0][0], 2, "the seed and ann's: {json}");
 }
 
 #[tokio::test]
