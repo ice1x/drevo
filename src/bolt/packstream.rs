@@ -256,8 +256,51 @@ fn encode_struct_header(size: usize, out: &mut Vec<u8>) {
 /// * [`BoltError::LengthOverflow`] - a 32-bit length prefix did not
 ///   fit into `usize` on the current target.
 pub fn decode(input: &[u8]) -> BoltResult<(Value, &[u8])> {
+    let _depth = Depth::enter()?;
     let (marker, rest) = split_first(input)?;
     decode_with_marker(marker, rest)
+}
+
+/// How deeply lists, maps and structures may nest in one decoded value.
+/// Every Bolt message drevo reads nests a few levels; Neo4j allows about the
+/// same. Decoding recurses once per level, so without a bound a message of
+/// tens of thousands of nested list markers (one byte each, sent before any
+/// authentication) overflows the worker's stack and aborts the server.
+pub const MAX_NESTING: u32 = 100;
+
+thread_local! {
+    static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// One level of [`decode`]'s recursion on this thread, released on drop.
+struct Depth;
+
+impl Depth {
+    fn enter() -> BoltResult<Self> {
+        DEPTH.with(|d| {
+            if d.get() >= MAX_NESTING {
+                return Err(BoltError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("a value nests deeper than {MAX_NESTING} levels"),
+                )));
+            }
+            d.set(d.get() + 1);
+            Ok(Depth)
+        })
+    }
+}
+
+impl Drop for Depth {
+    fn drop(&mut self) {
+        DEPTH.with(|d| d.set(d.get() - 1));
+    }
+}
+
+/// Room for `len` items, but no more than `input` can hold: every item takes
+/// at least one byte, so a length prefix larger than the rest of the message
+/// cannot reserve memory it will never fill.
+fn capacity_for(len: usize, input: &[u8]) -> usize {
+    len.min(input.len())
 }
 
 fn decode_with_marker(marker: u8, input: &[u8]) -> BoltResult<(Value, &[u8])> {
@@ -402,7 +445,7 @@ fn decode_list_u32(input: &[u8]) -> BoltResult<(Value, &[u8])> {
 }
 
 fn decode_list_items(len: usize, mut input: &[u8]) -> BoltResult<(Value, &[u8])> {
-    let mut items = Vec::with_capacity(len);
+    let mut items = Vec::with_capacity(capacity_for(len, input));
     for _ in 0..len {
         let (item, rest) = decode(input)?;
         items.push(item);
@@ -470,7 +513,7 @@ fn decode_struct_u16(input: &[u8]) -> BoltResult<(Value, &[u8])> {
 
 fn decode_struct_fields(size: usize, input: &[u8]) -> BoltResult<(Value, &[u8])> {
     let (tag, mut rest) = split_first(input)?;
-    let mut fields = Vec::with_capacity(size);
+    let mut fields = Vec::with_capacity(capacity_for(size, rest));
     for _ in 0..size {
         let (field, next) = decode(rest)?;
         fields.push(field);

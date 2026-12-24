@@ -300,6 +300,10 @@ pub mod overview;
 /// `authorization` metadata.
 #[cfg(any(feature = "grpc", feature = "arrow-flight"))]
 pub(crate) mod rpc_login;
+/// The gRPC status of a failed statement, shared by the gRPC API and the
+/// Arrow Flight endpoint.
+#[cfg(any(feature = "grpc", feature = "arrow-flight"))]
+pub(crate) mod rpc_status;
 /// TLS for the gRPC API and Arrow Flight. Compiled with `bolt-tls` and
 /// `grpc` or `arrow-flight`.
 pub mod rpc_tls;

@@ -98,6 +98,9 @@ pub enum IndexError {
     /// `DROP INDEX` (without `IF EXISTS`) named an unknown index.
     #[error("no index named `{0}`")]
     NotFound(String),
+    /// The change took effect but could not be saved to the schema file.
+    #[error(transparent)]
+    Save(#[from] crate::error::SchemaSaveError),
 }
 
 /// Registered path indexes, in creation order. A `Vec` so the sidecar form is

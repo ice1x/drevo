@@ -728,6 +728,67 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Fixed
 
+- **No input takes the server down** (issues #1011-#1016, #1019, #1020; found in
+  an audit for the defects AI-written code tends to leave). Each of these used to
+  abort the process or panic; now each returns a result or an error:
+  - A Bolt message nested tens of thousands of levels deep, sent before login,
+    overflowed the stack. Values may nest 100 levels, and a length prefix
+    cannot reserve more memory than the message holds.
+  - `=~` over a long string, or a pattern with very deeply nested groups,
+    overflowed the stack. Matching now takes one pass without backtracking or
+    recursion per character, and groups nest up to 200 deep.
+  - `reduce(acc = [], ... | [acc])` built a list a hundred thousand levels
+    deep. Lists and maps nest at most 100 levels.
+  - `round(x, precision)` with a huge negative precision asked for 2^63
+    bytes. `range()` with bounds near the integer limits overflowed its count
+    and now fails with the element-limit error.
+  - A GraphML import nested a million elements deep overflowed the stack.
+    Elements nest at most 64 deep.
+  - `vector_search` with a huge `k` reserved memory for `k` candidates up
+    front.
+  - `duration()` of `i64::MIN`, a GraphML id past `u64::MAX` and Bolt
+    temporal parameters near the integer limits overflowed. Each is now
+    refused as out of range.
+
+  Tests: `tests/crash_inputs_tests.rs`, `tests/cypher_extreme_arguments_tests.rs`.
+- **A schema change that cannot be saved fails instead of being lost at
+  restart** (issue #1006). This covers constraints, indexes, semantic labels and
+  triggers. Before, a failed write of `semantic.json` was ignored, so the
+  statement reported success and the change was gone after a restart. Now the
+  statement fails with a storage error, and two schema changes at once no
+  longer race on the file. Test: `tests/schema_sidecar_write_errors_tests.rs`.
+- **A storage failure in `/cypher` is a server error** (issue #1017). It now
+  gets the status the REST routes give it (500, 503, ...) instead of 400. The
+  gRPC API and Arrow Flight answer `INTERNAL` or `UNAVAILABLE` instead of
+  `INVALID_ARGUMENT`, through one shared mapping. Test:
+  `tests/cypher_storage_error_status_tests.rs`.
+- **`ALTER CURRENT USER SET PASSWORD` honours the login lockout** (issue
+  #1008). A wrong current password counts as a failed login, so a session
+  token cannot be used to guess the password without limit. Passwords are
+  hashed outside the user-catalog lock. Test:
+  `drevo-auth/tests/change_password_lockout.rs`.
+- **`DENY EXECUTE FUNCTION` is enforced** (issue #1009). It covers
+  user-defined, namespaced functions such as `apoc.text.*`, matched
+  case-insensitively; built-in functions are always allowed, as in Neo4j.
+  Test: `tests/function_and_name_privilege_tests.rs`.
+- **`NAME MANAGEMENT` is enforced** (issue #1010). As in Neo4j, a write that
+  brings in a label, relationship type or property key the database does not
+  know yet needs it. An `editor` (`WRITE` only) may write only the names
+  already in use; `publisher` and up hold it. Names that built-in procedures
+  write for themselves are exempt. Test:
+  `tests/function_and_name_privilege_tests.rs`.
+- **Heavy HTTP routes no longer block the server's workers** (issue #1018).
+  These are export and import, traversals, facets, shrink, the storage
+  benchmark, prepared-transaction rollbacks, dropping a database, and the
+  login check of every authenticated request. Each now runs off the async
+  workers, so `/health` answers while they run. Test:
+  `tests/http_liveness_heavy_routes_tests.rs`.
+- **A replica never resyncs from part of the source** (issue #1007). A record
+  that cannot be read back made `dump_wal` return a prefix of the graph, and a
+  lagging `NativeReplica` rebuilt itself from it while reporting itself in
+  sync. drevo-core 0.3.5 adds `NativeGraph::try_dump_wal`, which returns the
+  error, and the replica uses it. Test:
+  `drevo-core/tests/dump_unreadable_records.rs`.
 - **A `SET` that gives a property the value it already has writes nothing**
   (issue #1002, found while probing #983). Every `SET` / `REMOVE` item wrote a
   new version of its node or relationship even when no value changed: a log

@@ -2,6 +2,36 @@
 
 use crate::vector::VectorError;
 
+/// A schema change (constraint, index, trigger, semantic label) that took
+/// effect but could not be saved to the database's schema file, so it would
+/// not survive a restart. The statement that made it fails with this error.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("the schema change could not be saved: {0}")]
+pub struct SchemaSaveError(#[source] pub std::sync::Arc<std::io::Error>);
+
+impl SchemaSaveError {
+    /// Wrap the I/O error the save failed with.
+    pub fn new(error: std::io::Error) -> Self {
+        Self(std::sync::Arc::new(error))
+    }
+}
+
+// Compared by kind and message, so the registry error enums that carry it
+// keep their `PartialEq`.
+impl PartialEq for SchemaSaveError {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.kind() == other.0.kind() && self.0.to_string() == other.0.to_string()
+    }
+}
+
+impl Eq for SchemaSaveError {}
+
+impl From<SchemaSaveError> for DrevoError {
+    fn from(e: SchemaSaveError) -> Self {
+        DrevoError::Io(std::io::Error::new(e.0.kind(), e.to_string()))
+    }
+}
+
 /// Errors that can occur during drevo operations.
 ///
 /// `DrevoError → ApiError → HTTP 5xx`. Each variant either wraps a

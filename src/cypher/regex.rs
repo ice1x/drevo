@@ -40,19 +40,27 @@
 //!
 //! # Robustness
 //!
-//! The matcher is a backtracking engine. To keep a maliciously crafted
-//! pattern from triggering catastrophic backtracking on the query path, every
-//! matching step decrements a fixed budget; exhausting it yields
-//! [`RegexError::Complexity`](crate::cypher::regex::RegexError::Complexity)
-//! rather than hanging.
+//! `=~` only asks whether the whole string matches, so the pattern is
+//! compiled to a small program and run as a set of threads over the input
+//! (a Pike VM): one pass, no backtracking, no recursion per input character.
+//! Time is bounded by input length times program size, and the stack does not
+//! grow with the input, so a long string cannot overflow it. A step budget
+//! still caps the work; exhausting it, or a pattern whose program would be too
+//! large, yields
+//! [`RegexError::Complexity`](crate::cypher::regex::RegexError::Complexity).
+//! Groups may nest [`MAX_GROUP_DEPTH`] deep.
 
-use std::cell::Cell;
+/// Maximum number of thread steps (input characters times live program
+/// positions) before [`RegexError::Complexity`] is returned: a megabyte of
+/// text against a pattern of a few dozen positions, in well under a second.
+const MATCH_BUDGET: u64 = 100_000_000;
 
-/// Maximum number of matcher steps before [`RegexError::Complexity`] is
-/// returned. Generous enough that any realistic property string / pattern
-/// completes, small enough that a pathological `(a+)+` style blow-up is
-/// bounded to a few hundred milliseconds.
-const MATCH_BUDGET: u64 = 2_000_000;
+/// Maximum number of instructions a compiled pattern may have. Counted
+/// repetition copies its group (`(...){1000}`), so nested counts multiply.
+const MAX_PROGRAM: usize = 100_000;
+
+/// How deeply groups may nest. Parsing and compiling recurse once per level.
+pub const MAX_GROUP_DEPTH: usize = 200;
 
 /// Errors produced while compiling or evaluating a [`Regex`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -141,8 +149,32 @@ fn char_eq(pat: char, c: char, ci: bool) -> bool {
 /// inputs.
 #[derive(Debug, Clone)]
 pub struct Regex {
-    root: Node,
+    program: Vec<Inst>,
     case_insensitive: bool,
+}
+
+/// One instruction of a compiled pattern.
+#[derive(Debug, Clone)]
+enum Inst {
+    /// Consume one character equal to this one.
+    Char(char),
+    /// Consume one character other than `\n`.
+    Any,
+    /// Consume one character in (or, `negated`, not in) the class.
+    Class {
+        negated: bool,
+        items: Vec<ClassItem>,
+    },
+    /// Continue at both targets.
+    Split(usize, usize),
+    /// Continue at the target.
+    Jmp(usize),
+    /// Continue only at the start of the input.
+    Start,
+    /// Continue only at the end of the input.
+    End,
+    /// The pattern matched.
+    Match,
 }
 
 impl Regex {
@@ -156,6 +188,7 @@ impl Regex {
             chars: pattern.chars().collect(),
             pos: 0,
             ci: false,
+            depth: 0,
         };
         let root = parser.parse_alternation()?;
         if parser.pos != parser.chars.len() {
@@ -164,8 +197,11 @@ impl Regex {
                 parser.chars[parser.pos], parser.pos
             )));
         }
+        let mut program = Vec::new();
+        emit(&root, &mut program)?;
+        program.push(Inst::Match);
         Ok(Regex {
-            root,
+            program,
             case_insensitive: parser.ci,
         })
     }
@@ -179,18 +215,43 @@ impl Regex {
     /// backtracking budget.
     pub fn is_match(&self, input: &str) -> Result<bool, RegexError> {
         let chars: Vec<char> = input.chars().collect();
-        let ctx = MatchCtx {
-            chars: &chars,
-            ci: self.case_insensitive,
-            budget: Cell::new(MATCH_BUDGET),
-            overflowed: Cell::new(false),
-        };
         let len = chars.len();
-        let matched = ctx.m(&self.root, 0, &|p| p == len);
-        if ctx.overflowed.get() {
-            return Err(RegexError::Complexity);
+        let prog = &self.program;
+        // `seen[pc] == pos + 1`: instruction `pc` is already a thread at `pos`.
+        let mut seen = vec![0usize; prog.len()];
+        let mut stack = Vec::new();
+        let mut now = Vec::new();
+        let mut next = Vec::new();
+        let mut budget = MATCH_BUDGET;
+        add_thread(prog, &mut now, &mut seen, &mut stack, 0, 0, len);
+        for pos in 0..=len {
+            budget = budget
+                .checked_sub(now.len() as u64)
+                .ok_or(RegexError::Complexity)?;
+            next.clear();
+            // `None` past the last character.
+            let current = chars.get(pos).copied();
+            for &pc in &now {
+                let step = match (&prog[pc], current) {
+                    (Inst::Match, None) => return Ok(true),
+                    (Inst::Match, Some(_)) | (_, None) => false,
+                    (Inst::Char(c), Some(x)) => char_eq(*c, x, self.case_insensitive),
+                    (Inst::Any, Some(x)) => x != '\n',
+                    (Inst::Class { negated, items }, Some(x)) => {
+                        items.iter().any(|it| it.matches(x, self.case_insensitive)) != *negated
+                    }
+                    (Inst::Split(..) | Inst::Jmp(_) | Inst::Start | Inst::End, Some(_)) => false,
+                };
+                if step {
+                    add_thread(prog, &mut next, &mut seen, &mut stack, pc + 1, pos + 1, len);
+                }
+            }
+            if next.is_empty() && pos < len {
+                return Ok(false);
+            }
+            std::mem::swap(&mut now, &mut next);
         }
-        Ok(matched)
+        Ok(false)
     }
 }
 
@@ -204,105 +265,123 @@ pub fn full_match(pattern: &str, input: &str) -> Result<bool, RegexError> {
     Regex::compile(pattern)?.is_match(input)
 }
 
-// ===== Matching =============================================================
+// ===== Compiling and matching ==============================================
 
-struct MatchCtx<'a> {
-    chars: &'a [char],
-    ci: bool,
-    budget: Cell<u64>,
-    overflowed: Cell<bool>,
+/// Append the instructions for `node` to `prog`.
+fn emit(node: &Node, prog: &mut Vec<Inst>) -> Result<(), RegexError> {
+    if prog.len() > MAX_PROGRAM {
+        return Err(RegexError::Complexity);
+    }
+    match node {
+        Node::Empty => {}
+        Node::Literal(c) => prog.push(Inst::Char(*c)),
+        Node::AnyChar => prog.push(Inst::Any),
+        Node::Start => prog.push(Inst::Start),
+        Node::End => prog.push(Inst::End),
+        Node::Class { negated, items } => prog.push(Inst::Class {
+            negated: *negated,
+            items: items.clone(),
+        }),
+        Node::Concat(nodes) => {
+            for n in nodes {
+                emit(n, prog)?;
+            }
+        }
+        Node::Alternate(alts) => {
+            // split L1, next; L1: a; jmp end; next: split L2, ...; last
+            let mut jumps = Vec::new();
+            for (i, alt) in alts.iter().enumerate() {
+                if i + 1 < alts.len() {
+                    let split = prog.len();
+                    prog.push(Inst::Split(split + 1, 0));
+                    emit(alt, prog)?;
+                    jumps.push(prog.len());
+                    prog.push(Inst::Jmp(0));
+                    let after = prog.len();
+                    prog[split] = Inst::Split(split + 1, after);
+                } else {
+                    emit(alt, prog)?;
+                }
+            }
+            let end = prog.len();
+            for j in jumps {
+                prog[j] = Inst::Jmp(end);
+            }
+        }
+        // Greedy and lazy match the same strings; `=~` only asks whether the
+        // whole input matches, so the preference does not matter.
+        Node::Repeat { node, min, max, .. } => {
+            for _ in 0..*min {
+                emit(node, prog)?;
+            }
+            match max {
+                None => {
+                    // loop: split body, out; body; jmp loop
+                    let split = prog.len();
+                    prog.push(Inst::Split(split + 1, 0));
+                    emit(node, prog)?;
+                    prog.push(Inst::Jmp(split));
+                    let out = prog.len();
+                    prog[split] = Inst::Split(split + 1, out);
+                }
+                Some(max) => {
+                    // Each optional copy may be skipped to the end.
+                    let mut splits = Vec::new();
+                    for _ in *min..*max {
+                        splits.push(prog.len());
+                        prog.push(Inst::Split(0, 0));
+                        emit(node, prog)?;
+                    }
+                    let out = prog.len();
+                    for sp in splits {
+                        prog[sp] = Inst::Split(sp + 1, out);
+                    }
+                }
+            }
+        }
+    }
+    if prog.len() > MAX_PROGRAM {
+        return Err(RegexError::Complexity);
+    }
+    Ok(())
 }
 
-impl MatchCtx<'_> {
-    /// Charge one step against the budget. Returns `false` (and latches the
-    /// overflow flag) once the budget is exhausted.
-    fn tick(&self) -> bool {
-        let b = self.budget.get();
-        if b == 0 {
-            self.overflowed.set(true);
-            return false;
+/// Add a thread at instruction `pc` for input position `pos` to `list`,
+/// following jumps, splits and assertions (which consume nothing) with an
+/// explicit stack, so a long chain of them cannot overflow the call stack.
+fn add_thread(
+    prog: &[Inst],
+    list: &mut Vec<usize>,
+    seen: &mut [usize],
+    stack: &mut Vec<usize>,
+    pc: usize,
+    pos: usize,
+    len: usize,
+) {
+    stack.push(pc);
+    while let Some(pc) = stack.pop() {
+        if seen[pc] == pos + 1 {
+            continue;
         }
-        self.budget.set(b - 1);
-        true
-    }
-
-    /// Try to match `node` starting at character index `pos`; on success call
-    /// the continuation `k` with the index past the match. The continuation
-    /// lets quantifiers and groups backtrack with full knowledge of what must
-    /// follow them.
-    fn m(&self, node: &Node, pos: usize, k: &dyn Fn(usize) -> bool) -> bool {
-        if !self.tick() {
-            return false;
-        }
-        match node {
-            Node::Empty => k(pos),
-            Node::Literal(c) => {
-                pos < self.chars.len() && char_eq(*c, self.chars[pos], self.ci) && k(pos + 1)
+        seen[pc] = pos + 1;
+        match prog[pc] {
+            Inst::Jmp(to) => stack.push(to),
+            Inst::Split(a, b) => {
+                stack.push(b);
+                stack.push(a);
             }
-            Node::AnyChar => pos < self.chars.len() && self.chars[pos] != '\n' && k(pos + 1),
-            Node::Start => pos == 0 && k(pos),
-            Node::End => pos == self.chars.len() && k(pos),
-            Node::Class { negated, items } => {
-                if pos >= self.chars.len() {
-                    return false;
+            Inst::Start => {
+                if pos == 0 {
+                    stack.push(pc + 1);
                 }
-                let c = self.chars[pos];
-                let hit = items.iter().any(|it| it.matches(c, self.ci));
-                (hit != *negated) && k(pos + 1)
             }
-            Node::Concat(nodes) => self.m_concat(nodes, pos, k),
-            Node::Alternate(alts) => alts.iter().any(|a| self.m(a, pos, k)),
-            Node::Repeat {
-                node,
-                min,
-                max,
-                greedy,
-            } => self.m_repeat(node, *min, *max, *greedy, 0, pos, k),
+            Inst::End => {
+                if pos == len {
+                    stack.push(pc + 1);
+                }
+            }
+            _ => list.push(pc),
         }
-    }
-
-    fn m_concat(&self, nodes: &[Node], pos: usize, k: &dyn Fn(usize) -> bool) -> bool {
-        match nodes.split_first() {
-            None => k(pos),
-            Some((first, rest)) => self.m(first, pos, &|p| self.m_concat(rest, p, k)),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn m_repeat(
-        &self,
-        inner: &Node,
-        min: usize,
-        max: Option<usize>,
-        greedy: bool,
-        count: usize,
-        pos: usize,
-        k: &dyn Fn(usize) -> bool,
-    ) -> bool {
-        let can_more = max.is_none_or(|m| count < m);
-        let try_more = || -> bool {
-            can_more
-                && self.m(inner, pos, &|p| {
-                    if p == pos {
-                        // Zero-width match - repeating again cannot advance, so
-                        // stop here to avoid an infinite loop. Accept only if
-                        // this iteration satisfies the lower bound.
-                        count + 1 >= min && k(p)
-                    } else {
-                        self.m_repeat(inner, min, max, greedy, count + 1, p, k)
-                    }
-                })
-        };
-        let try_stop = || -> bool { count >= min && k(pos) };
-        // Greedy prefers consuming another repetition first; lazy prefers
-        // stopping first. `||` short-circuits, so whichever is tried first
-        // wins, preserving the quantifier's preference under backtracking.
-        let (first, second): (&dyn Fn() -> bool, &dyn Fn() -> bool) = if greedy {
-            (&try_more, &try_stop)
-        } else {
-            (&try_stop, &try_more)
-        };
-        first() || second()
     }
 }
 
@@ -312,6 +391,8 @@ struct Parser {
     chars: Vec<char>,
     pos: usize,
     ci: bool,
+    /// Groups open around the current position.
+    depth: usize,
 }
 
 /// One element of a character class as read from the source - either a
@@ -533,7 +614,15 @@ impl Parser {
                 }
             }
         }
-        let inner = self.parse_alternation()?;
+        if self.depth >= MAX_GROUP_DEPTH {
+            return Err(RegexError::Syntax(format!(
+                "groups nest deeper than {MAX_GROUP_DEPTH} levels"
+            )));
+        }
+        self.depth += 1;
+        let inner = self.parse_alternation();
+        self.depth -= 1;
+        let inner = inner?;
         if self.peek() != Some(')') {
             return Err(RegexError::Syntax("unclosed group `(`".into()));
         }
@@ -933,5 +1022,42 @@ mod tests {
         assert!(m("(a?)*", "aaa"));
         assert!(m("(a?)*", ""));
         assert!(m("(.*)*", "abc"));
+    }
+
+    #[test]
+    fn a_long_string_matches_without_deep_recursion() {
+        // Runs on a 2 MiB stack, like a server worker: the old backtracking
+        // matcher recursed per character and overflowed it.
+        let input = format!("{}needle{}", "a".repeat(200_000), "b".repeat(200_000));
+        let found = std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || {
+                (
+                    full_match(".*needle.*", &input),
+                    full_match("[ab]*", &input),
+                )
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(found, (Ok(true), Ok(false)));
+    }
+
+    #[test]
+    fn groups_nest_up_to_the_limit() {
+        let nested = |n: usize| format!("{}a{}", "(".repeat(n), ")".repeat(n));
+        assert!(m(&nested(MAX_GROUP_DEPTH), "a"));
+        assert!(matches!(
+            Regex::compile(&nested(MAX_GROUP_DEPTH + 1)),
+            Err(RegexError::Syntax(_))
+        ));
+    }
+
+    #[test]
+    fn a_pattern_too_large_to_compile_is_refused() {
+        assert!(matches!(
+            Regex::compile("((a{1000}){1000}){1000}"),
+            Err(RegexError::Complexity)
+        ));
     }
 }

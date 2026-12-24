@@ -488,7 +488,8 @@ RETURN n.title AS title
 `Matcher::matches`), the pattern must match the **entire** string - anchor-free patterns are
 implicitly anchored at both ends, so `'hello world' =~ 'hello'` is `false` (use `'hello.*'`).
 `NULL` on either side yields `NULL`; a non-string operand is a `TypeMismatch`; an invalid
-pattern is an `InvalidRegex` error.
+pattern is an `InvalidRegex` error. Matching takes one pass over the string, however long it
+is, without backtracking; groups may nest up to 200 deep.
 
 ```cypher
 MATCH (b:Bug)
@@ -4585,6 +4586,10 @@ The seed `init` is evaluated once in the current scope to prime `accumulator`.
 Each element of `list` is then bound to `var`, and the running total to
 `accumulator`, in a child scope; `expr` computes the next accumulator value.
 The final accumulator is the result.
+
+Lists and maps may nest at most 100 levels deep, however they are built (a literal,
+`collect`, or a `reduce` that wraps its accumulator as in `| [acc]`); a deeper one fails the
+statement with an error.
 
 ```cypher
 RETURN reduce(total = 0, n IN [1, 2, 3, 4] | total + n) AS sum

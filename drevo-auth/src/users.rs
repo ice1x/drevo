@@ -757,17 +757,34 @@ impl AuthManager {
     /// [`ManageError::SamePassword`], or a store or hashing failure.
     pub fn alter_user(&self, name: &str, alter: AlterUser) -> Result<(), ManageError> {
         let ends_sessions = alter.password.is_some() || alter.status == Some(UserStatus::Suspended);
+        // Hash outside every lock (Argon2 is slow; logins wait on the same
+        // lock), then write the new hash only if the stored one is still the
+        // one compared against.
+        let new_password = match &alter.password {
+            Some(password) => {
+                self.check_policy(password)?;
+                let stored = self
+                    .read(|c| c.users.get(name).map(|u| u.password_hash.clone()))
+                    .ok_or_else(|| ManageError::UserNotFound(name.to_string()))?;
+                if verify_password(password, &stored) {
+                    return Err(ManageError::SamePassword);
+                }
+                Some((stored, hash(password)?))
+            }
+            None => None,
+        };
         self.change(|catalog| {
             let user = catalog
                 .users
                 .get_mut(name)
                 .ok_or_else(|| ManageError::UserNotFound(name.to_string()))?;
-            if let Some(password) = &alter.password {
-                self.check_policy(password)?;
-                if verify_password(password, &user.password_hash) {
-                    return Err(ManageError::SamePassword);
+            if let Some((stored, new_hash)) = new_password {
+                if user.password_hash != stored {
+                    return Err(ManageError::Hash(
+                        "the password changed while this change was made; retry".to_string(),
+                    ));
                 }
-                user.password_hash = hash(password)?;
+                user.password_hash = new_hash;
                 user.password_changed_at_ms = now_ms();
             }
             if let Some(required) = alter.change_required {
@@ -816,23 +833,49 @@ impl AuthManager {
         current: &str,
         new: &str,
     ) -> Result<(), ManageError> {
+        // The current password is a password check like a login: a wrong one
+        // counts toward the lockout, and a locked account is refused, so a
+        // session token cannot be used to guess the password without limit.
+        let now = self.clock.now_ms();
+        if self.locked(name, now) {
+            return Err(ManageError::WrongCurrentPassword);
+        }
+        let Some(stored) = self.read(|c| c.users.get(name).map(|u| u.password_hash.clone())) else {
+            return Err(ManageError::WrongCurrentPassword);
+        };
+        // Hash outside every lock: Argon2 is deliberately slow, and logins
+        // read the catalog under the same lock.
+        if !verify_password(current, &stored) {
+            self.record_failure(name, now);
+            return Err(ManageError::WrongCurrentPassword);
+        }
+        self.lock(&self.failures).remove(name);
+        if new == current {
+            return Err(ManageError::SamePassword);
+        }
+        self.check_policy(new)?;
+        let new_hash = hash(new)?;
         self.change(|catalog| {
             let user = catalog
                 .users
                 .get_mut(name)
-                .filter(|u| verify_password(current, &u.password_hash))
+                // Changed since it was checked: the check no longer holds.
+                .filter(|u| u.password_hash == stored)
                 .ok_or(ManageError::WrongCurrentPassword)?;
-            if new == current {
-                return Err(ManageError::SamePassword);
-            }
-            self.check_policy(new)?;
-            user.password_hash = hash(new)?;
+            user.password_hash = new_hash;
             user.password_changed_at_ms = now_ms();
             user.password_change_required = false;
             Ok(true)
         })?;
         self.revoke_sessions_of(name);
         Ok(())
+    }
+
+    /// Whether failed password checks have locked `name` at `now`.
+    fn locked(&self, name: &str, now: i64) -> bool {
+        self.lock(&self.failures)
+            .get(name)
+            .is_some_and(|f| f.locked_until_ms > now)
     }
 
     /// Every user, ordered by name.

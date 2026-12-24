@@ -1679,7 +1679,9 @@ SHOW SUPPORTED PRIVILEGES
   `TRANSACTION [MANAGEMENT] [(users)]`, `ALL DATABASE PRIVILEGES`,
   `ON DATABASE * | name, … | HOME DATABASE`.
 - **DBMS privileges**: `USER`, `ROLE`, `PRIVILEGE` and `DATABASE MANAGEMENT`,
-  `EXECUTE PROCEDURE globs`, `EXECUTE FUNCTION globs`, `EXECUTE ADMIN PROCEDURES`,
+  `EXECUTE PROCEDURE globs`, `EXECUTE FUNCTION globs` (user-defined functions with a
+  namespace, such as `apoc.text.*`; as in Neo4j, built-in functions like `toUpper` are always
+  allowed), `EXECUTE ADMIN PROCEDURES`,
   `ALL DBMS PRIVILEGES`, `ON DBMS`.
 
 A deny always wins over a grant. `REVOKE GRANT …` or `REVOKE DENY …` takes back one kind;
@@ -1718,6 +1720,22 @@ it is written:
   property need `SET PROPERTY` for it; `SET` / `REMOVE` of a label need `SET LABEL` /
   `REMOVE LABEL`. `MERGE`, `FOREACH` and the `drevo.memory.*` procedures write through the
   same checks.
+- **New names**: a write that brings in a label, relationship type or property key the
+  database does not know yet needs `NAME MANAGEMENT` (`publisher` and up), as in Neo4j; with
+  `WRITE` alone (`editor`) only the names already in use may be written. A name is known once
+  a node or relationship has carried it since the database was opened. Labels and keys that a
+  built-in procedure writes for itself (`ContextTrace`, `Source`, `IngestJob`, ...) need no
+  `NAME MANAGEMENT`.
+
+  ```text
+  -- ed is an editor; the graph has :Bug nodes with a title.
+  CREATE (:Bug {title: 'typo'})        -- allowed
+  CREATE (:Feature {title: 'dark'})    -- Forbidden: the new label Feature
+  MATCH (b:Bug) SET b.severity = 2     -- Forbidden: the new property key severity
+  ```
+- **Functions**: a user-defined function such as `apoc.text.levenshteinDistance` needs
+  `EXECUTE FUNCTION` (which `PUBLIC` has for every function); built-in functions such as
+  `toUpper` are always allowed. Function names match case-insensitively.
 - **Schema**: `CREATE` / `DROP INDEX` need `INDEX MANAGEMENT`, constraints `CONSTRAINT
   MANAGEMENT`. `SHOW INDEXES` / `SHOW CONSTRAINTS` need only access.
 - **Users, roles and privileges**: `CREATE` / `ALTER` / `DROP USER` and `SHOW USERS` need
@@ -1787,7 +1805,9 @@ Either way:
 - A wrong password, an unknown user or a suspended user gets
   `Neo.ClientError.Security.Unauthorized` with the same message, and the connection closes.
 - Three failed logins in a row lock the user for five seconds
-  (`Neo.ClientError.Security.AuthenticationRateLimit`), even with the right password.
+  (`Neo.ClientError.Security.AuthenticationRateLimit`), even with the right password. A wrong
+  current password in `ALTER CURRENT USER SET PASSWORD FROM … TO …` counts toward the same
+  lock, and a locked user cannot change their password until it ends.
 - A user whose password must be changed can log in but can only run
   `ALTER CURRENT USER SET PASSWORD FROM … TO …`; anything else gets
   `Neo.ClientError.Security.CredentialsExpired`.

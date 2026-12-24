@@ -84,6 +84,15 @@
 #define HANDSHAKE_LEN 20
 
 /**
+ * How deeply lists, maps and structures may nest in one decoded value.
+ * Every Bolt message drevo reads nests a few levels; Neo4j allows about the
+ * same. Decoding recurses once per level, so without a bound a message of
+ * tens of thousands of nested list markers (one byte each, sent before any
+ * authentication) overflows the worker's stack and aborts the server.
+ */
+#define MAX_NESTING 100
+
+/**
  * `HELLO` request: connection setup.
  */
 #define HELLO 1
@@ -162,6 +171,21 @@
  * `FAILURE` response.
  */
 #define FAILURE 127
+
+/**
+ * Build an `invalid call` error for a built-in scalar function.
+ * How deeply lists and maps may nest in one value: Bolt's limit, and below
+ * the 128 levels a stored property can be read back with. Cloning,
+ * serialising and dropping a value recurse once per level, so a list built
+ * a hundred thousand levels deep (`reduce(acc = [], i IN range(1, 100000) |
+ * [acc])`) would overflow a worker's stack and abort the server.
+ */
+#define MAX_VALUE_NESTING 100
+
+/**
+ * How deeply groups may nest. Parsing and compiling recurse once per level.
+ */
+#define MAX_GROUP_DEPTH 200
 
 /**
  * Default trigram-set Jaccard threshold for [`FacetCollapse::Lexical`].

@@ -387,8 +387,10 @@ impl HnswIndex {
             lc -= 1;
         }
 
-        // Beam search on the dense bottom layer, then keep the k closest.
-        let ef = ef.max(k);
+        // Beam search on the dense bottom layer, then keep the k closest. The
+        // beam never needs to be wider than the index: a caller's `k` (or
+        // `ef`) past that would only reserve memory nothing fills.
+        let ef = ef.max(k).min(self.nodes.len());
         let mut found = self.search_layer(query, &[entry], ef, 0)?;
         found.truncate(k);
         Ok(found
@@ -444,7 +446,8 @@ impl HnswIndex {
         ef: usize,
         layer: usize,
     ) -> Result<Vec<Candidate>, VectorError> {
-        let mut visited: HashSet<usize> = HashSet::with_capacity(ef * 4);
+        let mut visited: HashSet<usize> =
+            HashSet::with_capacity(ef.saturating_mul(4).min(self.nodes.len()));
         // Min-heap of the frontier: Reverse flips BinaryHeap's max-order so
         // pop() yields the *closest* unexpanded candidate.
         let mut candidates: BinaryHeap<std::cmp::Reverse<Candidate>> = BinaryHeap::new();

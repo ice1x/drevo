@@ -236,7 +236,11 @@ pub(crate) fn graphml_records(
         let id = match pres {
             Some(id) => *id,
             None => {
-                next_alloc_node += 1;
+                next_alloc_node = next_alloc_node.checked_add(1).ok_or_else(|| {
+                    DrevoError::from(DumpError::MalformedGraphml(
+                        "no node id is left after the largest one in the document".into(),
+                    ))
+                })?;
                 next_alloc_node
             }
         };
@@ -305,7 +309,11 @@ pub(crate) fn graphml_records(
         let eid = match pres {
             Some(id) => *id,
             None => {
-                next_alloc_edge += 1;
+                next_alloc_edge = next_alloc_edge.checked_add(1).ok_or_else(|| {
+                    DrevoError::from(DumpError::MalformedGraphml(
+                        "no edge id is left after the largest one in the document".into(),
+                    ))
+                })?;
                 next_alloc_edge
             }
         };
@@ -597,6 +605,12 @@ fn collect_data(elem: &XmlElement, keymap: &HashMap<&str, &str>) -> Vec<(String,
     out
 }
 
+/// How deeply elements may nest. GraphML needs a handful of levels
+/// (`graphml`, `graph`, `node`, `data`, a few more for nested graphs); the parsed
+/// tree is dropped recursively, so a document nested a million deep (a few
+/// megabytes) would overflow the stack and abort the server.
+const MAX_XML_DEPTH: usize = 64;
+
 /// Parse a GraphML/XML document into its top-level elements. Skips the XML
 /// declaration, comments, DOCTYPE, and processing instructions; unescapes
 /// entity references in text and attribute values; understands CDATA.
@@ -674,6 +688,11 @@ fn parse_xml(input: &str) -> std::result::Result<Vec<XmlElement>, DumpError> {
                     None => roots.push(elem),
                 }
             } else {
+                if stack.len() >= MAX_XML_DEPTH {
+                    return Err(DumpError::MalformedGraphml(format!(
+                        "elements nest deeper than {MAX_XML_DEPTH} levels"
+                    )));
+                }
                 stack.push(elem);
             }
             pos = gt + 1;

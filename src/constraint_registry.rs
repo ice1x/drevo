@@ -136,6 +136,9 @@ pub enum ConstraintError {
     /// Existing data already breaks the constraint, so it was not created.
     #[error("cannot create the constraint: {0}")]
     Violated(String),
+    /// The change took effect but could not be saved to the schema file.
+    #[error(transparent)]
+    Save(#[from] crate::error::SchemaSaveError),
 }
 
 /// Registered constraints, in creation order.

@@ -114,21 +114,6 @@ fn parse_ticket(bytes: &[u8]) -> Result<TicketQuery, Status> {
     }
 }
 
-fn exec_status(e: ExecError) -> Status {
-    match e {
-        ExecError::Storage(err @ crate::error::DrevoError::PreparedTransactionPending(_)) => {
-            Status::unavailable(err.to_string())
-        }
-        // An explicit transaction over its write limit (#751).
-        ExecError::Storage(err @ crate::error::DrevoError::TransactionTooLarge { .. }) => {
-            Status::resource_exhausted(err.to_string())
-        }
-        // A missing privilege (#636).
-        ExecError::Forbidden { message } => Status::permission_denied(message),
-        e => Status::invalid_argument(format!("Cypher execution error: {e}")),
-    }
-}
-
 /// The Arrow type a column of `values` gets (see the [module docs](self)).
 fn column_type<'a>(values: impl Iterator<Item = &'a Value>) -> DataType {
     #[derive(PartialEq)]
@@ -375,7 +360,7 @@ impl FlightService for DrevoFlight {
         })
         .await
         .map_err(|e| Status::internal(format!("query task failed: {e}")))?
-        .map_err(exec_status)?;
+        .map_err(crate::rpc_status::exec_status)?;
         let (schema, batches) = to_batches(&result)?;
         let encoded = FlightDataEncoderBuilder::new()
             .with_schema(schema)

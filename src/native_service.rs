@@ -24,7 +24,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use crate::cypher::ast::Query;
 use crate::cypher::executor::{
@@ -378,6 +378,12 @@ pub struct NativeService {
     /// wasm, which has no filesystem to persist to.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     semantic_sidecar: Option<std::path::PathBuf>,
+    /// Held while the sidecar is written (see `persist_semantic`).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    persist_lock: std::sync::Mutex<()>,
+    /// The names the graph holds or has held, and the change-feed position
+    /// they are current to (see `known_names`); built on first use.
+    known_names: std::sync::Mutex<Option<(u64, Arc<crate::cypher::executor::KnownNames>)>>,
     /// Cumulative auto-embed failures per target (issue #447; native mirror of
     /// `Drevo::embed_failures`), keyed by `(target_kind, name, embedding_property)`.
     /// Auto-embed on write is fail-open - a transient embedder outage never
@@ -1023,6 +1029,8 @@ impl NativeService {
             secondary_wanted: AtomicBool::new(secondary_indexes),
             path_specs_version: AtomicU64::new(0),
             semantic_sidecar: Some(sidecar),
+            persist_lock: std::sync::Mutex::new(()),
+            known_names: std::sync::Mutex::new(None),
             #[cfg(feature = "http")]
             embed_failures: std::sync::Mutex::new(std::collections::HashMap::new()),
             #[cfg(not(target_arch = "wasm32"))]
@@ -1103,6 +1111,8 @@ impl NativeService {
             secondary_wanted: AtomicBool::new(true),
             path_specs_version: AtomicU64::new(0),
             semantic_sidecar: None,
+            persist_lock: std::sync::Mutex::new(()),
+            known_names: std::sync::Mutex::new(None),
             #[cfg(feature = "http")]
             embed_failures: std::sync::Mutex::new(std::collections::HashMap::new()),
             #[cfg(not(target_arch = "wasm32"))]
@@ -1920,7 +1930,7 @@ impl NativeService {
             return Err(DrevoError::ReadOnly);
         }
         self.secondary_wanted.store(on, Ordering::SeqCst);
-        self.persist_semantic();
+        self.persist_semantic()?;
         Ok(())
     }
 
@@ -1987,6 +1997,38 @@ impl NativeService {
         let history = self.event_history.load(Ordering::Relaxed);
         let keep_from = self.graph.change_head().saturating_sub(history);
         self.graph.trim_before(synced.min(keep_from));
+    }
+
+    /// Every label, relationship type and property key the graph holds or
+    /// has held, for the `NAME MANAGEMENT` check. Built from the graph once,
+    /// then kept current from the change feed; built again if the feed no
+    /// longer reaches back to where it was.
+    ///
+    /// # Errors
+    ///
+    /// A storage error while reading the graph.
+    pub(crate) fn known_names(
+        &self,
+    ) -> Result<Arc<crate::cypher::executor::KnownNames>, DrevoError> {
+        use crate::cypher::executor::KnownNames;
+        let mut cached = self.known_names.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cursor, names)) = cached.as_mut() {
+            let batch = self.graph.changes_since(*cursor);
+            if !batch.lagged {
+                if !batch.ops.is_empty() {
+                    let names = Arc::make_mut(names);
+                    batch.ops.iter().for_each(|op| names.add_op(op));
+                }
+                *cursor = batch.cursor;
+                return Ok(Arc::clone(names));
+            }
+        }
+        // Names only grow, so changes made during the scan are at worst
+        // applied twice from the feed later.
+        let cursor = self.graph.change_head();
+        let names = Arc::new(KnownNames::scan(&self.graph)?);
+        *cached = Some((cursor, Arc::clone(&names)));
+        Ok(names)
     }
 
     /// The position of the latest committed change in the change feed.
@@ -3037,7 +3079,7 @@ impl NativeService {
             reg.enable(label, text_property, embedding_property, mode, model)
                 .cloned()?
         };
-        self.persist_semantic();
+        self.persist_semantic()?;
         Ok(target)
     }
 
@@ -3059,7 +3101,7 @@ impl NativeService {
             reg.enable(rel_type, text_property, embedding_property, mode, model)
                 .cloned()?
         };
-        self.persist_semantic();
+        self.persist_semantic()?;
         Ok(target)
     }
 
@@ -3116,7 +3158,7 @@ impl NativeService {
                 if_not_exists,
             )?
         };
-        self.persist_semantic();
+        self.persist_semantic()?;
         Ok(index)
     }
 
@@ -3138,7 +3180,7 @@ impl NativeService {
                 .unwrap_or_else(|e| e.into_inner());
             reg.remove(name, if_exists)?;
         }
-        self.persist_semantic();
+        self.persist_semantic()?;
         Ok(())
     }
 
@@ -3214,7 +3256,7 @@ impl NativeService {
             });
         }
         self.path_specs_version.fetch_add(1, Ordering::SeqCst);
-        self.persist_semantic();
+        self.persist_semantic()?;
         Ok(())
     }
 
@@ -3247,7 +3289,7 @@ impl NativeService {
             .remove(name);
         if removed_path {
             self.path_specs_version.fetch_add(1, Ordering::SeqCst);
-            self.persist_semantic();
+            self.persist_semantic()?;
             return Ok(());
         }
         if self.vector_index_get(name).is_some() {
@@ -3322,7 +3364,7 @@ impl NativeService {
                 .map_err(|e| ConstraintError::Violated(e.to_string()))?;
             reg.insert(constraint);
         }
-        self.persist_semantic();
+        self.persist_semantic()?;
         Ok(())
     }
 
@@ -3345,7 +3387,7 @@ impl NativeService {
         match removed {
             Some(c) => {
                 self.graph.remove_constraint(&c.constraint());
-                self.persist_semantic();
+                self.persist_semantic()?;
                 Ok(())
             }
             None if if_exists => Ok(()),
@@ -3382,39 +3424,55 @@ impl NativeService {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .install(trigger.clone());
-        self.persist_semantic();
+        self.persist_semantic()?;
         Ok(trigger)
     }
 
     /// Remove the trigger named `name`, returning it; `None` if there is none.
-    pub fn trigger_drop(&self, name: &str) -> Option<crate::trigger::Trigger> {
+    ///
+    /// # Errors
+    ///
+    /// [`DrevoError::Io`] if the change could not be saved.
+    pub fn trigger_drop(&self, name: &str) -> Result<Option<crate::trigger::Trigger>, DrevoError> {
         let removed = self
             .triggers
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(name);
         if removed.is_some() {
-            self.persist_semantic();
+            self.persist_semantic()?;
         }
-        removed
+        Ok(removed)
     }
 
     /// Remove every trigger, returning them in installation order.
-    pub fn trigger_drop_all(&self) -> Vec<crate::trigger::Trigger> {
+    ///
+    /// # Errors
+    ///
+    /// [`DrevoError::Io`] if the change could not be saved.
+    pub fn trigger_drop_all(&self) -> Result<Vec<crate::trigger::Trigger>, DrevoError> {
         let removed = self
             .triggers
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         if !removed.is_empty() {
-            self.persist_semantic();
+            self.persist_semantic()?;
         }
-        removed
+        Ok(removed)
     }
 
     /// Stop (`paused = true`) or start the trigger named `name`, returning it
     /// as updated; `None` if there is none.
-    pub fn trigger_set_paused(&self, name: &str, paused: bool) -> Option<crate::trigger::Trigger> {
+    ///
+    /// # Errors
+    ///
+    /// [`DrevoError::Io`] if the change could not be saved.
+    pub fn trigger_set_paused(
+        &self,
+        name: &str,
+        paused: bool,
+    ) -> Result<Option<crate::trigger::Trigger>, DrevoError> {
         let updated = self
             .triggers
             .write()
@@ -3422,9 +3480,9 @@ impl NativeService {
             .set_paused(name, paused)
             .cloned();
         if updated.is_some() {
-            self.persist_semantic();
+            self.persist_semantic()?;
         }
-        updated
+        Ok(updated)
     }
 
     /// The name this database is served under: the name the server gave it,
@@ -3930,20 +3988,31 @@ impl NativeService {
         Ok(report)
     }
 
-    /// Atomically rewrite the `semantic.json` sidecar with both registries.
-    /// Best-effort (a storage hiccup must not fail a control-plane call); a
-    /// no-op for an in-memory service. Mirrors the KV `persist_semantic_registry`.
-    fn persist_semantic(&self) {
+    /// Atomically rewrite the `semantic.json` sidecar with the registries as
+    /// they are now; a no-op for an in-memory service.
+    ///
+    /// The schema change that called it has already taken effect; when the
+    /// file cannot be written the change would be gone after a restart, so
+    /// the caller reports this error instead of success. Writers take
+    /// `persist_lock`, so two changes at once cannot interleave on the shared
+    /// temporary file, and the later write always carries both changes.
+    fn persist_semantic(&self) -> Result<(), crate::error::SchemaSaveError> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let Some(path) = self.semantic_sidecar.as_ref() else {
-                return;
+                return Ok(());
             };
-            let Ok(bytes) = self.semantic_sidecar_bytes() else {
-                return;
-            };
-            let _ = write_sidecar(path, SEMANTIC_CONTEXT, &bytes);
+            let _one = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let bytes = self.semantic_sidecar_bytes().map_err(|e| {
+                crate::error::SchemaSaveError::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    e,
+                ))
+            })?;
+            write_sidecar(path, SEMANTIC_CONTEXT, &bytes)
+                .map_err(crate::error::SchemaSaveError::new)?;
         }
+        Ok(())
     }
 
     /// The `semantic.json` sidecar's contents for the registries as they are

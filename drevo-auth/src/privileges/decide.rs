@@ -171,9 +171,20 @@ fn segment_covers(segment: &Segment, request: &Request<'_>) -> bool {
         }
         (Segment::Relationship(p), Element::Relationship(t)) => p.matches(t),
         (Segment::User(p), _) => request.name.is_none_or(|n| p.matches(n)),
-        (Segment::Procedure(p) | Segment::Function(p), _) => {
-            request.name.is_some_and(|n| p.matches_glob(n))
-        }
+        (Segment::Procedure(p), _) => request.name.is_some_and(|n| p.matches_glob(n)),
+        // Cypher function names are case-insensitive (`toUpper`, `TOUPPER`),
+        // so a function glob is too: a deny cannot be dodged by spelling.
+        (Segment::Function(p), _) => request.name.is_some_and(|n| {
+            p.matches_glob(n) || {
+                let lower = n.to_ascii_lowercase();
+                match p {
+                    Pattern::All => true,
+                    Pattern::Name(glob) => {
+                        Pattern::Name(glob.to_ascii_lowercase()).matches_glob(&lower)
+                    }
+                }
+            }
+        }),
         _ => false,
     }
 }

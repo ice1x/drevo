@@ -608,7 +608,11 @@ impl Duration {
         // Bounds that keep every sum and comparison below within `i64`.
         const MONTHS: i64 = 12 * 2_000_000;
         const DAYS: i64 = 366 * 2_000_000;
-        if months.abs() > MONTHS || days.abs() > DAYS || secs.abs() > DAYS * SECS_PER_DAY {
+        // `unsigned_abs`: `abs` of `i64::MIN` overflows.
+        if months.unsigned_abs() > MONTHS.unsigned_abs()
+            || days.unsigned_abs() > DAYS.unsigned_abs()
+            || secs.unsigned_abs() > (DAYS * SECS_PER_DAY).unsigned_abs()
+        {
             return Err("the duration is out of range".into());
         }
         Ok(Self {
