@@ -728,6 +728,17 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Fixed
 
+- **A `SET` that gives a property the value it already has writes nothing**
+  (issue #1002, found while probing #983). Every `SET` / `REMOVE` item wrote a
+  new version of its node or relationship even when no value changed: a log
+  record, an index update, a change-feed op and a copy held by the
+  transaction. Now a write whose result equals the stored record is skipped:
+  the record keeps its `updated_at`, no trigger fires, and `properties_set`
+  still counts the item. A value of another type (`540` and `540.0`) is a
+  change and is written. On the #983 workload (re-syncing 4,400 + 1,400
+  unchanged nodes with 34 properties each over Bolt), a native server
+  finishes a sync in 22 s instead of 45 s and settles at 223 MB RSS instead
+  of 274 MB. Test: `tests/set_unchanged_value_tests.rs`.
 - **A statement that sets many properties of each node holds one copy of
   the node per row** (issue #1000, found while probing #983). A transaction
   kept the whole node for every write to it, and `SET n.a = .., n.b = ..`

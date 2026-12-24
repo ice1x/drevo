@@ -854,6 +854,18 @@ REMOVE n.tmp_flag, n:Stale
 RETURN n.title AS title
 ```
 
+A `SET` or `REMOVE` that leaves every value as it was writes nothing: the record keeps its
+`updated_at`, and no change reaches the log, the indexes or the change feed (so no trigger
+fires). The statement still counts each item in `properties_set`. Re-running a sync of
+unchanged rows therefore costs the reads only:
+
+```cypher
+UNWIND [{sku: 'X-1', price: 19.99}] AS row
+MERGE (p:Product {sku: row.sku})
+SET p.price = row.price
+RETURN p.sku AS sku
+```
+
 ### DELETE and DETACH DELETE
 
 `DELETE` removes a node or relationship. A node with relationships must be removed with

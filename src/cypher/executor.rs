@@ -1173,6 +1173,33 @@ pub(crate) fn value_to_json(v: &Value) -> Option<serde_json::Value> {
 // `SECONDARY_LABELS_KEY` / `secondary_labels(...)` call sites resolve unchanged.
 pub(crate) use drevo_core::labels::{secondary_labels, SECONDARY_LABELS_KEY};
 
+/// Whether `patch` gives any field of `stored` a value it does not have.
+fn node_patch_changes(stored: &Node, patch: &crate::model::NodePatch) -> bool {
+    patch.kind.as_ref().is_some_and(|v| *v != stored.kind)
+        || patch.title.as_ref().is_some_and(|v| *v != stored.title)
+        || patch.body.as_ref().is_some_and(|v| *v != stored.body)
+        || patch
+            .body_html
+            .as_ref()
+            .is_some_and(|v| *v != stored.body_html)
+        || patch
+            .properties
+            .as_ref()
+            .is_some_and(|v| *v != stored.properties)
+}
+
+/// [`node_patch_changes`] for a relationship.
+fn edge_patch_changes(stored: &Edge, patch: &crate::model::EdgePatch) -> bool {
+    patch.kind.as_ref().is_some_and(|v| *v != stored.kind)
+        || patch
+            .weight
+            .is_some_and(|v| v.to_bits() != stored.weight.to_bits())
+        || patch
+            .properties
+            .as_ref()
+            .is_some_and(|v| *v != stored.properties)
+}
+
 pub(crate) fn node_to_value(node: &Node) -> Arc<NodeValue> {
     let mut properties = BTreeMap::new();
     // Surface `title` and `body` as ordinary properties so Cypher code
@@ -7587,11 +7614,7 @@ impl<'a> Executor<'a> {
         if !matches!(prop_name, "title" | "body") || props != stored.properties {
             patch.properties = Some(props);
         }
-        self.engine().update_node(nv.id, patch)?;
-        if let Some(refreshed) = self.engine().get_node(nv.id)? {
-            row.insert(var_name.to_string(), Value::Node(node_to_value(&refreshed)));
-        }
-        Ok(())
+        self.write_node_patch(&stored, patch, row, var_name)
     }
 
     fn write_edge_property(
@@ -7631,14 +7654,7 @@ impl<'a> Executor<'a> {
             properties: Some(props),
             ..Default::default()
         };
-        self.engine().update_edge(rv.id, patch)?;
-        if let Some(refreshed) = self.engine().get_edge(rv.id)? {
-            row.insert(
-                var_name.to_string(),
-                Value::Relationship(edge_to_value(&refreshed)),
-            );
-        }
-        Ok(())
+        self.write_edge_patch(&stored, patch, row, var_name)
     }
 
     fn replace_node_properties(
@@ -7726,11 +7742,7 @@ impl<'a> Executor<'a> {
             svc.apply_auto_embeddings(&stored.kind, &mut next_props, fields, Some(old));
         }
         patch.properties = Some(next_props);
-        self.engine().update_node(nv.id, patch)?;
-        if let Some(refreshed) = self.engine().get_node(nv.id)? {
-            row.insert(var_name.to_string(), Value::Node(node_to_value(&refreshed)));
-        }
-        Ok(())
+        self.write_node_patch(&stored, patch, row, var_name)
     }
 
     fn replace_edge_properties(
@@ -7782,14 +7794,7 @@ impl<'a> Executor<'a> {
             properties: Some(next),
             ..Default::default()
         };
-        self.engine().update_edge(rv.id, patch)?;
-        if let Some(refreshed) = self.engine().get_edge(rv.id)? {
-            row.insert(
-                var_name.to_string(),
-                Value::Relationship(edge_to_value(&refreshed)),
-            );
-        }
-        Ok(())
+        self.write_edge_patch(&stored, patch, row, var_name)
     }
 
     fn remove_node_property(
@@ -7818,11 +7823,7 @@ impl<'a> Executor<'a> {
                 patch.properties = Some(props);
             }
         }
-        self.engine().update_node(nv.id, patch)?;
-        if let Some(refreshed) = self.engine().get_node(nv.id)? {
-            row.insert(var_name.to_string(), Value::Node(node_to_value(&refreshed)));
-        }
-        Ok(())
+        self.write_node_patch(&stored, patch, row, var_name)
     }
 
     fn remove_edge_property(
@@ -7846,14 +7847,7 @@ impl<'a> Executor<'a> {
             properties: Some(props),
             ..Default::default()
         };
-        self.engine().update_edge(rv.id, patch)?;
-        if let Some(refreshed) = self.engine().get_edge(rv.id)? {
-            row.insert(
-                var_name.to_string(),
-                Value::Relationship(edge_to_value(&refreshed)),
-            );
-        }
-        Ok(())
+        self.write_edge_patch(&stored, patch, row, var_name)
     }
 
     fn persist_node_labels(&mut self, stored: &Node, labels: &[String]) -> ExecResultT<()> {
@@ -7876,7 +7870,55 @@ impl<'a> Executor<'a> {
             properties: Some(props),
             ..Default::default()
         };
+        if node_patch_changes(stored, &patch) {
+            self.engine().update_node(stored.id, patch)?;
+        }
+        Ok(())
+    }
+
+    /// Write `patch` over `stored` and bind `var_name` to the result. A patch
+    /// that gives every field the value it has changes nothing, so nothing is
+    /// written: a re-sync of unchanged rows reads its nodes and leaves them.
+    fn write_node_patch(
+        &mut self,
+        stored: &Node,
+        patch: crate::model::NodePatch,
+        row: &mut Bindings,
+        var_name: &str,
+    ) -> ExecResultT<()> {
+        if !node_patch_changes(stored, &patch) {
+            row.insert(var_name.to_string(), Value::Node(node_to_value(stored)));
+            return Ok(());
+        }
         self.engine().update_node(stored.id, patch)?;
+        if let Some(refreshed) = self.engine().get_node(stored.id)? {
+            row.insert(var_name.to_string(), Value::Node(node_to_value(&refreshed)));
+        }
+        Ok(())
+    }
+
+    /// [`Self::write_node_patch`] for a relationship.
+    fn write_edge_patch(
+        &mut self,
+        stored: &Edge,
+        patch: crate::model::EdgePatch,
+        row: &mut Bindings,
+        var_name: &str,
+    ) -> ExecResultT<()> {
+        if !edge_patch_changes(stored, &patch) {
+            row.insert(
+                var_name.to_string(),
+                Value::Relationship(edge_to_value(stored)),
+            );
+            return Ok(());
+        }
+        self.engine().update_edge(stored.id, patch)?;
+        if let Some(refreshed) = self.engine().get_edge(stored.id)? {
+            row.insert(
+                var_name.to_string(),
+                Value::Relationship(edge_to_value(&refreshed)),
+            );
+        }
         Ok(())
     }
 
