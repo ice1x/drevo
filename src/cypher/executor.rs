@@ -1855,6 +1855,94 @@ impl Restriction<'_> {
     }
 }
 
+/// Every label, relationship type and property key a database holds, or has
+/// held since it was opened: the names `NAME MANAGEMENT` governs. As with
+/// Neo4j's tokens, a name stays known after the last element that used it is
+/// gone (until the database is opened again).
+#[derive(Debug, Default, Clone)]
+pub struct KnownNames {
+    labels: HashSet<String>,
+    rel_types: HashSet<String>,
+    property_keys: HashSet<String>,
+}
+
+/// The kind of name a write may bring into a database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NameKind {
+    Label,
+    RelationshipType,
+    PropertyKey,
+}
+
+impl NameKind {
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Label => "label",
+            Self::RelationshipType => "relationship type",
+            Self::PropertyKey => "property key",
+        }
+    }
+}
+
+impl KnownNames {
+    /// The names of every node and relationship in `engine`.
+    ///
+    /// # Errors
+    ///
+    /// A storage error while reading the graph.
+    pub(crate) fn scan(engine: &dyn GraphEngine) -> Result<Self, DrevoError> {
+        let mut names = Self::default();
+        for node in engine.all_nodes()? {
+            names.add_node(&node);
+        }
+        for edge in engine.all_edges()? {
+            names.add_edge(&edge);
+        }
+        Ok(names)
+    }
+
+    /// Add the names a change brings in.
+    pub(crate) fn add_op(&mut self, op: &crate::native::WalOp) {
+        use crate::native::WalOp;
+        match op {
+            WalOp::UpsertNode(node) => self.add_node(node),
+            WalOp::UpsertEdge(edge) => self.add_edge(edge),
+            WalOp::Prepare { ops, .. } => ops.iter().for_each(|op| self.add_op(op)),
+            _ => {}
+        }
+    }
+
+    fn add_node(&mut self, node: &Node) {
+        for label in node_labels_from_storage(node) {
+            self.labels.insert(label);
+        }
+        for key in node_to_value(node).properties.keys() {
+            if !self.property_keys.contains(key) {
+                self.property_keys.insert(key.clone());
+            }
+        }
+    }
+
+    fn add_edge(&mut self, edge: &Edge) {
+        if !self.rel_types.contains(&edge.kind) {
+            self.rel_types.insert(edge.kind.clone());
+        }
+        for key in edge_to_value(edge).properties.keys() {
+            if !self.property_keys.contains(key) {
+                self.property_keys.insert(key.clone());
+            }
+        }
+    }
+
+    pub(crate) fn contains(&self, kind: NameKind, name: &str) -> bool {
+        match kind {
+            NameKind::Label => self.labels.contains(name),
+            NameKind::RelationshipType => self.rel_types.contains(name),
+            NameKind::PropertyKey => self.property_keys.contains(name),
+        }
+    }
+}
+
 /// Execute over any engine with a [`NativeQueryContext`] attached - the
 /// durable-native serving entry (RFC #307 Phase 4/7).
 ///
@@ -2929,7 +3017,10 @@ fn fold_values(func: &str, values: Vec<Value>, span: Span) -> ExecResultT<Value>
             }
             Ok(best.unwrap_or(Value::Null))
         }
-        "collect" => Ok(Value::List(values)),
+        "collect" => {
+            within_nesting_limit(values.iter(), "collect", span)?;
+            Ok(Value::List(values))
+        }
         "stdev" | "stdevp" => {
             let nums = numeric_fold_values(&values, span)?;
             let n = nums.len();
@@ -4027,6 +4118,9 @@ struct Executor<'a> {
     native_tx: Option<(&'a crate::native::NativeGraph, crate::native::NativeTxId)>,
     /// The signed-in user's privileges ([`NativeQueryContext::restriction`]).
     restriction: Option<Restriction<'a>>,
+    /// The names the database held when this statement first needed them,
+    /// for the `NAME MANAGEMENT` check of a user who lacks it.
+    known_names: std::cell::OnceCell<Arc<KnownNames>>,
     /// What the client allows ([`NativeQueryContext::access`]).
     access: Access,
     /// [`restriction`](Self::restriction) when reads must be narrowed: the
@@ -4094,6 +4188,7 @@ impl<'a> Executor<'a> {
             in_transaction: ctx.in_transaction,
             native_tx: ctx.tx,
             restriction: ctx.restriction,
+            known_names: std::cell::OnceCell::new(),
             access: ctx.access,
             read_filter: ctx
                 .restriction
@@ -4383,6 +4478,83 @@ impl<'a> Executor<'a> {
             drevo_auth::privileges::Element::Relationship(kind),
             name,
         )
+    }
+
+    /// `NAME MANAGEMENT`: a write that would bring in a label, relationship
+    /// type or property key the database does not know yet needs it, as in
+    /// Neo4j. `WRITE` alone covers only the names already there. A name is
+    /// known once a node or relationship has carried it since the database
+    /// was opened.
+    ///
+    /// Writes a built-in procedure makes for itself (a `ContextTrace`, a
+    /// `Source`, an `IngestJob`, ...) use names the procedure defines, not
+    /// the user's; the procedure is gated by `EXECUTE PROCEDURE` and `WRITE`.
+    fn guard_new_name(&self, kind: NameKind, name: &str) -> ExecResultT<()> {
+        use drevo_auth::privileges::Action;
+        let Some(r) = self.restriction else {
+            return Ok(());
+        };
+        if self.in_procedure.get() {
+            return Ok(());
+        }
+        if r.context.can_database(Action::NameManagement, r.database) {
+            return Ok(());
+        }
+        let known = match self.known_names.get() {
+            Some(known) => Arc::clone(known),
+            None => {
+                let known = match self.native_semantic {
+                    Some(svc) => svc.known_names()?,
+                    None => Arc::new(KnownNames::scan(self.engine())?),
+                };
+                Arc::clone(self.known_names.get_or_init(|| known))
+            }
+        };
+        if known.contains(kind, name) {
+            return Ok(());
+        }
+        Err(ExecError::Forbidden {
+            message: format!(
+                "creating the new {} `{name}` needs {} in database '{}'",
+                kind.noun(),
+                Action::NameManagement.keyword(),
+                r.database
+            ),
+        })
+    }
+
+    /// `guard_new_name` for each property key in `keys` that gets a value.
+    fn guard_new_keys<'k>(
+        &self,
+        keys: impl IntoIterator<Item = (&'k String, &'k Value)>,
+    ) -> ExecResultT<()> {
+        for (key, value) in keys {
+            if !matches!(value, Value::Null) {
+                self.guard_new_name(NameKind::PropertyKey, key)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `EXECUTE FUNCTION`: a user-defined function (a namespaced one, like
+    /// `apoc.text.levenshteinDistance`) the user may not execute fails the
+    /// statement, as a denied procedure does. As in Neo4j, built-in functions
+    /// (`toUpper`, `size`, ...) are not governed by the privilege. `PUBLIC`
+    /// holds `EXECUTE FUNCTION *` by default.
+    fn guard_function(&self, name: &[String]) -> ExecResultT<()> {
+        let Some(r) = self.restriction else {
+            return Ok(());
+        };
+        if name.len() < 2 {
+            return Ok(());
+        }
+        let name = name.join(".");
+        if !r.context.can_execute_function(&name) {
+            return Err(ExecError::Forbidden {
+                message: format!("executing function `{name}` is not allowed"),
+            });
+        }
+        Ok(())
     }
 
     /// Refuse a `CALL` the signed-in user may not make: every procedure needs
@@ -4925,7 +5097,10 @@ impl<'a> Executor<'a> {
             &c.properties,
             c.if_not_exists,
         )
-        .map_err(|e| ExecError::InvalidMutation(e.to_string()))
+        .map_err(|e| match e {
+            crate::constraint_registry::ConstraintError::Save(e) => ExecError::Storage(e.into()),
+            e => ExecError::InvalidMutation(e.to_string()),
+        })
     }
 
     /// `DROP CONSTRAINT <name> [IF EXISTS]` (issue #604).
@@ -4936,7 +5111,12 @@ impl<'a> Executor<'a> {
             .native_semantic
             .ok_or_else(|| Self::engine_capability("DROP CONSTRAINT"))?;
         svc.constraint_drop(&d.name, d.if_exists)
-            .map_err(|e| ExecError::InvalidMutation(e.to_string()))
+            .map_err(|e| match e {
+                crate::constraint_registry::ConstraintError::Save(e) => {
+                    ExecError::Storage(e.into())
+                }
+                e => ExecError::InvalidMutation(e.to_string()),
+            })
     }
 
     /// `CREATE INDEX … ON (n.a.b, …)` (issue #578) / `CREATE TEXT INDEX … ON
@@ -4956,7 +5136,10 @@ impl<'a> Executor<'a> {
             c.paths.clone(),
             c.if_not_exists,
         )
-        .map_err(|e| ExecError::InvalidMutation(e.to_string()))
+        .map_err(|e| match e {
+            crate::path_index_registry::IndexError::Save(e) => ExecError::Storage(e.into()),
+            e => ExecError::InvalidMutation(e.to_string()),
+        })
     }
 
     /// `DROP INDEX <name> [IF EXISTS]` (issue #578): drop a path or vector index.
@@ -4966,8 +5149,10 @@ impl<'a> Executor<'a> {
         let svc = self
             .native_semantic
             .ok_or_else(|| Self::engine_capability("DROP INDEX"))?;
-        svc.index_drop(&d.name, d.if_exists)
-            .map_err(|e| ExecError::InvalidMutation(e.to_string()))
+        svc.index_drop(&d.name, d.if_exists).map_err(|e| match e {
+            crate::path_index_registry::IndexError::Save(e) => ExecError::Storage(e.into()),
+            e => ExecError::InvalidMutation(e.to_string()),
+        })
     }
 
     /// `CREATE VECTOR INDEX` (issue #532): register the name→(label, property)
@@ -4991,7 +5176,12 @@ impl<'a> Executor<'a> {
             return Ok(());
         }
         svc.vector_index_create(&c.name, &c.label, &c.property, entity, c.if_not_exists)
-            .map_err(|e| ExecError::InvalidMutation(e.to_string()))?;
+            .map_err(|e| match e {
+                crate::vector_index_registry::VectorIndexError::Save(e) => {
+                    ExecError::Storage(e.into())
+                }
+                e => ExecError::InvalidMutation(e.to_string()),
+            })?;
         Ok(())
     }
 
@@ -6969,6 +7159,10 @@ impl<'a> Executor<'a> {
             &pattern.labels,
             None,
         )?;
+        for label in &pattern.labels {
+            self.guard_new_name(NameKind::Label, label)?;
+        }
+        self.guard_new_keys(props.iter())?;
         for key in props.keys() {
             self.guard_node(
                 drevo_auth::privileges::Action::SetProperty,
@@ -7082,6 +7276,8 @@ impl<'a> Executor<'a> {
         let mut storage_props = std::collections::HashMap::new();
         let rel_props = self.eval_map(&rel.properties, row)?;
         self.guard_relationship(drevo_auth::privileges::Action::Create, &rel.types[0], None)?;
+        self.guard_new_name(NameKind::RelationshipType, &rel.types[0])?;
+        self.guard_new_keys(rel_props.iter())?;
         for key in rel_props.keys() {
             self.guard_relationship(
                 drevo_auth::privileges::Action::SetProperty,
@@ -7426,6 +7622,7 @@ impl<'a> Executor<'a> {
                 &nv.labels,
                 Some(label),
             )?;
+            self.guard_new_name(NameKind::Label, label)?;
         }
         let stored = self
             .engine()
@@ -7566,6 +7763,9 @@ impl<'a> Executor<'a> {
             &nv.labels,
             Some(prop_name),
         )?;
+        if !matches!(new_value, Value::Null) {
+            self.guard_new_name(NameKind::PropertyKey, prop_name)?;
+        }
         let stored = self
             .engine()
             .get_node(nv.id)?
@@ -7630,6 +7830,9 @@ impl<'a> Executor<'a> {
             &rv.kind,
             Some(prop_name),
         )?;
+        if !matches!(new_value, Value::Null) {
+            self.guard_new_name(NameKind::PropertyKey, prop_name)?;
+        }
         let stored = self.engine().get_edge(rv.id)?.ok_or_else(|| {
             ExecError::InvalidMutation(format!("relationship {} not found", rv.id))
         })?;
@@ -7677,6 +7880,7 @@ impl<'a> Executor<'a> {
                 Some(key),
             )?;
         }
+        self.guard_new_keys(new_map.iter())?;
         let stored = self
             .engine()
             .get_node(nv.id)?
@@ -7764,6 +7968,7 @@ impl<'a> Executor<'a> {
                 Some(key),
             )?;
         }
+        self.guard_new_keys(new_map.iter())?;
         let stored = self.engine().get_edge(rv.id)?.ok_or_else(|| {
             ExecError::InvalidMutation(format!("relationship {} not found", rv.id))
         })?;
@@ -11505,10 +11710,13 @@ impl<'a> Executor<'a> {
             .ok_or_else(|| Self::engine_capability("drevo.semantic.register"))?;
         let target = svc
             .semantic_register(&label, &text_property, &embedding_property, mode, None)
-            .map_err(|e| ExecError::InvalidProcedureCall {
-                name: "drevo.semantic.register".to_string(),
-                message: e.to_string(),
-                span,
+            .map_err(|e| match e {
+                crate::semantic_index::IndexError::Save(e) => ExecError::Storage(e.into()),
+                e => ExecError::InvalidProcedureCall {
+                    name: "drevo.semantic.register".to_string(),
+                    message: e.to_string(),
+                    span,
+                },
             })?;
         Ok(vec![semantic_index_row(&target)])
     }
@@ -11688,26 +11896,25 @@ impl<'a> Executor<'a> {
             }
             "apoc.trigger.drop" | "apoc.trigger.remove" => {
                 let trigger_name = string_at(first, "trigger name")?;
-                Ok(rows(
-                    svc.trigger_drop(&trigger_name).into_iter().collect(),
-                    false,
-                ))
+                let dropped = svc
+                    .trigger_drop(&trigger_name)
+                    .map_err(ExecError::Storage)?;
+                Ok(rows(dropped.into_iter().collect(), false))
             }
-            "apoc.trigger.dropAll" | "apoc.trigger.removeAll" => {
-                Ok(rows(svc.trigger_drop_all(), false))
-            }
+            "apoc.trigger.dropAll" | "apoc.trigger.removeAll" => Ok(rows(
+                svc.trigger_drop_all().map_err(ExecError::Storage)?,
+                false,
+            )),
             "apoc.trigger.stop"
             | "apoc.trigger.pause"
             | "apoc.trigger.start"
             | "apoc.trigger.resume" => {
                 let trigger_name = string_at(first, "trigger name")?;
                 let paused = matches!(name, "apoc.trigger.stop" | "apoc.trigger.pause");
-                Ok(rows(
-                    svc.trigger_set_paused(&trigger_name, paused)
-                        .into_iter()
-                        .collect(),
-                    true,
-                ))
+                let updated = svc
+                    .trigger_set_paused(&trigger_name, paused)
+                    .map_err(ExecError::Storage)?;
+                Ok(rows(updated.into_iter().collect(), true))
             }
             _ => Err(invalid("no such procedure".to_string())),
         }
@@ -12573,10 +12780,13 @@ impl<'a> Executor<'a> {
             .ok_or_else(|| Self::engine_capability("drevo.semantic.registerRel"))?;
         let target = svc
             .semantic_register_rel(&rel_type, &text_property, &embedding_property, mode, None)
-            .map_err(|e| ExecError::InvalidProcedureCall {
-                name: "drevo.semantic.registerRel".to_string(),
-                message: e.to_string(),
-                span,
+            .map_err(|e| match e {
+                crate::semantic_index::IndexError::Save(e) => ExecError::Storage(e.into()),
+                e => ExecError::InvalidProcedureCall {
+                    name: "drevo.semantic.registerRel".to_string(),
+                    message: e.to_string(),
+                    span,
+                },
             })?;
         Ok(vec![semantic_index_row(&target)])
     }
@@ -14626,11 +14836,12 @@ impl<'a> Executor<'a> {
                 let base_value = self.eval(base, row)?;
                 Ok(get_property(&base_value, name, *span))
             }
-            Expression::List { items, .. } => {
+            Expression::List { items, span } => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
                     out.push(self.eval(item, row)?);
                 }
+                within_nesting_limit(out.iter(), "list", *span)?;
                 Ok(Value::List(out))
             }
             Expression::Map(map) => {
@@ -14638,6 +14849,7 @@ impl<'a> Executor<'a> {
                 for (k, v) in &map.entries {
                     out.insert(k.clone(), self.eval(v, row)?);
                 }
+                within_nesting_limit(out.values(), "map", map.span)?;
                 Ok(Value::Map(out))
             }
             Expression::Unary { op, expr, span } => {
@@ -15317,6 +15529,7 @@ impl<'a> Executor<'a> {
         row: &Bindings,
         span: Span,
     ) -> ExecResultT<Value> {
+        self.guard_function(name)?;
         if name.len() == 1 && name[0].eq_ignore_ascii_case("similar") {
             return self.eval_similar(args, row, span);
         }
@@ -18292,6 +18505,38 @@ fn call_scalar(name: &str, args: Vec<Value>, span: Span) -> ExecResultT<Value> {
 }
 
 /// Build an `invalid call` error for a built-in scalar function.
+/// How deeply lists and maps may nest in one value: Bolt's limit, and below
+/// the 128 levels a stored property can be read back with. Cloning,
+/// serialising and dropping a value recurse once per level, so a list built
+/// a hundred thousand levels deep (`reduce(acc = [], i IN range(1, 100000) |
+/// [acc])`) would overflow a worker's stack and abort the server.
+pub const MAX_VALUE_NESTING: usize = 100;
+
+/// Fail when a list or map holding `items` would nest deeper than
+/// [`MAX_VALUE_NESTING`]. Walks no deeper than the limit, so the check costs
+/// at most the part of the items within it.
+fn within_nesting_limit<'a>(
+    mut items: impl Iterator<Item = &'a Value>,
+    what: &str,
+    span: Span,
+) -> ExecResultT<()> {
+    fn deeper_than(value: &Value, levels: usize) -> bool {
+        match value {
+            Value::List(items) => levels == 0 || items.iter().any(|v| deeper_than(v, levels - 1)),
+            Value::Map(map) => levels == 0 || map.values().any(|v| deeper_than(v, levels - 1)),
+            _ => false,
+        }
+    }
+    if items.any(|v| deeper_than(v, MAX_VALUE_NESTING - 1)) {
+        return Err(fn_err(
+            what,
+            format!("lists and maps may nest at most {MAX_VALUE_NESTING} levels deep"),
+            span,
+        ));
+    }
+    Ok(())
+}
+
 fn fn_err(name: &str, message: impl Into<String>, span: Span) -> ExecError {
     ExecError::InvalidFunctionCall {
         name: name.into(),
@@ -18821,6 +19066,12 @@ fn round_decimal(value: f64, precision: i64, mode: RoundingMode) -> f64 {
     if !value.is_finite() {
         return value;
     }
+    // A double has at most 309 digits before the point and about 1,100 after
+    // it, so a precision past these bounds rounds the same as the bound: every
+    // digit is kept above, and below the result is 0 or a power of ten past
+    // `f64::MAX` (infinity). Clamping keeps the arithmetic below in range and
+    // the padding small for a caller-supplied precision like `i64::MIN`.
+    let precision = precision.clamp(-400, 1_100);
     let neg = value.is_sign_negative();
     // Magnitude as a plain decimal string, e.g. "1.255" or "1250".
     let s = format!("{}", value.abs());
@@ -19407,14 +19658,15 @@ fn scalar_range(args: Vec<Value>, span: Span) -> ExecResultT<Value> {
 
 /// Number of elements `range(start, end, step)` produces (inclusive of `end`
 /// when it lands on a step boundary), or `0` when the step points away from
-/// `end`.
+/// `end`. Counted in `i128`, so bounds near the ends of `i64` cannot wrap; a
+/// count past `i64::MAX` saturates there and fails the element limit.
 fn range_len(start: i64, end: i64, step: i64) -> i64 {
     if (step > 0 && start > end) || (step < 0 && start < end) {
         return 0;
     }
-    let span = (end - start) as i128;
-    let stride = step as i128;
-    (span / stride) as i64 + 1
+    let span = i128::from(end) - i128::from(start);
+    let count = span / i128::from(step) + 1;
+    i64::try_from(count).unwrap_or(i64::MAX)
 }
 
 /// `keys(x)` - the property names of a Node, Relationship, or Map, as a List

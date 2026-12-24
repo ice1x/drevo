@@ -231,7 +231,15 @@ fn preparing_a_transaction_needs_execute_admin_procedures() {
         e.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
     };
     let prepare_as = |user: &str| -> Option<Value> {
-        let mut session = Session::new_durable(Arc::new(NativeService::in_memory()))
+        // The graph knows the label `Order`, so WRITE alone may create one.
+        let service = NativeService::in_memory();
+        service
+            .execute(
+                &drevo::cypher::parser::parse("CREATE (:Order)").unwrap(),
+                Default::default(),
+            )
+            .unwrap();
+        let mut session = Session::new_durable(Arc::new(service))
             .with_security(Security::new(Arc::clone(&s.users)));
         session.handle(ClientMessage::Hello {
             extra: dict(vec![

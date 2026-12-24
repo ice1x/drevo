@@ -57,6 +57,9 @@ pub enum VectorIndexError {
     /// A lookup / drop named an index that does not exist.
     #[error("no vector index named `{0}`")]
     NotFound(String),
+    /// The change took effect but could not be saved to the schema file.
+    #[error(transparent)]
+    Save(#[from] crate::error::SchemaSaveError),
 }
 
 /// A registry of named vector indexes, keyed by `name`.

@@ -92,7 +92,7 @@ impl Tracker {
     async fn seeded() -> Self {
         let t = Self::new();
         for q in [
-            "CREATE (:Bug {title: 'crash on save', reporter: 'zoe'})",
+            "CREATE (:Bug {title: 'crash on save', reporter: 'zoe', status: 'open'})",
             "CREATE (:Bug {title: 'slow search', reporter: 'max'})",
             "CREATE ROLE triage AS COPY OF editor",
             "DENY CREATE ON GRAPH * NODES Secret TO triage",
@@ -131,6 +131,10 @@ async fn a_reader_cannot_write() {
 #[tokio::test]
 async fn an_editor_writes() {
     let t = Tracker::seeded().await;
+    // WRITE covers the names the database knows (new ones need NAME
+    // MANAGEMENT, see function_and_name_privilege_tests.rs).
+    t.ok("admin", "MATCH (b:Bug {title: 'slow search'}) SET b:Urgent")
+        .await;
     t.ok("ed", "CREATE (:Bug {title: 'new'})").await;
     t.ok(
         "ed",
@@ -160,6 +164,11 @@ async fn a_denied_write_fails_the_whole_statement() {
 #[tokio::test]
 async fn denied_properties_labels_and_deletes_are_refused() {
     let t = Tracker::seeded().await;
+    t.ok(
+        "admin",
+        "MATCH (b:Bug {title: 'slow search'}) SET b:Triaged",
+    )
+    .await;
     t.ok("tina", "MATCH (b:Bug) SET b.status = 'triaged'").await;
     t.forbidden("tina", "MATCH (b:Bug) SET b.reporter = 'someone else'")
         .await;
@@ -555,8 +564,15 @@ mod bolt {
             .create_user(NewUser::new("u", "long-password").change_required(false))
             .unwrap();
         users.grant_role(role, "u").unwrap();
-        let mut s = Session::new_durable(Arc::new(NativeService::in_memory()))
-            .with_security(Security::new(users));
+        // The graph knows the label `Bug`, so WRITE alone may create one.
+        let service = NativeService::in_memory();
+        service
+            .execute(
+                &drevo::cypher::parser::parse("CREATE (:Bug)").unwrap(),
+                Default::default(),
+            )
+            .unwrap();
+        let mut s = Session::new_durable(Arc::new(service)).with_security(Security::new(users));
         let replies = s.handle(ClientMessage::Hello {
             extra: dict([
                 ("scheme", Value::String("basic".into())),
@@ -673,6 +689,9 @@ async fn changing_sequences_needs_admin_procedures() {
             .await;
     }
     t.ok("admin", "CALL drevo.sequence.create('bug', {start: 1000})")
+        .await;
+    // `n` is a new property key, which ed may not bring in.
+    t.ok("admin", "MATCH (b:Bug {title: 'slow search'}) SET b.n = 0")
         .await;
     t.forbidden("ed", "CALL drevo.sequence.drop('bug')").await;
     // Drawing numbers and listing are not administration.

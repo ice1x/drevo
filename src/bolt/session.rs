@@ -2269,25 +2269,45 @@ fn structure_param_to_cypher(tag: u8, fields: Vec<Value>) -> Result<CypherValue,
             // Legacy 0x46 stores local wall-clock seconds (UTC = secs - offset);
             // 0x49 stores the UTC instant directly (offset is display-only).
             let utc = if tag == TAG_DATETIME_LEGACY {
-                secs - offset
+                secs.checked_sub(offset).ok_or_else(|| out_of_range(tag))?
             } else {
                 secs
             };
+            in_date_range(utc.div_euclid(86_400), tag)?;
             Ok(CypherValue::String(format_iso_datetime(utc, nanos, true)))
         }
         TAG_LOCAL_DATETIME => {
             let secs = struct_int(&fields, 0, tag)?;
             let nanos = struct_int(&fields, 1, tag)?;
+            in_date_range(secs.div_euclid(86_400), tag)?;
             Ok(CypherValue::String(format_iso_datetime(secs, nanos, false)))
         }
         TAG_DATE => {
-            let (y, m, d) = civil_from_days(struct_int(&fields, 0, tag)?);
+            let days = struct_int(&fields, 0, tag)?;
+            in_date_range(days, tag)?;
+            let (y, m, d) = civil_from_days(days);
             Ok(CypherValue::String(format!("{y:04}-{m:02}-{d:02}")))
         }
         _ => Err(format!(
             "PackStream Structure(0x{tag:02X}) is not a valid Cypher parameter"
         )),
     }
+}
+
+/// Days either side of 1970-01-01 a temporal parameter may name: about a
+/// billion years, Neo4j's range. Within it the calendar arithmetic of
+/// [`civil_from_days`] cannot overflow.
+const MAX_EPOCH_DAYS: i64 = 365_242_500_000;
+
+fn in_date_range(days: i64, tag: u8) -> Result<(), String> {
+    if days.unsigned_abs() > MAX_EPOCH_DAYS.unsigned_abs() {
+        return Err(out_of_range(tag));
+    }
+    Ok(())
+}
+
+fn out_of_range(tag: u8) -> String {
+    format!("PackStream Structure(0x{tag:02X}) is outside the supported date range")
 }
 
 fn struct_int(fields: &[Value], idx: usize, tag: u8) -> Result<i64, String> {
@@ -3234,6 +3254,25 @@ mod tests {
         assert!(
             session.native_tx.is_none(),
             "a rejected BEGIN must not leave a dangling transaction"
+        );
+    }
+
+    #[test]
+    fn temporal_parameters_outside_the_date_range_are_refused() {
+        let int = Value::Integer;
+        for (tag, fields) in [
+            (TAG_DATE, vec![int(i64::MAX)]),
+            (TAG_DATE, vec![int(i64::MIN)]),
+            (TAG_LOCAL_DATETIME, vec![int(i64::MAX), int(0)]),
+            (TAG_DATETIME_LEGACY, vec![int(i64::MIN), int(0), int(1)]),
+            (TAG_DATETIME_UTC, vec![int(i64::MAX), int(0), int(0)]),
+        ] {
+            let got = structure_param_to_cypher(tag, fields);
+            assert!(got.is_err(), "0x{tag:02X}: {got:?}");
+        }
+        assert_eq!(
+            structure_param_to_cypher(TAG_DATE, vec![int(20_000)]),
+            Ok(CypherValue::String("2024-10-04".into()))
         );
     }
 }

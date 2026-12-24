@@ -111,7 +111,9 @@ impl NativeReplica {
         if batch.lagged {
             // History we hadn't seen was trimmed - rebuild from the source's
             // current state instead of applying a gapped tail.
-            let ops = source.dump_wal();
+            // The whole source or an error: a replica rebuilt from part of
+            // it would report itself in sync while missing records.
+            let ops = source.try_dump_wal()?;
             let applied = ops.len();
             self.graph = NativeGraph::replay(ops);
             self.cursor = source.change_head();
@@ -156,7 +158,7 @@ impl NativeReplica {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn promote_durable(self, path: impl AsRef<std::path::Path>) -> Result<NativeGraph> {
         let primary = NativeGraph::open_durable(path)?;
-        primary.apply_wal_ops(&self.graph.dump_wal())?;
+        primary.apply_wal_ops(&self.graph.try_dump_wal()?)?;
         Ok(primary)
     }
 }

@@ -1047,9 +1047,27 @@ impl Inner {
 
     /// The state as a compact op log: every node then every edge as an
     /// `Upsert`, ascending id. Replaying it reproduces the graph, so it is the
-    /// snapshot form used by `dump_wal` and WAL compaction.
-    fn to_wal_ops(&self) -> Vec<WalOp> {
+    /// snapshot form `try_dump_wal` hands out.
+    ///
+    /// # Errors
+    ///
+    /// A record that cannot be read back from disk: a snapshot without it
+    /// would not reproduce the graph.
+    fn try_to_wal_ops(&self) -> Result<Vec<WalOp>> {
         let mut ops = Vec::with_capacity(self.nodes.len() + self.edges.len());
+        self.for_each_wal_op(|op| {
+            ops.push(op);
+            Ok(())
+        })?;
+        Ok(ops)
+    }
+
+    /// [`try_to_wal_ops`](Self::try_to_wal_ops) for the uses that can take
+    /// less than the whole graph: statistics, and a graph built in memory,
+    /// where every record is readable. Stops at an unreadable record.
+    fn to_wal_ops_lossy(&self) -> Vec<WalOp> {
+        let mut ops = Vec::with_capacity(self.nodes.len() + self.edges.len());
+        // An unreadable record ends the pass; what was read is kept.
         let _ = self.for_each_wal_op(|op| {
             ops.push(op);
             Ok(())
@@ -4668,8 +4686,22 @@ impl NativeGraph {
     /// fresh engine via [`replay`](Self::replay) reproduces the graph exactly,
     /// which is what lets a periodic snapshot compact/truncate the incremental
     /// WAL. Constraints are schema, not data, and are not part of the dump.
+    ///
+    /// On a graph whose records live on disk, a record that cannot be read
+    /// back ends the dump early, so the dump holds less than the graph; use
+    /// [`try_dump_wal`](Self::try_dump_wal), which reports that instead.
     pub fn dump_wal(&self) -> Vec<WalOp> {
-        read(&self.inner).to_wal_ops()
+        read(&self.inner).to_wal_ops_lossy()
+    }
+
+    /// [`dump_wal`](Self::dump_wal), or the error of a record that cannot be
+    /// read back, so a caller never takes part of the graph for all of it.
+    ///
+    /// # Errors
+    ///
+    /// A record that cannot be read back from disk.
+    pub fn try_dump_wal(&self) -> Result<Vec<WalOp>> {
+        read(&self.inner).try_to_wal_ops()
     }
 
     /// Apply a batch of committed [`WalOp`]s to this engine **verbatim** -
@@ -4711,7 +4743,7 @@ impl NativeGraph {
         // build themselves by tailing the feed (the secondary indexes, the
         // value cache) must see recovered data too, not only post-recovery
         // writes.
-        let seed = inner.to_wal_ops();
+        let seed = inner.to_wal_ops_lossy();
         NativeGraph {
             inner: RwLock::new(Arc::new(inner)),
             #[cfg(not(target_arch = "wasm32"))]
@@ -6025,7 +6057,7 @@ impl NativeGraph {
     #[must_use]
     pub fn wal_compacted_bytes(&self) -> u64 {
         let records: u64 = read(&self.inner)
-            .to_wal_ops()
+            .to_wal_ops_lossy()
             .iter()
             .map(|op| self.record_bytes(op))
             .sum();
@@ -6067,7 +6099,7 @@ impl NativeGraph {
         let mut node_bytes = 0u64;
         let mut edge_bytes = 0u64;
         let mut embedding_bytes = 0u64;
-        for op in inner.to_wal_ops() {
+        for op in inner.to_wal_ops_lossy() {
             let bytes = self.record_bytes(&op);
             match op {
                 WalOp::UpsertNode(_) => node_bytes += bytes,

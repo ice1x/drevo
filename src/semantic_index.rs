@@ -157,6 +157,9 @@ pub enum IndexError {
     /// A mode string other than `manual` / `auto`.
     #[error("unknown embedding mode `{0}` (expected `manual` or `auto`)")]
     BadMode(String),
+    /// The change took effect but could not be saved to the schema file.
+    #[error(transparent)]
+    Save(#[from] crate::error::SchemaSaveError),
 }
 
 /// A registry of semantic-index targets, keyed by `(label, embedding property)`.

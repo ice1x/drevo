@@ -214,7 +214,9 @@ mod grpc {
             .await
             .unwrap_err();
         assert_eq!(err.code(), Code::PermissionDenied);
-        users.grant_role("editor", "ann").unwrap();
+        // `Task` is a new label, so WRITE alone (editor) is not enough: a
+        // publisher also holds NAME MANAGEMENT.
+        users.grant_role("publisher", "ann").unwrap();
         rows(&mut c, "CREATE (:Task)", Some(&basic("ann", ANN_PW)))
             .await
             .unwrap();

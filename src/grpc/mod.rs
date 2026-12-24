@@ -171,7 +171,7 @@ impl pb::drevo_server::Drevo for DrevoGrpc {
         })
         .await
         .map_err(|e| Status::internal(format!("query task failed: {e}")))?
-        .map_err(exec_status)?;
+        .map_err(crate::rpc_status::exec_status)?;
         Ok(Response::new(tonic::codegen::tokio_stream::iter(
             stream_parts(result).into_iter().map(Ok).collect::<Vec<_>>(),
         )))
@@ -185,22 +185,6 @@ impl pb::drevo_server::Drevo for DrevoGrpc {
             ok: true,
             version: crate::VERSION.to_string(),
         }))
-    }
-}
-
-/// The gRPC status for a failed statement.
-fn exec_status(e: ExecError) -> Status {
-    match e {
-        ExecError::Storage(err @ crate::error::DrevoError::PreparedTransactionPending(_)) => {
-            Status::unavailable(err.to_string())
-        }
-        // An explicit transaction over its write limit (#751).
-        ExecError::Storage(err @ crate::error::DrevoError::TransactionTooLarge { .. }) => {
-            Status::resource_exhausted(err.to_string())
-        }
-        // A missing privilege (#636).
-        ExecError::Forbidden { message } => Status::permission_denied(message),
-        e => Status::invalid_argument(format!("Cypher execution error: {e}")),
     }
 }
 

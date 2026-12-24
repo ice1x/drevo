@@ -566,7 +566,7 @@ async fn search_fts(
 
 /// `GET /export/json` - the `drevo-json-v1` dump, same body as the KV route.
 async fn export_json(Db(db): Db) -> Result<Response, ApiError> {
-    let dump = db.service.export_json()?;
+    let dump = run_blocking(|| db.service.export_json())?;
     Ok((StatusCode::OK, [("content-type", "application/json")], dump).into_response())
 }
 
@@ -574,7 +574,7 @@ async fn export_json(Db(db): Db) -> Result<Response, ApiError> {
 /// node and relationship with its kind, title and small property values;
 /// large values are left out and named (see [`crate::overview`]).
 async fn export_overview(Db(db): Db) -> Result<Response, ApiError> {
-    let overview = db.service.export_overview()?;
+    let overview = run_blocking(|| db.service.export_overview())?;
     Ok((
         StatusCode::OK,
         [("content-type", "application/json")],
@@ -654,7 +654,7 @@ async fn drop_database(
     State(state): State<NativeApiState>,
     axum::extract::Path(name): axum::extract::Path<String>,
 ) -> Result<Json<DatabaseListResponse>, ApiError> {
-    state.registry.remove(&name)?;
+    run_blocking(|| state.registry.remove(&name))?;
     Ok(Json(database_list(&state.registry)))
 }
 
@@ -766,7 +766,7 @@ async fn facets(
         }
     };
 
-    let facets = db.service.facets(&kind, &property, k, &collapse)?;
+    let facets = run_blocking(|| db.service.facets(&kind, &property, k, &collapse))?;
     Ok(Json(FacetsResponse { facets }))
 }
 
@@ -792,7 +792,7 @@ async fn get_shortest_path(
     db.service.get_node(from)?;
     db.service.get_node(to)?;
 
-    let path = db.service.shortest_path(from, to)?;
+    let path = run_blocking(|| db.service.shortest_path(from, to))?;
     Ok(Json(ShortestPathResponse { path }))
 }
 
@@ -840,7 +840,7 @@ async fn get_node_neighbors(
     let depth = depth.unwrap_or(DEFAULT_NEIGHBORS_DEPTH);
     // Surface a missing node as 404 - `bfs` would otherwise return empty.
     db.service.get_node(id)?;
-    let nodes = db.service.bfs(id, depth, direction, kind.as_deref())?;
+    let nodes = run_blocking(|| db.service.bfs(id, depth, direction, kind.as_deref()))?;
     Ok(Json(NodeListResponse { nodes }))
 }
 
@@ -854,7 +854,7 @@ async fn get_node_subgraph(
 ) -> Result<Json<crate::model::SubGraph>, ApiError> {
     let axum::extract::Query(SubgraphQuery { depth }) = query?;
     let depth = depth.unwrap_or(DEFAULT_SUBGRAPH_DEPTH);
-    let sub = db.service.subgraph_filtered(id, depth, None)?;
+    let sub = run_blocking(|| db.service.subgraph_filtered(id, depth, None))?;
     Ok(Json(sub))
 }
 
@@ -866,7 +866,7 @@ async fn import_json(
     body: Result<Json<ImportJsonRequest>, JsonRejection>,
 ) -> Result<Json<crate::dump::ImportReport>, ApiError> {
     let Json(req) = body?;
-    Ok(Json(db.service.import_json(&req.dump)?))
+    Ok(Json(run_blocking(|| db.service.import_json(&req.dump))?))
 }
 
 /// Prometheus content type - must be exact; scrapers key off it.
@@ -994,7 +994,7 @@ async fn storage_bloat(Db(db): Db) -> Json<crate::report::BloatReport> {
 /// request selects to its current state and report reclaimed bytes (same [`CompactReport`](crate::report::CompactReport)
 /// contract as the KV router).
 async fn storage_shrink(Db(db): Db) -> Result<Json<crate::report::CompactReport>, ApiError> {
-    Ok(Json(db.service.compact()?))
+    Ok(Json(run_blocking(|| db.service.compact())?))
 }
 
 /// The body of `POST /admin/backup`.
@@ -1101,6 +1101,12 @@ async fn storage_keyspaces(Db(db): Db) -> Json<serde_json::Value> {
 async fn storage_benchmark(
     State(state): State<NativeApiState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    // A thousand writes and dozens of searches: off the async workers.
+    run_blocking(|| storage_benchmark_run(&state))
+}
+
+/// The work of [`storage_benchmark`].
+fn storage_benchmark_run(state: &NativeApiState) -> Result<Json<serde_json::Value>, ApiError> {
     use crate::model::{NewNode, Properties};
     use std::time::Instant;
 
@@ -1162,7 +1168,7 @@ async fn storage_benchmark(
 /// `GET /export/graphml` - the full graph as a GraphML 1.0 document, byte-
 /// compatible with the KV server's export (the backup path).
 async fn export_graphml(Db(db): Db) -> Result<Response, ApiError> {
-    let xml = db.service.export_graphml()?;
+    let xml = run_blocking(|| db.service.export_graphml())?;
     Ok((
         StatusCode::OK,
         [("content-type", "application/xml; charset=utf-8")],
@@ -1179,7 +1185,7 @@ async fn import_graphml(
     body: Result<Json<ImportGraphmlRequest>, JsonRejection>,
 ) -> Result<Json<crate::dump::ImportReport>, ApiError> {
     let Json(req) = body?;
-    let report = db.service.import_graphml(&req.graphml)?;
+    let report = run_blocking(|| db.service.import_graphml(&req.graphml))?;
     Ok(Json(report))
 }
 
@@ -1549,6 +1555,9 @@ fn run_cypher_on(
                     .record_forbidden(caller.origin, caller.user, &message, Some(query));
                 forbidden(message)
             }
+            // Any other storage failure is the server's (#1017): the same
+            // status the REST routes give it (500, 503, ...), not 400.
+            crate::cypher::executor::ExecError::Storage(err) => ApiError::Db(err),
             e => ApiError::BadRequest(format!("Cypher execution error: {e}")),
         }
     })?;
@@ -1625,10 +1634,7 @@ async fn rollback_prepared_http(
     State(state): State<NativeApiState>,
     axum::extract::Path(gid): axum::extract::Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    state
-        .service
-        .rollback_prepared(&gid)
-        .map_err(resolve_error)?;
+    run_blocking(|| state.service.rollback_prepared(&gid)).map_err(resolve_error)?;
     Ok(Json(serde_json::json!({ "gid": gid, "rolled_back": true })))
 }
 
@@ -1639,10 +1645,7 @@ async fn heuristic_rollback_prepared_http(
     State(state): State<NativeApiState>,
     axum::extract::Path(gid): axum::extract::Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    state
-        .service
-        .heuristic_rollback_prepared(&gid)
-        .map_err(resolve_error)?;
+    run_blocking(|| state.service.heuristic_rollback_prepared(&gid)).map_err(resolve_error)?;
     Ok(Json(
         serde_json::json!({ "gid": gid, "rolled_back": true, "heuristic": true }),
     ))
@@ -2052,10 +2055,14 @@ async fn require_login(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
     let cookie = session_cookie(req.headers());
-    let user = match state
-        .security
-        .login_http(&origin, authorization.as_deref(), cookie.as_deref())
-    {
+    // Argon2 for a Basic login, and possibly a fetch of the identity
+    // provider's keys for a bearer token: off the async workers, as
+    // `/auth/login` and gRPC do (#1018).
+    let user = match run_blocking(|| {
+        state
+            .security
+            .login_http(&origin, authorization.as_deref(), cookie.as_deref())
+    }) {
         Ok(user) => user,
         Err(e) => {
             let unauthenticated = e.kind == crate::security::SecurityErrorKind::Unauthenticated;
