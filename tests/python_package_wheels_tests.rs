@@ -714,3 +714,46 @@ fn cibuildwheel_workflow_does_not_publish_to_pypi() {
          release task"
     );
 }
+
+#[test]
+fn sdist_is_written_outside_the_tree_it_packages() {
+    let wf = read(
+        &repo_root()
+            .join(".github")
+            .join("workflows")
+            .join("python-wheels.yml"),
+    );
+    // `maturin sdist` packages every file of the crate at the repository
+    // root (drevo-py depends on it) that git does not ignore, untracked
+    // files too. maturin 1.17 writes the archive to a temporary file inside
+    // the `--out` directory, so with `--out wheelhouse` it packs that
+    // temporary file into the archive itself: the archive grows until the
+    // runner's disk is full. The output goes under `target/`, which
+    // `.gitignore` ignores.
+    let command = wf
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("maturin sdist"))
+        .expect("python-wheels.yml must build the sdist with `maturin sdist`");
+    let out = command
+        .split_whitespace()
+        .skip_while(|w| *w != "--out")
+        .nth(1)
+        .unwrap_or_else(|| panic!("`{command}` must name its output with --out"));
+    assert!(
+        out.starts_with("target/"),
+        "`{command}` must write under target/ (ignored by git), not `{out}`"
+    );
+    let gitignore = read(&repo_root().join(".gitignore"));
+    assert!(
+        gitignore.lines().any(|l| l.trim() == "/target"),
+        ".gitignore must ignore /target, where the sdist is written"
+    );
+    for step in ["twine check", "path:"] {
+        assert!(
+            wf.lines()
+                .any(|l| l.contains(step) && l.contains(&format!("{out}/*.tar.gz"))),
+            "the `{step}` step must read the sdist from `{out}/*.tar.gz`"
+        );
+    }
+}

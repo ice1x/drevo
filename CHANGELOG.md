@@ -728,6 +728,13 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Fixed
 
+- **The Python sdist builds again** (issue #1022). maturin 1.17 writes the
+  archive to a temporary file inside its output directory and packs every
+  file of the root crate that git does not ignore. With the output in
+  `wheelhouse/` it packed its own temporary file until the CI runner's disk
+  was full. The `Build sdist` job of `python-wheels.yml` now writes to
+  `target/sdist`, which git ignores.
+
 - **No input takes the server down** (issues #1011-#1016, #1019, #1020; found in
   an audit for the defects AI-written code tends to leave). Each of these used to
   abort the process or panic; now each returns a result or an error:
