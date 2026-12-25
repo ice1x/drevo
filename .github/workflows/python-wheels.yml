@@ -205,10 +205,11 @@ jobs:
 
   build_sdist:
     name: Build sdist
-    # Self-hosted runner - sdist is a pure-Python tarball that does
-    # not need a Linux-specific environment. Was previously
-    # `ubuntu-latest`; corrected 2026-05-27 in the same change that
-    # moved `build_wheels` to self-hosted.
+    # The sdist is written under `target/`, which git ignores. maturin
+    # packages every file of the root crate that git does not ignore, and
+    # maturin 1.17 writes the archive to a temporary file inside `--out`:
+    # with `--out wheelhouse` it packed that file into itself until the
+    # runner's disk was full.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -229,14 +230,14 @@ jobs:
       - name: Build sdist with maturin
         run: |
           python -m pip install --upgrade pip 'maturin>=1.7,<2.0' twine
-          maturin sdist --manifest-path drevo-py/Cargo.toml --out wheelhouse
+          maturin sdist --manifest-path drevo-py/Cargo.toml --out target/sdist
 
       - name: Validate sdist metadata
-        run: python -m twine check wheelhouse/*.tar.gz
+        run: python -m twine check target/sdist/*.tar.gz
 
       - name: Upload sdist artifact
         uses: actions/upload-artifact@v4
         with:
           name: drevo-py-sdist
-          path: wheelhouse/*.tar.gz
+          path: target/sdist/*.tar.gz
           retention-days: 14
