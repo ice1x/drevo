@@ -763,6 +763,10 @@ history and the in-repo issue tracker; format loosely follows
   waited for itself and every later one waited for it, while `/ready` stayed
   green. Now both wait for the end of the statement.
 
+- **CI checks out the repository again.** Its git history uses SHA-256
+  object ids now, which `actions/checkout@v4` cannot fetch: every job ended
+  at its first step. All workflows use `actions/checkout@v7`.
+
 - **The Python sdist builds again** (issue #1022). maturin 1.17 writes the
   archive to a temporary file inside its output directory and packs every
   file of the root crate that git does not ignore. With the output in

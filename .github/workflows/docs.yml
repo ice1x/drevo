@@ -30,7 +30,7 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Pinned release tarball: fast (~seconds) and reproducible, vs a
       # multi-minute `cargo install mdbook` toolchain build.
       - name: Install mdBook

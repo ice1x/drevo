@@ -84,7 +84,7 @@ jobs:
         # on ephemeral GitHub-hosted runners we use a normal venv + let cargo
         # write ./target so Swatinem/rust-cache below can cache it.)
         run: echo "DREVO_PY_VENV=$GITHUB_WORKSPACE/.venv" >> "$GITHUB_ENV"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Python 3.13
         # actions/setup-python installs a clean CPython 3.13 on the
