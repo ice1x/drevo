@@ -85,7 +85,7 @@ jobs:
         # inside a `run:` (which IS step-level) is the working pattern.
         # Locked by ci_self_hosted_runner_tests.rs.
         run: echo "CARGO_TARGET_DIR=$RUNNER_TOOL_CACHE/drevo-cargo-target" >> "$GITHUB_ENV"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       # No Swatinem - job-level `CARGO_TARGET_DIR` above persists
       # target/ on local disk; the GHA-cache restore would replace
