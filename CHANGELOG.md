@@ -728,6 +728,21 @@ history and the in-repo issue tracker; format loosely follows
 
 ### Fixed
 
+- **Writes made directly on the engine from several threads keep their
+  order** (issue #1). `NativeGraph::update_node` and the other direct writes,
+  which `NativeService`, the Python, C and WebAssembly APIs use too, changed
+  the graph under its lock and took their place in the log after releasing
+  it, so two threads could swap there: the store reopened later had the older
+  value. The change feed, the sync stamps and the tombstone file had the same
+  gap; a delete racing with an update could be forgotten and never reach the
+  peers. All of them now follow the order in the graph, and concurrent writes
+  still share one fsync. Merging a peer's changes with `apply_delta` compares
+  stamps under the lock too, so an older change no longer replaces a local
+  write made meanwhile, a relationship is not attached to a node deleted
+  meanwhile, and one change merged by two threads makes one record. A backup
+  waits for the writes already queued. Writes made in Cypher were not
+  affected.
+
 - **What is written in Cypher reaches sync peers** (issue #1025).
   `delta_since` sends the writes that carry a causal stamp, and a commit of
   a transaction gave none, so nothing created, changed or deleted by a
