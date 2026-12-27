@@ -1,0 +1,128 @@
+# Nightly benchmark workflow - scheduled or run by hand, NEVER triggered
+# by a PR or a push.
+#
+# What it runs
+# ------------
+# `cargo bench --all-features` builds and runs every bench in `benches/`
+# (one `[[bench]]` entry each in Cargo.toml, all `harness = false`). The
+# benches on real data (`memory_footprint_bench`, `sofia_routing_bench`,
+# `timetable_bench`, `real_data_baseline_bench`, `rag_retrieve_bench`, ...)
+# read their input from an environment variable; this workflow sets none,
+# so they print how to get the data and exit. The others build their
+# graph themselves and print their numbers into the job log.
+# `docs/benchmarks.md` describes each bench and holds its reference run.
+#
+# Benches stay out of the PR critical path: a full bench run once made a
+# PR's CI take four hours (PR #76). `--sample-size 20` and the job's
+# `timeout-minutes` bound the run.
+#
+# Triggers
+# --------
+#   * `schedule: cron '0 4 * * *'` - every day at 04:00 UTC (GitHub
+#     Actions cron is always UTC).
+#   * `workflow_dispatch:` - run on demand from the Actions UI, for
+#     example before and after a change to performance-sensitive code.
+#
+# Notably absent: `push:` and `pull_request:`. Locked by
+# `tests/ci_self_hosted_runner_tests.rs`.
+#
+# Runner
+# ------
+# `ubuntu-24.04`, GitHub-hosted and ephemeral: every run starts from a
+# fresh VM with neighbours of varying load, so timings from it are a
+# coarse signal. Numbers worth quoting come from a run on one known
+# machine, as `docs/benchmarks.md` asks.
+#
+# Output
+# ------
+# Criterion-based benches write HTML reports and raw timings under
+# `target/criterion/`; the workflow uploads that tree as an artifact
+# named `criterion-<run_id>`, kept 90 days. The other benches print
+# their tables into the job log.
+
+name: Bench
+
+on:
+  schedule:
+    # 04:00 UTC daily. GitHub schedules can be late by 15-30 min
+    # under load - that's acceptable; we're not racing anyone.
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+
+# A second run started while the previous one is still going cancels
+# the older one, so the latest scheduled (or manually dispatched) run
+# wins. The group is workflow-specific and does not collide with the
+# groups of the other workflows.
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  bench:
+    name: Criterion benchmarks
+    runs-on: ubuntu-24.04
+    # Hard cap so a pathological hang cannot run to GitHub's 360-min
+    # default kill: a full run at criterion's default sample size once
+    # took 150-175 min (one run hit 359 min). With `--sample-size 20`
+    # below a normal run fits well inside 90 min.
+    timeout-minutes: 90
+    # Do NOT block the workflow on a single regressed bench - let
+    # all four bench crates run, surface failures as annotations,
+    # and capture the criterion HTML so a human can triage.
+    continue-on-error: true
+    steps:
+      - name: Set CARGO_TARGET_DIR
+        # `runner.tool_cache` expression is ONLY available at step level -
+        # putting it at workflow or job-level `env:` makes GHA reject the
+        # YAML with a generic "workflow file issue" error (no jobs run,
+        # no logs). The earlier fix-attempt in commit 0872954 moved this
+        # from workflow-level env to job-level env, but GHA's context
+        # availability rules forbid `runner.*` in *either* - only steps
+        # can resolve it. Reading the shell env var $RUNNER_TOOL_CACHE
+        # inside a `run:` (which IS step-level) is the working pattern.
+        # Locked by ci_self_hosted_runner_tests.rs.
+        run: echo "CARGO_TARGET_DIR=$RUNNER_TOOL_CACHE/drevo-cargo-target" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # No Swatinem - job-level `CARGO_TARGET_DIR` above persists
+      # target/ on local disk; the GHA-cache restore would replace
+      # fresher local state with an older snapshot.
+
+      - name: Run all criterion benches
+        # `--all-features` so the bench crates compile against the
+        # same feature surface the test suite uses. `--no-fail-fast`
+        # so one failing bench doesn't prevent the rest from
+        # producing data.
+        #
+        # `-- --sample-size 20` (criterion default is 100): this is a
+        # nightly regression TRIPWIRE, not publication-grade measurement,
+        # so 20 samples is plenty to catch a meaningful regression while
+        # cutting wall-clock ~4-5x. Full-config runs took ~150-175 min and
+        # hogged the single runner for hours; 20 samples brings that well
+        # under the 90-min `timeout-minutes` cap above. Bump it (or run
+        # `workflow_dispatch` with the default) when a run needs tighter
+        # confidence intervals.
+        run: cargo bench --all-features --no-fail-fast -- --sample-size 20
+
+      - name: Upload criterion reports
+        # Always upload - even on partial failure we want the
+        # criterion HTML for the benches that did complete.
+        #
+        # The path MUST track `CARGO_TARGET_DIR` (set above to
+        # `$RUNNER_TOOL_CACHE/drevo-cargo-target`), NOT the hard-coded
+        # `target/`. criterion writes its reports to
+        # `$CARGO_TARGET_DIR/criterion/`; the old `path: target/criterion/`
+        # pointed at a directory that never exists under the redirected
+        # target dir, so every run logged "No files were found … target/
+        # criterion/" and uploaded an EMPTY artifact - the benchmark data
+        # was generated but never published.
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: criterion-${{ github.run_id }}
+          path: ${{ env.CARGO_TARGET_DIR }}/criterion/
+          retention-days: 90
+          if-no-files-found: warn

@@ -1,0 +1,99 @@
+# --- drevo-core --------------------------------------------------------------
+#
+# The storage-agnostic core of drevo: the domain model, the native in-memory
+# graph engine, and its label / property / FTS / value-cache indexes, which the
+# main `drevo` crate inherits and re-exports. Extracted so the engine can be
+# depended on directly by other projects ("древо просто унаследует") without
+# pulling in the KV store, HTTP, Bolt, or Python bindings. Published to
+# crates.io on its own cadence (see the `[package]` metadata below).
+#
+# Kept deliberately dependency-light. The only external crates here are the ones
+# the model itself needs: serde/serde_json/bincode for (de)serialization and
+# uuid for node/edge identifiers. The wasm clock/RNG plumbing mirrors the main
+# crate exactly (see the `wasm` feature and the wasm32 target block) so a
+# `wasm32-unknown-unknown` build of the model keeps working.
+[package]
+name = "drevo-core"
+# First published version. This crate carries a real semver (unlike the main
+# `drevo` crate, whose 0.0.0 is a build-arg seed) because it is published to
+# crates.io on its own cadence. The main crate consumes it by path with no
+# version pin, so bumping this does not touch the workspace build.
+version = "0.3.6"
+edition = "2021"
+# Match the workspace MSRV (locked by the `msrv` CI job).
+rust-version = "1.85"
+description = "Embeddable property-graph engine: in-memory graph with WAL durability, ACID transactions, BM25 full-text and property indexes"
+license = "Apache-2.0"
+repository = "https://github.com/ice1x/drevo"
+homepage = "https://github.com/ice1x/drevo"
+documentation = "https://docs.rs/drevo-core"
+readme = "README.md"
+keywords = ["graph", "graph-database", "knowledge-graph", "cypher", "engine"]
+categories = ["database", "data-structures"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+bincode = { version = "2", features = ["serde"] }
+# The storage-agnostic error type (`error::CoreError`) is a `thiserror` enum,
+# matching the main crate's `DrevoError` so the two convert structurally.
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "v7", "rng-getrandom"] }
+# No direct `use getrandom` - it is pulled in only to enable the wasm backend
+# (via the `wasm` feature) for uuid's getrandom-backed RNG on wasm32, exactly as
+# the main crate does. Listed in the cargo-machete ignore set below.
+getrandom = { version = "0.4", optional = true }
+# Optional binary WAL encodings (issue #582), behind `wal-cbor` / `wal-msgpack`.
+ciborium = { version = "0.2", optional = true }
+rmp-serde = { version = "1.3", optional = true }
+# zstd-compressed CBOR records (`cbor-zstd`), behind `wal-zstd`.
+zstd = { version = "0.13", default-features = false, optional = true }
+# Encryption at rest: XChaCha20-Poly1305 for WAL records and sidecars,
+# pure Rust; nonces from `getrandom`.
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"], optional = true }
+zeroize = { version = "1", default-features = false, optional = true }
+
+# `js-sys` is the clock source for `now_ms` / `new_uuid_v7` on wasm32, where
+# `std::time::SystemTime::now()` aborts - mirrors the main crate's model path.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+
+# Checksums in physical backup manifests (`backup`), on the targets with a
+# filesystem; the wasm build has no backups.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+sha2 = "0.10"
+
+# Advisory file locking for the durable engine's exclusive-open guard (#455):
+# `flock(LOCK_EX|LOCK_NB)` on unix, `LockFileEx` on Windows. Scoped to the
+# concrete OS targets so the dependency-light wasm build (which has no
+# filesystem to lock, and never calls `open_durable`) pulls in neither. `libc`
+# is already in the workspace lock, so unix adds no new dependency.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+] }
+
+[features]
+# Enables the wasm getrandom backend so uuid v7's random bits resolve on
+# `wasm32-unknown-unknown`. Forwarded from the main crate's `wasm` feature.
+wasm = ["getrandom/wasm_js"]
+# Binary write-ahead-log encodings (issue #582), next to the default JSON
+# Lines. Chosen per store with `NativeGraph::open_durable_with`.
+wal-cbor = ["dep:ciborium"]
+wal-msgpack = ["dep:rmp-serde"]
+# CBOR records compressed one by one with zstd (`cbor-zstd`).
+wal-zstd = ["wal-cbor", "dep:zstd"]
+# Authenticated encryption of the WAL and sidecars with a caller-supplied
+# key (`encryption` module).
+encryption = ["dep:chacha20poly1305", "dep:zeroize", "dep:getrandom"]
+
+# `getrandom` has no direct use site here (see the dependency comment); it is
+# only present to flip on the `wasm_js` backend. Ignore it in cargo-machete so
+# the unused-dependency audit stays green, mirroring the main crate.
+[package.metadata.cargo-machete]
+ignored = ["getrandom"]

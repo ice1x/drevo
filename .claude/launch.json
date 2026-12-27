@@ -1,0 +1,13 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "drevo-ui-858",
+      "runtimeExecutable": "/bin/sh",
+      "runtimeArgs": [
+        "/Users/cold00n/repo/drevo/target/tmp/ui-858/run.sh"
+      ],
+      "port": 18858
+    }
+  ]
+}

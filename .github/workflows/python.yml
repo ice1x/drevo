@@ -1,0 +1,205 @@
+# Phase 16 task `00122` - Python CI matrix, cibuildwheel-driven.
+#
+# This workflow is the **definition-of-done gate** for Phase 16
+# (drevo-py Python Graph-RAG SDK). It runs the three test layers
+# landed by 00118 (unit ~180+), 00119 (integration ~52), and 00120
+# (e2e ~40) inside cibuildwheel's per-platform sandbox.
+#
+# ## Why cibuildwheel and not GHA `container:`?
+#
+# An earlier iteration tried to route the ubuntu cell to the
+# self-hosted macOS runner via the GHA `container:` directive
+# (`container: python:3.13-bookworm`). The runner-agent rejected it
+# with:
+#
+#     ##[error]Container operations are only supported on Linux runners
+#
+# GHA's `container:` is implemented only in the Linux runner-agent;
+# Docker availability on the macOS host doesn't help. cibuildwheel
+# sidesteps that by managing `docker run` itself (it's a regular
+# subprocess, not a GHA mechanism). The same trick `python-wheels.yml`
+# has used since the 2026-05-27 self-hosted revert.
+#
+# ## Matrix shape
+#
+#   {platform: [macos, linux]} = 2 cells.
+#
+#   * macos - cibuildwheel builds natively on the self-hosted macOS
+#     runner (no container).
+#   * linux - cibuildwheel pulls the manylinux container image and
+#     runs the entire build + test inside it ON the self-hosted
+#     macOS host. Apple Virtualization Framework makes the Linux
+#     container native on Apple Silicon (`linux/arm64`).
+#
+# Windows is intentionally NOT in the matrix: cibuildwheel cannot
+# cross-build Windows wheels on a macOS host (no Win32 runtime
+# available there). When a self-hosted Windows runner exists, a
+# third matrix cell can be added; until then, windows coverage
+# lives in `python-wheels.yml` workflow_dispatch runs only.
+#
+# ## CIBW_BUILD pin
+#
+# `cp313-*` only. drevo-py wheels are built with `abi3-py310`: a
+# single binary that runs on every CPython 3.10+ interpreter
+# without a recompile. Multi-minor testing would produce identical
+# wheels and run identical tests - see KG decision
+# `decision_python_ci_matrix_pin_to_latest_only`.
+#
+# ## CIBW_TEST_COMMAND
+#
+# Runs against the just-installed wheel in cibuildwheel's isolated
+# venv. Five gates, chained with `&&`:
+#
+#   pytest tests/unit/      (00118)
+#   pytest tests/integration/ (00119)
+#   pytest tests/e2e/       (00120)
+#   mypy --strict python/drevo/
+#   ruff check python/ tests/
+#   black --check python/ tests/
+#
+# `{package}` resolves to `drevo-py/` (the dir passed to
+# cibuildwheel on the command line).
+#
+# ## Cost
+#
+# Both cells run on `[self-hosted, macOS]`. Zero GitHub-hosted
+# billable minutes. Cold path: ~5-10 min cibuildwheel + manylinux
+# pull + cargo compile + test run. Warm path benefits from
+# self-hosted's persistent Docker layer cache + cargo registry
+# cache.
+#
+# Locked from text by `tests/python_ci_matrix_tests.rs`.
+
+name: Python CI matrix
+
+# PR-trigger removed 2026-06-10 (CI runner-contention fix): this
+# cibuildwheel matrix is the intrinsically heaviest Python gate (it
+# builds + tests a wheel per platform, pulling the manylinux container
+# for the Linux cell). On the single self-hosted runner it serialised
+# behind every other PR job, and it duplicates the lint/test gate that
+# the lighter `python-ci.yml` already runs on every PR (same
+# pytest/mypy/ruff/black steps via `maturin develop`). So the matrix
+# now runs only on `push:main` + `workflow_dispatch`, exactly like the
+# already-de-PR-triggered `python-wheels.yml` / `docker-publish.yml` /
+# `cross-compile.yml` - the established pattern in the "Active CI
+# operations note" of README.md. PR Python coverage is unchanged
+# (python-ci.yml still gates every PR); what a PR loses is the
+# pre-merge *Linux-wheel-build* check, which is recovered on `push:main`
+# and on the nightly `python-wheels.yml`. Locked by
+# `tests/python_ci_matrix_tests.rs::python_ci_matrix_does_not_run_on_pull_request`.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'drevo-py/**'
+      - '.github/workflows/python.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'src/**'
+  workflow_dispatch:
+
+# Distinct concurrency group from `python-ci.yml`
+# (`python-ci-${{ github.ref }}`) and `python-wheels.yml`
+# (`python-wheels-${{ github.ref }}`).
+concurrency:
+  group: python-matrix-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test_matrix:
+    name: cibuildwheel ${{ matrix.platform }} / cp313
+    # Each platform cell runs on its native GitHub-hosted runner (free +
+    # unlimited on a public repo) - macOS wheels on macos-latest, Linux wheels
+    # on ubuntu-24.04. Previously both cells ran on one `[self-hosted, macOS]`
+    # Mac to avoid billed minutes; that reason is gone with the public-repo move.
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      # Don't cancel the other cell when one fails - keeps the
+      # platform-divergence signal intact.
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos
+            os: macos-latest
+          - platform: linux
+            os: ubuntu-24.04
+    env:
+      # cibuildwheel-controlled. Same envs as python-wheels.yml so
+      # the two workflows stay aligned.
+      CIBW_BUILD: "cp313-*"
+      CIBW_SKIP: "pp* *-win32 *-manylinux_i686 *-musllinux_i686 cp*-musllinux_*"
+      CIBW_BUILD_FRONTEND: "build"
+      CIBW_BEFORE_ALL_LINUX: >-
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
+        sh -s -- -y --profile minimal --default-toolchain stable
+      CIBW_ENVIRONMENT_LINUX: 'PATH="$HOME/.cargo/bin:$PATH" CARGO_NET_RETRY=10 CARGO_HTTP_TIMEOUT=120'
+      CIBW_BEFORE_BUILD_MACOS: "rustup show"
+      # Test dependencies installed in the wheel's isolated test
+      # env (not in the wheel itself). pytest + the four gates.
+      #
+      # `ruff` and `black` are PINNED. They were previously unpinned, so
+      # cibuildwheel resolved whatever was latest at run time. ruff 0.16.0
+      # tightened its import-sort / lint defaults and started reporting 144
+      # errors against unchanged drevo-py sources - turning `main` red on
+      # every push from #200 onward with no code change. Pinning to the
+      # versions the project actually lints against (verified green on
+      # Python 3.13: `ruff==0.15.1` clean, `black==24.10.0` "49 files left
+      # unchanged") freezes that behavior. NB: an `[tool.ruff.lint.isort]
+      # known-first-party` config does NOT fix ruff 0.16.0 (still 123
+      # errors) - the pin is the fix. Bump deliberately + re-verify locally.
+      CIBW_TEST_REQUIRES: "pytest>=7 mypy ruff==0.15.1 black==24.10.0 faker hypothesis"
+      # Run the full test suite against the just-built wheel.
+      # `{package}` expands to `drevo-py/` (the dir cibuildwheel is
+      # pointed at below). Each gate gets its own command so a
+      # failure surfaces as a discrete step in the cibuildwheel log.
+      CIBW_TEST_COMMAND: >-
+        pytest -q {package}/tests/unit/ &&
+        pytest -q {package}/tests/integration/ &&
+        pytest -q {package}/tests/e2e/ &&
+        mypy --strict {package}/python/drevo/ &&
+        ruff check {package}/python/ {package}/tests/ &&
+        black --check {package}/python/ {package}/tests/
+      # Per-cell platform override - selects native macOS or
+      # Linux-in-container.
+      CIBW_PLATFORM: ${{ matrix.platform }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # cibuildwheel can pick up a dirty-tree indicator from
+          # shallow clones in some maturin paths; full history is
+          # cheap on this repo.
+          fetch-depth: 0
+
+      - name: Set up Python 3.13
+        # GitHub-hosted runners: actions/setup-python provides a clean Python
+        # 3.13 on PATH for cibuildwheel's host orchestration. (The old step
+        # located the python.org-pkg binary on the self-hosted macOS host, which
+        # fails on GitHub-hosted; cibuildwheel manages the per-wheel/container
+        # Python itself.)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Set up Rust toolchain (macOS native build)
+        # Only needed for the macOS cibuildwheel cell - the Linux
+        # cell installs Rust INSIDE the manylinux container via
+        # CIBW_BEFORE_ALL_LINUX above. Running dtolnay's action on
+        # the macOS cell ensures `rustup show` (CIBW_BEFORE_BUILD_MACOS)
+        # finds a toolchain.
+        if: matrix.platform == 'macos'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cibuildwheel
+        shell: bash
+        run: python -m pip install --upgrade pip "cibuildwheel==2.21.3"
+
+      - name: Run cibuildwheel (build + test wheel)
+        # `drevo-py` is the package dir cibuildwheel points at -
+        # contains `pyproject.toml` declaring maturin as the build
+        # backend. The output dir holds the produced wheels; we
+        # don't upload them (this is a test workflow, not a release
+        # one), but cibuildwheel needs the path.
+        shell: bash
+        run: python -m cibuildwheel --output-dir wheelhouse drevo-py

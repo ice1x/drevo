@@ -1,0 +1,52 @@
+# drevo - Docker Compose deployment
+#
+# Task 00047 / 00163: single-service compose file for local development and
+# small single-host deployments. Builds the image from the local Dockerfile,
+# publishes the HTTP API + embedded Web UI on 8080, and BIND-MOUNTS a host
+# folder to /data so the redb database file lives on the host (inspectable,
+# survives `docker compose down`). Host path = ${DREVO_DATA_DIR:-./data}; the
+# container runs as the host user so it can take redb's write lock on it.
+#
+# Usage:
+#   mkdir -p ./data                              # or point DREVO_DATA_DIR elsewhere
+#   DREVO_UID=$(id -u) DREVO_GID=$(id -g) \
+#     DREVO_DATA_DIR=~/drevo_data docker compose up -d
+#   curl localhost:8080/health ; open http://localhost:8080/ui
+#   docker compose down          # stop; the host data folder is left untouched
+#
+# Note: the top-level `version:` key is intentionally omitted - modern
+# Compose Spec (docker-compose v2+) treats it as obsolete.
+
+services:
+  drevo:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: drevo:latest
+    container_name: drevo
+    restart: unless-stopped
+    ports:
+      - "8080:8080" # HTTP API + Web UI
+      - "7687:7687" # Bolt (Neo4j-compatible; DREVO_BOLT_PORT set in the image)
+    # Run as the host user so the non-root image user can read/write the
+    # bind-mounted redb file (redb takes a write lock even for read traffic).
+    user: "${DREVO_UID:-1000}:${DREVO_GID:-1000}"
+    environment:
+      DREVO_HOST: "0.0.0.0"
+      DREVO_PORT: "8080"
+      DREVO_DATA_DIR: "/data"
+    volumes:
+      # Bind-mount a host folder (not a named volume): the redb file lives on
+      # the host at ${DREVO_DATA_DIR:-./data}/drevo.redb.
+      - ${DREVO_DATA_DIR:-./data}:/data
+    healthcheck:
+      # GET /ready answers 503 with the startup step until the store is open
+      # and Bolt accepts connections, then 200, so a service with
+      # `depends_on: {drevo: {condition: service_healthy}}` starts once drevo
+      # can serve it. A large store can take minutes to open; failed probes
+      # in the start period do not count.
+      test: ["CMD-SHELL", "wget -qO /dev/null http://127.0.0.1:8080/ready || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10m

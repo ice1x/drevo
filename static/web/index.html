@@ -1,0 +1,515 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>drevo browser</title>
+  <!--
+    Favicon: the Christmas-tree emoji as an inline SVG *text* glyph. We ship the
+    Unicode code point (U+1F384), not any vendor's emoji artwork - the browser
+    renders it with the viewer's own system emoji font - so there is no
+    third-party image license to honour. No file, no route, no network.
+  -->
+  <link
+    rel="icon"
+    href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>%F0%9F%8E%84</text></svg>"
+  />
+  <link rel="stylesheet" href="/ui/styles.css" />
+  <!--
+    Cytoscape.js (v3.30.2) is VENDORED same-origin under /ui/vendor/ and
+    baked into the drevo-server binary - it is NOT loaded from a public
+    CDN. A CDN load (the old unpkg.com setup) silently breaks the WebUI
+    wherever the CDN is unreachable: offline boxes, locked-down networks,
+    and privacy browsers (Brave Shields blocks unpkg by default), leaving
+    the graph canvas stuck on "connecting…". Same-origin assets make the
+    container self-contained. No build step, no bundler, no npm tree.
+    The bundles live in static/web/vendor/ and are wired in src/web_ui.rs.
+  -->
+  <script src="/ui/vendor/cytoscape.min.js"></script>
+  <!--
+    Phase 15 task 00093 - kinetics. The fcose ("fast Compound Spring
+    Embedder") physics layout is a Cytoscape extension. Its UMD bundle
+    auto-registers against the global `cytoscape` as long as it loads
+    after the core, and it pulls in `cose-base` → `layout-base`, so the
+    three must load in dependency order: layout-base, cose-base, fcose.
+    All vendored locally (v2.0.1 / v2.2.0 / v2.2.0).
+  -->
+  <script src="/ui/vendor/layout-base.js"></script>
+  <script src="/ui/vendor/cose-base.js"></script>
+  <script src="/ui/vendor/cytoscape-fcose.js"></script>
+  <!--
+    Live force layout for Neo4j-Browser-style drag: WebCola (the constraint
+    solver, sets the global `cola`) + cytoscape-cola (registers the `cola`
+    layout). fcose lays the graph out statically; while you DRAG a node we
+    run cola as a live simulation so its connected neighbours tug along, then
+    stop it on release. Load order: core (above) → cola → cytoscape-cola.
+  -->
+  <script src="/ui/vendor/cola.min.js"></script>
+  <script src="/ui/vendor/cytoscape-cola.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">drevo browser</div>
+    <!-- Query editor: Cypher or full-text search terms. Enter runs a one-line
+         query, Shift+Enter adds a line, Ctrl/Cmd+Enter runs any query, and
+         Alt+↑ / Alt+↓ step through the history (also listed under ▾). Ask
+         turns a plain-language question into Cypher (drevo.cypher.fromText)
+         and puts it in the editor without running it. -->
+    <form id="search-form" class="search">
+      <textarea id="search-input" name="query" rows="1" spellcheck="false"
+                placeholder="Cypher query or search terms…"
+                title="Enter runs a one-line query · Shift+Enter adds a line · Ctrl/Cmd+Enter runs · Alt+↑/↓ history"
+                autocomplete="off"></textarea>
+      <button type="button" id="history-toggle" class="history-toggle"
+              title="Query history" aria-label="Query history"
+              aria-haspopup="listbox" aria-expanded="false" aria-controls="history-menu">▾</button>
+      <button type="button" id="ask-button" class="ask-button" aria-disabled="true"
+              title="Ask in plain language: the server turns the text into Cypher for you to review">Ask</button>
+      <button type="submit">Search</button>
+      <ul id="history-menu" class="history-menu" role="listbox"
+          aria-label="Query history" hidden></ul>
+    </form>
+    <div class="db-picker" title="Active database">
+      <label for="db-select" class="db-label">db</label>
+      <select id="db-select" class="db-select" aria-label="Active database"></select>
+      <span id="db-access" class="db-access" hidden
+            title="Writes and schema changes are refused">read-only</span>
+      <button type="button" id="db-new" class="db-new"
+              title="Create a new database" aria-label="New database">+</button>
+    </div>
+    <div class="server-info" id="server-info">connecting…</div>
+    <button type="button" id="storage-toggle" class="storage-toggle"
+            title="Storage &amp; maintenance" aria-label="Open storage panel">⛁</button>
+    <button type="button" id="settings-toggle" class="settings-toggle"
+            title="Settings (embeddings, text-to-Cypher)" aria-label="Open settings panel">⚙</button>
+    <button type="button" id="report-toggle" class="report-toggle"
+            title="Report a problem (opens a prefilled GitHub issue)"
+            aria-label="Report a problem">⚑</button>
+    <!-- The signed-in user (#634); hidden when the server needs no login. -->
+    <span id="user-menu" class="user-menu" hidden>
+      <span id="user-name" class="user-name"></span>
+      <button type="button" id="change-password" class="user-action"
+              title="Change your password">Change password</button>
+      <button type="button" id="sign-out" class="user-action" title="Sign out">Sign out</button>
+    </span>
+    <button type="button" id="theme-toggle" class="theme-toggle"
+            title="Toggle light / dark theme" aria-label="Toggle theme">◐</button>
+  </header>
+
+  <!-- Sign-in (#634): shown when the server requires a login and this browser
+       has no session, and to change a password that must be changed. Signing
+       in sets an HttpOnly session cookie; nothing is kept in page storage. -->
+  <div id="sign-in-modal" class="storage-modal sign-in-modal" hidden aria-hidden="true"
+       role="dialog" aria-modal="true" aria-labelledby="sign-in-title">
+    <div class="storage-dialog sign-in-dialog" role="document">
+      <header class="storage-head">
+        <h2 id="sign-in-title">Sign in to drevo</h2>
+      </header>
+      <form id="sign-in-form" class="storage-body settings-form">
+        <label class="settings-field">
+          <span>User</span>
+          <input type="text" id="sign-in-user" name="username" autocomplete="username"
+                 spellcheck="false" required />
+        </label>
+        <label class="settings-field">
+          <span>Password</span>
+          <input type="password" id="sign-in-password" name="password"
+                 autocomplete="current-password" required />
+        </label>
+        <button type="submit" class="storage-shrink">Sign in</button>
+      </form>
+      <form id="change-password-form" class="storage-body settings-form" hidden>
+        <p id="change-password-intro" class="settings-status"></p>
+        <label class="settings-field">
+          <span>Current password</span>
+          <input type="password" id="change-current" autocomplete="current-password" required />
+        </label>
+        <label class="settings-field">
+          <span>New password</span>
+          <input type="password" id="change-new" autocomplete="new-password" minlength="8" required />
+        </label>
+        <label class="settings-field">
+          <span>Repeat the new password</span>
+          <input type="password" id="change-repeat" autocomplete="new-password" minlength="8" required />
+        </label>
+        <div class="sign-in-actions">
+          <button type="submit" class="storage-shrink">Change password</button>
+          <button type="button" id="change-cancel" class="storage-refresh" hidden>Cancel</button>
+        </div>
+      </form>
+      <p id="sign-in-msg" class="settings-msg sign-in-msg" role="alert" hidden></p>
+    </div>
+  </div>
+
+  <!-- Problem notifications (#552): server WARN/ERROR events from
+       GET /problems and failed UI requests, newest at the bottom. -->
+  <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+
+  <!-- Report a problem (#552): builds a GitHub issue from GET /report plus
+       what only the browser knows (failing query, UI errors, a screenshot of
+       the graph). Nothing is sent anywhere until "Open GitHub issue", which
+       opens github.com in a new tab under the user's own login. -->
+  <div id="report-modal" class="storage-modal" hidden aria-hidden="true"
+       role="dialog" aria-modal="true" aria-labelledby="report-title">
+    <div class="storage-dialog report-dialog" role="document">
+      <header class="storage-head">
+        <h2 id="report-title">Report a problem</h2>
+        <button type="button" id="report-close" class="storage-close"
+                title="Close" aria-label="Close report dialog">✕</button>
+      </header>
+      <div class="storage-body">
+        <p class="report-warning">The issue is <strong>public</strong>. Review the text below:
+          API keys are removed, but your queries and log lines are included.</p>
+        <label class="settings-field">
+          <span>What happened?</span>
+          <textarea id="report-note" rows="3"
+                    placeholder="What were you doing, what did you expect, what happened instead?"></textarea>
+        </label>
+        <label class="settings-field">
+          <span>Issue text (editable)</span>
+          <textarea id="report-body" rows="14" spellcheck="false"></textarea>
+        </label>
+        <div class="report-shot-row">
+          <img id="report-shot" class="report-shot" alt="Screenshot of the graph view" />
+          <p id="report-msg" class="settings-msg" hidden></p>
+        </div>
+      </div>
+      <footer class="storage-foot">
+        <button type="button" id="report-copy-shot" class="storage-refresh"
+                title="Copy the screenshot to the clipboard to paste into the issue">Copy screenshot</button>
+        <button type="button" id="report-download" class="storage-refresh"
+                title="Download the full report (JSON, with the screenshot) to attach to the issue">Download report</button>
+        <button type="button" id="report-open" class="storage-shrink"
+                title="Open a prefilled issue on GitHub in a new tab">Open GitHub issue</button>
+      </footer>
+    </div>
+  </div>
+
+  <!-- New database dialog (modal overlay). Opened from the + next to the
+       database picker; sends POST /databases with the name and, where chosen,
+       where the database keeps its values and (on disk) its relationships. -->
+  <div id="newdb-modal" class="storage-modal" hidden aria-hidden="true"
+       role="dialog" aria-modal="true" aria-labelledby="newdb-title">
+    <div class="storage-dialog newdb-dialog" role="document">
+      <header class="storage-head">
+        <h2 id="newdb-title">New database</h2>
+        <button type="button" id="newdb-close" class="storage-close"
+                title="Close" aria-label="Close new database dialog">✕</button>
+      </header>
+      <form id="newdb-form" class="storage-body settings-form">
+        <label class="settings-field">
+          <span>Name (A-Z, 0-9, _-)</span>
+          <input type="text" id="newdb-name" required autocomplete="off" spellcheck="false" />
+        </label>
+        <label class="settings-field">
+          <span>Values of records</span>
+          <select id="newdb-storage">
+            <option value="">Server default</option>
+            <option value="memory">In memory</option>
+            <option value="disk">On disk</option>
+          </select>
+        </label>
+        <label class="settings-field">
+          <span>Relationships (a database on disk)</span>
+          <select id="newdb-relationships" disabled>
+            <option value="">Server default</option>
+            <option value="disk">On disk</option>
+            <option value="memory">In memory</option>
+          </select>
+        </label>
+        <p class="settings-status">The choice is kept with the database and cannot be changed later.</p>
+        <p id="newdb-msg" class="settings-msg settings-msg-error" hidden></p>
+        <button type="submit" class="storage-shrink">Create</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Storage panel (modal overlay). Opened from the ⛁ topbar button; shows
+       the active database's on-disk footprint (from GET /storage/bloat), the
+       per-keyspace row/byte breakdown (GET /storage/keyspaces - the `fts` row
+       is what dominates a text-heavy graph), the running transactions, the
+       newest physical backups, a GraphML backup download, an online Shrink
+       and a Benchmark. While it is open the footprint and keyspaces follow
+       the graph over GET /events (#777), so there is no Refresh button. -->
+  <div id="storage-modal" class="storage-modal" hidden aria-hidden="true"
+       role="dialog" aria-modal="true" aria-labelledby="storage-title">
+    <div class="storage-dialog" role="document">
+      <header class="storage-head">
+        <h2 id="storage-title">Storage</h2>
+        <button type="button" id="storage-close" class="storage-close"
+                title="Close" aria-label="Close storage panel">✕</button>
+      </header>
+      <div class="storage-body" id="storage-body">
+        <p class="storage-loading">Loading storage stats…</p>
+      </div>
+      <!-- Running statements and open transactions (SHOW TRANSACTIONS), each
+           with a Terminate button (TERMINATE TRANSACTION). -->
+      <section id="storage-transactions" class="storage-transactions"
+               aria-labelledby="storage-transactions-title">
+        <h3 id="storage-transactions-title" class="storage-subhead">Running transactions</h3>
+        <div id="storage-transactions-list"></div>
+      </section>
+      <!-- Physical backups of every database (POST /admin/backup, listed by
+           GET /admin/backups): a full one, or the log written since the
+           newest backup. Admin only. -->
+      <section id="storage-backups" class="storage-transactions"
+               aria-labelledby="storage-backups-title">
+        <h3 id="storage-backups-title" class="storage-subhead">Physical backups</h3>
+        <div id="storage-backups-list"></div>
+        <div class="storage-backup-actions">
+          <button type="button" id="storage-backup-full" class="storage-refresh"
+                  title="Back up every database and the server's files, whole">Full backup</button>
+          <button type="button" id="storage-backup-incremental" class="storage-refresh"
+                  title="Back up what was written since the newest backup" disabled>Incremental</button>
+        </div>
+      </section>
+      <div id="storage-bench" class="storage-bench" hidden></div>
+      <footer class="storage-foot">
+        <a id="storage-backup" class="storage-backup" href="/export/graphml"
+           download="drevo-backup.graphml">Backup (GraphML)</a>
+        <button type="button" id="storage-bench-run" class="storage-bench-run"
+                title="Run a quick performance benchmark (write throughput + FTS latency; writes use a throwaway in-memory DB)">Benchmark</button>
+        <button type="button" id="storage-shrink" class="storage-shrink"
+                title="Rebuild the database file in place to reclaim bloat (online, no restart)">Shrink</button>
+      </footer>
+    </div>
+  </div>
+
+  <!-- Settings panel (modal overlay). Opened from the ⚙ topbar button. It
+       configures the two providers at runtime: embeddings (GET/POST
+       /config/embeddings) and text-to-Cypher behind Ask (GET/POST
+       /config/text2cypher). Each has a write-only key field (blank keeps the
+       stored secret) so a token is set here without editing the env file and
+       restarting; the status endpoints never return a key. It also sets the
+       slow-statement log's threshold (GET/POST /config/slow-query). -->
+  <div id="settings-modal" class="storage-modal" hidden aria-hidden="true"
+       role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <div class="storage-dialog" role="document">
+      <header class="storage-head">
+        <h2 id="settings-title">Settings</h2>
+        <button type="button" id="settings-close" class="storage-close"
+                title="Close" aria-label="Close settings panel">✕</button>
+      </header>
+      <div class="storage-body" id="settings-body">
+        <h3 class="settings-section">Embeddings</h3>
+        <p id="settings-embeddings-status" class="settings-status">Loading…</p>
+        <form id="settings-embeddings-form" class="settings-form" autocomplete="off">
+          <label class="settings-field">
+            <span>Upstream URL</span>
+            <input type="url" id="settings-embeddings-upstream" name="upstream"
+                   placeholder="https://api.openai.com/v1/embeddings"
+                   autocomplete="off" />
+          </label>
+          <label class="settings-field">
+            <span>API key</span>
+            <input type="password" id="settings-embeddings-key" name="api_key"
+                   placeholder="leave blank to keep the stored key"
+                   autocomplete="off" />
+          </label>
+          <label class="settings-field">
+            <span>Default model</span>
+            <input type="text" id="settings-embeddings-model" name="model"
+                   placeholder="text-embedding-3-small (optional)"
+                   autocomplete="off" />
+          </label>
+          <p id="settings-embeddings-msg" class="settings-msg" hidden></p>
+          <button type="button" id="settings-embeddings-save" class="storage-shrink"
+                  title="Save the embeddings configuration (applies immediately, no restart)">Save</button>
+        </form>
+        <h3 class="settings-section">Text-to-Cypher (Ask)</h3>
+        <p id="settings-text2cypher-status" class="settings-status">Loading…</p>
+        <form id="settings-text2cypher-form" class="settings-form" autocomplete="off">
+          <label class="settings-field">
+            <span>Chat completions URL</span>
+            <input type="url" id="settings-text2cypher-upstream" name="upstream"
+                   placeholder="http://host.docker.internal:11434/v1/chat/completions"
+                   autocomplete="off" />
+          </label>
+          <label class="settings-field">
+            <span>API key</span>
+            <input type="password" id="settings-text2cypher-key" name="api_key"
+                   placeholder="leave blank to keep the stored key (none for a local Ollama)"
+                   autocomplete="off" />
+          </label>
+          <label class="settings-field">
+            <span>Model</span>
+            <input type="text" id="settings-text2cypher-model" name="model"
+                   placeholder="qwen2.5:14b-instruct"
+                   autocomplete="off" />
+          </label>
+          <p id="settings-text2cypher-msg" class="settings-msg" hidden></p>
+          <button type="button" id="settings-text2cypher-save" class="storage-shrink"
+                  title="Save the text-to-Cypher provider (applies immediately, no restart)">Save</button>
+        </form>
+        <h3 class="settings-section">Slow statements</h3>
+        <p id="settings-slowquery-status" class="settings-status">Loading…</p>
+        <form id="settings-slowquery-form" class="settings-form" autocomplete="off">
+          <label class="settings-field">
+            <span>Log statements slower than (ms)</span>
+            <input type="number" id="settings-slowquery-ms" name="threshold_ms"
+                   min="0" step="1" placeholder="off (blank or 0)"
+                   autocomplete="off" />
+          </label>
+          <p id="settings-slowquery-msg" class="settings-msg" hidden></p>
+          <button type="button" id="settings-slowquery-save" class="storage-shrink"
+                  title="Save the threshold (applies immediately, until the server restarts)">Save</button>
+        </form>
+      </div>
+      <footer class="storage-foot">
+        <button type="button" id="settings-refresh" class="storage-refresh">Refresh</button>
+      </footer>
+    </div>
+  </div>
+
+  <main class="layout">
+    <!-- Left rail: graph overview controls (Neo4j-Browser-style label
+         chips + a configurable node-display limit) on top, FTS results
+         below. The overview auto-renders a bounded sample on load. -->
+    <aside class="results-pane" id="results-pane">
+      <section class="overview-panel" id="overview-panel">
+        <h2>Graph</h2>
+        <label class="limit-control">
+          Show
+          <input type="number" id="node-limit" min="1" max="5000" step="10"
+                 value="50" autocomplete="off" />
+          nodes
+          <button type="button" id="graph-refresh" class="graph-refresh"
+                  title="Re-fetch the graph from the server (discard the client-side sample cache)">
+            Refresh
+          </button>
+        </label>
+        <label class="live-control"
+               title="Reload the overview when the graph changes (GET /events)">
+          <input type="checkbox" id="graph-live" />
+          Live: refresh when the graph changes
+        </label>
+        <label class="color-by-control">
+          Colour by
+          <select id="color-by" aria-label="Colour nodes by">
+            <option value="kind">label</option>
+          </select>
+        </label>
+        <ul id="color-legend" class="color-legend" hidden></ul>
+        <input type="search" id="kind-filter" class="kind-filter"
+               placeholder="Filter labels…" aria-label="Filter labels"
+               autocomplete="off" spellcheck="false" />
+        <div class="kind-chips" id="kind-chips">
+          <span class="kind-chips-empty">loading…</span>
+        </div>
+        <button type="button" id="kind-more" class="kind-more" hidden></button>
+        <!-- Relationship types on the canvas: a click hides or shows the
+             edges of that type (#858). Filled by app.js. -->
+        <h3 class="type-chips-title">Relationships</h3>
+        <div class="kind-chips type-chips" id="type-chips">
+          <span class="kind-chips-empty">none</span>
+        </div>
+      </section>
+      <h2>Results</h2>
+      <ol id="results-list" class="results-list">
+        <li class="results-empty">Type a query above to begin.</li>
+      </ol>
+    </aside>
+
+    <!-- Main area: the last result as a graph, a table or JSON, picked with
+         the tabs. A Cypher result opens as a graph when it holds nodes and as
+         a table otherwise. -->
+    <section class="main-view" id="main-view">
+      <nav class="view-tabs" id="view-tabs" role="tablist" aria-label="Result view">
+        <button type="button" class="view-tab" role="tab" data-view="graph"
+                aria-selected="true" aria-controls="cy">Graph</button>
+        <button type="button" class="view-tab" role="tab" data-view="table"
+                aria-selected="false" aria-controls="table-view">Table</button>
+        <button type="button" class="view-tab" role="tab" data-view="json"
+                aria-selected="false" aria-controls="json-view">JSON</button>
+        <span class="view-meta" id="view-meta"></span>
+        <button type="button" id="copy-csv" class="copy-csv" hidden
+                title="Copy the table to the clipboard as CSV (downloads a .csv file when the clipboard is not available)">Copy CSV</button>
+      </nav>
+      <!-- Graph canvas: Cytoscape.js renders here. The tooltip is an
+           absolutely-positioned child that app.js moves + fills on
+           node hover (task 00093). -->
+      <div class="graph-canvas" id="cy" role="tabpanel">
+        <div id="cy-tooltip" class="cy-tooltip" role="tooltip" aria-hidden="true"></div>
+        <!-- Shown while a large graph is being laid out. -->
+        <div id="layout-progress" class="layout-progress" role="progressbar"
+             aria-label="Laying out the graph" aria-valuemin="0" aria-valuemax="100" hidden>
+          <span class="layout-progress-bar"></span>
+          <span class="layout-progress-text"></span>
+        </div>
+        <!-- Node menu: opened by a right-click on a node. -->
+        <div id="node-menu" class="node-menu" role="menu" aria-label="Node actions" hidden>
+          <button type="button" role="menuitem" data-action="expand">Expand neighbours</button>
+          <button type="button" role="menuitem" data-action="focus">Show only its neighbourhood</button>
+          <button type="button" role="menuitem" data-action="query">Query its neighbours</button>
+          <button type="button" role="menuitem" data-action="copy-cypher">Copy Cypher</button>
+          <button type="button" role="menuitem" data-action="copy-id">Copy id</button>
+          <button type="button" role="menuitem" data-action="hide">Hide from the canvas</button>
+        </div>
+      </div>
+      <div class="table-view" id="table-view" role="tabpanel" hidden>
+        <p class="view-empty">Run a Cypher query to see its rows here.</p>
+      </div>
+      <pre class="json-view" id="json-view" role="tabpanel" hidden>Run a Cypher query to see its JSON here.</pre>
+    </section>
+
+    <!-- Right rail: node inspector. Shows when a node is clicked. -->
+    <aside class="inspector" id="inspector">
+      <h2>Node inspector</h2>
+      <div id="inspector-body" class="inspector-body">
+        <p class="inspector-empty">
+          Click a node in the canvas to view its properties.
+        </p>
+      </div>
+    </aside>
+  </main>
+
+  <footer class="statusbar" id="statusbar">
+    <span class="status-main">
+      <span id="status-text">Ready.</span>
+      <button type="button" id="stop-request" class="stop-request" hidden
+              title="Stop waiting for this request (the server may still finish it)">Stop</button>
+    </span>
+    <span class="hint" title="Tip: a sample graph loads on start - click a kind chip or change the node limit to refocus; double-click a node to expand its neighbours. Query results open in the Graph, Table or JSON tab.">Tip: a sample graph loads on start - click a kind chip or change the node limit to refocus; double-click a node to expand its neighbours. Query results open in the Graph, Table or JSON tab.</span>
+  </footer>
+
+  <!-- Pure graph-geometry helpers (unit-tested in graph_math.test.js); must
+       load before app.js, which reads window.DrevoGraphMath. -->
+  <script src="/ui/graph_math.js"></script>
+  <!-- The layout of a large graph (unit-tested by big_layout.test.js);
+       app.js reads window.DrevoBigLayout. It arranges the nodes with
+       d3-force (v3.0.0, with d3-dispatch, d3-quadtree and d3-timer v3.0.1,
+       which set the global `d3`) and moves overlapping ones apart with
+       WebCola, loaded above. All vendored same-origin, like Cytoscape. -->
+  <script src="/ui/vendor/d3-dispatch.min.js"></script>
+  <script src="/ui/vendor/d3-quadtree.min.js"></script>
+  <script src="/ui/vendor/d3-timer.min.js"></script>
+  <script src="/ui/vendor/d3-force.min.js"></script>
+  <script src="/ui/big_layout.js"></script>
+  <!-- Table / JSON result helpers (unit-tested in results_view.test.js); they
+       label nodes through DrevoGraphMath, and app.js reads
+       window.DrevoResultsView. -->
+  <script src="/ui/results_view.js"></script>
+  <!-- Query history and run-key helpers (unit-tested in query_history.test.js);
+       app.js reads window.DrevoQueryHistory. -->
+  <script src="/ui/query_history.js"></script>
+  <!-- Sign-in helpers (unit-tested in auth.test.js); app.js reads
+       window.DrevoAuth. -->
+  <script src="/ui/auth.js"></script>
+  <!-- Problem toasts + "Report a problem" helpers (unit-tested in
+       report.test.js); must load before app.js, which reads window.DrevoReport. -->
+  <script src="/ui/report.js"></script>
+  <!-- Running-transactions helpers for the Storage panel (unit-tested in
+       transactions_view.test.js); app.js reads window.DrevoTransactionsView. -->
+  <script src="/ui/transactions_view.js"></script>
+  <!-- Physical-backup helpers for the Storage panel (unit-tested in
+       backups_view.test.js); app.js reads window.DrevoBackupsView. -->
+  <script src="/ui/backups_view.js"></script>
+  <!-- Database-access helpers for the top bar (unit-tested in
+       db_access.test.js); app.js reads window.DrevoDbAccess. -->
+  <script src="/ui/db_access.js"></script>
+  <!-- Live overview helpers (pure, unit-tested under node --test in
+       live_refresh.test.js); app.js reads window.DrevoLiveRefresh. -->
+  <script src="/ui/live_refresh.js"></script>
+  <script src="/ui/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,410 @@
+# --- Workspace ---------------------------------------------------------------
+#
+# Phase 16 task `00115` introduces a second crate - `drevo-py` - that wraps
+# the `drevo` library through PyO3. Promoting the repo to a Cargo workspace
+# lets the Python binding live in a sibling directory without forking the
+# build graph (`Cargo.lock` stays unified; `cargo check -p drevo-py` works
+# out of the box).
+#
+# `default-members = ["."]` deliberately omits `drevo-py`. Reason: PyO3
+# requires a Python interpreter at build time (extension-module link
+# semantics), but the project's existing CI runners (`.github/workflows/ci.yml`)
+# do not provision Python. Keeping `drevo-py` *out* of the default set
+# means `cargo check`, `cargo build`, `cargo nextest run`, `cargo clippy
+# --all-targets`, `cargo doc` - every invocation in CI today - continue
+# to operate only on the root `drevo` crate, so this PR adds Python
+# bindings without regressing existing gates.
+#
+# Building the Python wheel happens explicitly via `maturin develop` /
+# `maturin build` (introduced in Phase 16 task `00116`) and a dedicated
+# Python CI matrix (task `00122`). Until those land, contributors who
+# want to compile `drevo-py` locally run `cargo build -p drevo-py`
+# with a Python install on PATH.
+[workspace]
+members = [".", "drevo-core", "drevo-auth", "drevo-py"]
+# `drevo-core` IS in the default set (unlike `drevo-py`, which needs a Python
+# interpreter): it is pure Rust, so every existing CI gate - `cargo check`,
+# `cargo test`, `cargo clippy --all-targets`, `cargo doc` - should cover it too,
+# and its moved unit tests must keep running.
+default-members = [".", "drevo-core", "drevo-auth"]
+resolver = "2"
+
+# --- Build profiles ----------------------------------------------------------
+#
+# CI compile-time optimisation (and a local-dev win too). The default `dev`
+# profile emits FULL debuginfo (`debug = 2`); on macOS that triggers a
+# per-binary `dsymutil` pass (`split-debuginfo = "unpacked"`). With ~25
+# integration-test binaries (each `tests/*.rs` links its own binary) the
+# `Test` CI job spent most of its wall-clock *generating + linking debuginfo*,
+# not running tests - and the single self-hosted runner made that the
+# dominant, serialised cost (multi-hour `Test` jobs). `debug = 1` keeps line
+# tables - so panics / backtraces still carry `file:line` - while dropping the
+# expensive type/variable debuginfo, cutting compile + link time materially
+# across every cargo invocation. `[profile.test]` inherits from `dev`, so the
+# unit + integration builds get it too; `[profile.bench]` (release-derived) is
+# untouched, so criterion still measures an optimised binary.
+#
+# Why here and not a CI env var: five workflows
+# (ci / slow-tests / bench / cross-compile / python-ci) share ONE persistent
+# `$CARGO_TARGET_DIR` on the runner. A per-workflow `RUSTFLAGS`/profile flag
+# would give each a different build fingerprint, so they would thrash the
+# shared cache - rebuilding the whole graph from scratch on every alternation.
+# A workspace profile is the single source of truth every cargo invocation
+# honours identically, on CI and locally. Locked by
+# `tests/crosscut_audit_tests.rs::cargo_toml_dev_profile_trims_debuginfo`.
+[profile.dev]
+debug = 1  # line tables only - keeps backtrace file:line, drops full debuginfo
+
+[package]
+name = "drevo"
+version = "0.0.0"
+edition = "2021"
+# MSRV - locked in by audit task 00113. Bumped to 1.85 because:
+#   * bincode 2.x requires 1.85+
+#   * axum 0.8 requires 1.85+
+#   * redb 2.x requires 1.66+ but tracks the resolver-2 features that
+#     landed in 1.85
+# `cargo +1.85 check --all-features` is exercised by the `msrv` CI job
+# and by the `cargo_toml_declares_rust_version` test in
+# `tests/crosscut_audit_tests.rs`.
+rust-version = "1.85"
+description = "Embedded graph database for cross-platform knowledge management"
+license = "Apache-2.0"
+repository = "https://github.com/ice1x/drevo"
+# NOTE: `0.0.0` is the pre-release seed for the deploy-image version line. The
+# release flow (`scripts/release.sh` / `make release-image`) derives the image
+# tag from git tags (`vX.Y.Z`), falling back to this value when none exist - so
+# the FIRST `make release-image` (a PATCH bump) publishes `0.0.1`, then `0.0.2`,
+# … walking the full patch space rather than jumping straight to `0.1.0`.
+
+[lib]
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[dependencies]
+# The storage-agnostic core (domain model today; native engine in later slices),
+# re-exported below so `drevo::model::…` keeps resolving. See `drevo-core/`.
+drevo-core = { path = "drevo-core" }
+thiserror = "2"
+# Unicode normalization forms for the Cypher `normalize()` function.
+unicode-normalization = "0.1"
+serde = { version = "1", features = ["derive"] }
+bincode = { version = "2", features = ["serde"] }
+# Optional HTTP body formats (issue #581), behind `format-cbor` /
+# `format-msgpack`.
+ciborium = { version = "0.2", optional = true }
+rmp-serde = { version = "1.3", optional = true }
+# gRPC API (issue #583), behind `grpc`. Held below 0.14 / 0.14 for MSRV 1.85.
+tonic = { version = "0.13", optional = true }
+prost = { version = "0.13", optional = true }
+# Arrow Flight (issue #584), behind `arrow-flight`. Held at 56 for MSRV 1.85.
+arrow-flight = { version = "56.2", optional = true, default-features = false }
+arrow-array = { version = "56.2", optional = true, default-features = false }
+arrow-schema = { version = "56.2", optional = true, default-features = false }
+futures = { version = "0.3", optional = true, default-features = false, features = ["std"] }
+uuid = { version = "1", features = ["v4", "v7", "rng-getrandom"] }
+getrandom = { version = "0.4", optional = true }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+wasm-bindgen = { version = "0.2", optional = true }
+# `js-sys` is needed in two independent situations, so it is declared twice:
+#  * optional + in the `wasm` feature → `src/wasm.rs`'s `js_sys::JSON` bindings
+#    compile (and lint under `--all-features`) on any target.
+#  * unconditionally on wasm32 (see the `[target.'cfg(...)']` block below) →
+#    `model.rs`'s clock path works even without the `wasm` feature.
+js-sys = { version = "0.3", optional = true }
+axum = { version = "0.8", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "io-util", "time"], optional = true }
+tower = { version = "0.5", optional = true }
+tracing = { version = "0.1", optional = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"], optional = true }
+# Phase 11 task `00073` - TLS for Bolt. `rustls` is the only modern
+# pure-Rust TLS stack (openssl-sys would defeat the "embeddable, no
+# external system deps" property), `tokio-rustls` wires it into the
+# same async TCP listener used by `00070`/`00071`/`00072`, and
+# `rustls-pemfile` parses on-disk certificate/key PEM bundles. All
+# three are gated behind the `bolt-tls` Cargo feature so default
+# builds (and every CI gate that doesn't opt in) keep their dep
+# graph unchanged. The `ring` crypto provider is picked over
+# `aws-lc-rs` because it builds without a C toolchain (the existing
+# Rust-only build matrix is the constraint).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
+rustls-pemfile = { version = "2", optional = true }
+# Authentication and authorization live in the `drevo-auth` workspace crate
+# (issue #647). Its access policy (`authz`) is always compiled and needs only
+# std; the Argon2id user store (`authn`) is its `password` feature, enabled by
+# drevo's `auth` feature so default builds keep their dependency graph.
+drevo-auth = { path = "drevo-auth", version = "0.1.0", default-features = false }
+# Phase 19 task `00217` - OpenAI-compatible `/v1/embeddings` proxy. `reqwest`
+# is the HTTP client used to forward embeddings requests to a configured
+# upstream (OpenAI/Ollama/vLLM/…). It is gated behind the `embeddings-proxy`
+# Cargo feature so default builds (and every CI gate that doesn't opt in) keep
+# their dependency graph unchanged - the endpoint itself, its types, and the
+# `503 not-configured` path are dependency-free and always compiled with
+# `http`. TLS is pinned to `rustls` on the pure-Rust `ring` provider (via
+# `rustls-tls-manual-roots` + `webpki-roots`), matching the `bolt-tls` choice
+# so enabling the proxy never introduces a C toolchain (no `aws-lc-rs`).
+reqwest = { version = "0.12", default-features = false, features = ["json", "charset", "rustls-tls-webpki-roots"], optional = true }
+# MSRV guard for the `embeddings-proxy` transitive graph. `reqwest` pulls
+# `url` → `idna` → `idna_adapter`, and `idna_adapter` 1.2.1+ requires `icu`
+# 2.2+, which bumps the required rustc to 1.86 - above drevo's pinned MSRV
+# (1.85, locked by the `msrv` CI job `cargo +1.85 check --all-features`).
+# Pinning `idna_adapter` to `=1.2.0` keeps that path on the `icu` 1.5 line
+# (rustc 1.67), so the msrv job stays green. Without this, a future
+# `cargo update` would silently re-resolve to `icu` 2.2 and red the msrv gate.
+# There is no `use idna_adapter` in this crate - it is a reqwest transitive we
+# only pin - so it is listed in the cargo-machete `ignored` set below, exactly
+# as `getrandom` is. Gated on `embeddings-proxy` so default builds never see it.
+idna_adapter = { version = "=1.2.0", optional = true }
+# Issue #900 - the local cross-encoder reranker (feature `rerank-local`):
+# candle runs the model on CPU, tokenizers reads its tokenizer.json. This
+# feature alone needs Rust 1.94: on x86_64 candle-core 0.11.1 uses AVX-512
+# intrinsics and a safe __cpuid_count (1.93 fails, checked in CI; aarch64
+# builds from 1.88, where zip 9 sets the floor); the rest of the crate keeps
+# its rust-version. candle 0.9.1 builds on 1.85 but reranks
+# about 2.8x slower, measured in #900.
+candle-core = { version = "0.11.1", optional = true }
+candle-nn = { version = "0.11.1", optional = true }
+candle-transformers = { version = "0.11.1", optional = true }
+tokenizers = { version = "0.22", default-features = false, features = ["onig"], optional = true }
+
+[build-dependencies]
+cbindgen = { version = "0.27", optional = true }
+
+[features]
+# Encryption at rest (issue #645): the server seals every store's log and
+# sidecars with the key from DREVO_ENCRYPTION_KEY_FILE / DREVO_ENCRYPTION_KEY.
+encryption = ["drevo-core/encryption"]
+# The engine is native-durable (WAL, zero-redb). The legacy redb embedded KV
+# store, its on-disk catalog, and the redb→WAL migration were removed outright
+# in epic #444 P8 (PR2); the in-memory KV `Drevo` handle survives only as the
+# differential-test oracle (`Drevo::open_in_memory`, RFC #307 §8 non-goal).
+default = ["cbindgen", "http"]
+wasm = ["wasm-bindgen", "js-sys", "getrandom/wasm_js", "drevo-core/wasm"]
+http = ["dep:axum", "dep:tokio", "dep:tower", "dep:tracing", "dep:tracing-subscriber", "dep:futures"]
+# Phase 11 task `00073` - Bolt over TLS. Compiles `src/bolt/tls.rs`
+# and the `_tls` variants of the listener entry points. Implies
+# `http` because TLS is meaningless without the TCP listener (which
+# is itself gated on `http`).
+bolt-tls = ["http", "dep:rustls", "dep:tokio-rustls", "dep:rustls-pemfile"]
+# Authentication: the Argon2id `UserStore` from `drevo-auth` (basic auth +
+# session tokens), re-exported as `drevo::bolt::auth::UserStore` and usable as
+# a Bolt `Authenticator`. Does NOT imply `http`: the auth logic and
+# `run_session_sync_with_auth` are transport-agnostic; the async listener
+# `_with_auth` entry points are gated on `http` separately.
+auth = ["drevo-auth/password"]
+# The feature's earlier name, kept so existing builds keep working.
+bolt-auth = ["auth"]
+# Logins with a bearer token from an OpenID Connect provider (Keycloak,
+# Kanidm, Auth0, …), configured by `DREVO_OIDC_*`. The provider's keys are
+# fetched over HTTPS through its discovery document.
+oidc = ["auth", "http", "drevo-auth/oidc", "dep:reqwest", "dep:idna_adapter"]
+
+# Phase 19 task `00217` - OpenAI-compatible `/v1/embeddings`. The endpoint,
+# its request/response types, the SSRF-safe config, and the `503
+# not-configured` path are always compiled with `http` (no extra deps). This
+# feature adds the `reqwest`-backed proxy backend that forwards to a configured
+# upstream (OpenAI/Ollama/…). Opt-in so the default binary stays lean; implies
+# `http` because the proxy is only reachable through the HTTP endpoint.
+embeddings-proxy = ["http", "dep:reqwest", "dep:idna_adapter"]
+
+# Issue #900 - rerank of hybrid-search candidates by a local cross-encoder
+# on CPU; needs Rust 1.94. The model files are read from DREVO_RERANK_MODEL_DIR at startup;
+# the server never downloads anything. Without the variable, rerank is off.
+rerank-local = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers"]
+# Issue #901 - a text embedder run on CPU inside the server, next to the
+# upstream proxy; needs Rust 1.94 like rerank-local. The model is read from
+# DREVO_EMBEDDINGS_LOCAL_DIR at startup; nothing is downloaded.
+embeddings-local = ["http", "dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers"]
+
+# Issue #902 - `engine: 'local'` of drevo.extract.*: entity mentions found by
+# a GLiNER span model on CPU; needs Rust 1.94. The model files are read from
+# DREVO_NER_MODEL_DIR at startup; the server never downloads anything.
+ner-local = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers"]
+
+# Issues #581 / #582 - optional binary encodings next to JSON (which stays
+# the default and is always available): HTTP request/response bodies and the
+# write-ahead log. Compiling a format in does not turn it on: the operator
+# lists it in `DREVO_HTTP_FORMATS` and/or sets `DREVO_WAL_FORMAT`.
+format-cbor = ["http", "dep:ciborium", "drevo-core/wal-cbor"]
+format-msgpack = ["http", "dep:rmp-serde", "drevo-core/wal-msgpack"]
+# `DREVO_WAL_FORMAT=cbor-zstd`: CBOR records compressed one by one with zstd.
+wal-zstd = ["format-cbor", "drevo-core/wal-zstd"]
+
+# Issue #583 - the gRPC API (Cypher over HTTP/2 + protobuf, streamed rows),
+# served only when `DREVO_GRPC_PORT` is set. The code generated from
+# `proto/drevo.proto` is checked in (scripts/gen-grpc.sh), so no protoc or
+# build script is needed. tonic is held at 0.13: 0.14 needs Rust >= 1.86,
+# above the MSRV.
+grpc = ["http", "dep:tonic", "dep:prost"]
+
+# Issue #584 - Arrow Flight endpoint (Cypher results as Arrow record batches),
+# served only when `DREVO_FLIGHT_PORT` is set. arrow / arrow-flight are held
+# at 56: 57+ moves to tonic 0.14, which needs Rust >= 1.86.
+arrow-flight = ["http", "dep:tonic", "dep:arrow-flight", "dep:arrow-array", "dep:arrow-schema", "dep:futures"]
+
+# `js-sys` is the clock source for `now_ms`/`new_uuid_v7` on wasm32, where
+# `std::time::SystemTime::now()` aborts (see `model.rs`, drevo#198). It is
+# needed on every wasm32 build regardless of the `wasm` feature - hence this
+# unconditional target-specific declaration, in addition to the optional
+# `wasm`-feature one above (which covers `src/wasm.rs` on non-wasm targets).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+
+# Data-parallelism for whole-graph algorithms over an immutable MVCC snapshot
+# (RFC #307 Phase 8 - parallel PageRank). NOT on wasm32: that target has no
+# threads, so `pagerank_parallel` falls back to the serial power iteration there
+# (see src/algorithms/pagerank.rs) and rayon is not pulled in.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon = "1"
+
+[dev-dependencies]
+tempfile = "3"
+# Captures `tracing` events in-process so the startup version log is verified
+# end-to-end through `server::run()` (issue: version-in-startup-log). Test-only;
+# never in the library/FFI/WASM build. `no-env-filter` is required because the
+# integration test is a separate crate from `drevo`, and tracing-test otherwise
+# filters to the test crate's own target - dropping `drevo::server` events.
+tracing-test = { version = "0.2", features = ["no-env-filter"] }
+criterion = { version = "0.5", features = ["html_reports"] }
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
+# `proptest` powers Phase 9 task `00057` - property-based tests for graph
+# invariants, FTS tokenizer round-trips, and model serialization. Test-only;
+# never compiled into the library, FFI, or WASM artifact. `default-features
+# = false` keeps the dependency tree minimal - no `fork`, no `timeout`, no
+# `regex` - which matters because the proptest harness must run on the same
+# MSRV (1.85) and CI matrix as the rest of the test suite.
+proptest = { version = "1", default-features = false, features = ["std", "bit-set"] }
+# `rcgen` powers Phase 11 task `00073` - generates a self-signed
+# certificate + PKCS#8 private key in-memory at test time so the
+# Bolt TLS integration tests don't need a checked-in PEM bundle
+# (which would otherwise need rotation or pin a real authority).
+# Test-only; never compiled into the library, FFI, or WASM artifact.
+rcgen = "0.13"
+# A TLS connector for the gRPC / Flight TLS tests' tonic channels.
+hyper-util = { version = "0.1", features = ["tokio"] }
+# Signs the bearer tokens of the `oidc` login tests. Test-only.
+ring = "0.17"
+
+[[bin]]
+name = "drevo-server"
+path = "src/bin/server.rs"
+required-features = ["http"]
+
+# NOTE: the embedded `drevo-mcp` stdio MCP server (former Phase 15 task
+# `00090`) was removed - its in-process model opened the redb file
+# directly and fought `drevo-server` for redb's single-process lock. The
+# MCP server now lives in a separate repository
+# (https://github.com/ice1x/drevo-mcp) and talks to a running
+# `drevo-server` over HTTP / Bolt, so it never contends for the file.
+
+# `getrandom` has no direct `use getrandom::...` site in this crate - it is
+# declared as an optional dependency solely so that the `wasm` feature can
+# write `getrandom/wasm_js` and surface the browser-RNG feature flag on the
+# same `getrandom` version that `uuid` v1 already pulls in transitively.
+# Audit task `00113` (`tests/crosscut_audit_tests.rs::getrandom_marked_as_ignored_...`)
+# locks the rationale into a test so a future contributor cannot delete the
+# dep without first asserting that `cargo build --target wasm32-unknown-unknown
+# --no-default-features --features wasm` still emits a `getrandom` with
+# `wasm_js` enabled.
+# `idna_adapter` is declared only to pin the `embeddings-proxy` transitive
+# graph to an MSRV-1.85-compatible `icu` (see the dependency comment above);
+# it has no direct `use` site, so cargo-machete would otherwise flag it.
+[package.metadata.cargo-machete]
+ignored = ["getrandom", "idna_adapter"]
+
+[[example]]
+name = "rerank_latency"
+required-features = ["rerank-local"]
+
+[[example]]
+name = "embed_throughput"
+required-features = ["embeddings-local"]
+
+[[example]]
+name = "ner_compare"
+required-features = ["ner-local"]
+
+[[bench]]
+name = "pagerank_bench"
+harness = false
+
+# Real-data native baseline (#522, RFC #307 Phase 2 measurement-first). Custom
+# `main` (no criterion harness); env-gated on `DREVO_BASELINE_GRAPHML`, so it
+# compiles under `clippy --all-targets` and no-ops without real data.
+[[bench]]
+name = "real_data_baseline_bench"
+harness = false
+
+# Graph-RAG pipeline stages and `drevo.rag.context` on a GraphML copy of real
+# data; env-gated on `DREVO_BASELINE_GRAPHML` like the baseline above.
+[[bench]]
+name = "rag_retrieve_bench"
+harness = false
+
+# Privilege checks (#636): the cost of reading as a restricted user next to
+# reading with no checks. Needs the `auth` feature.
+[[bench]]
+name = "privilege_bench"
+harness = false
+required-features = ["auth"]
+
+# Heap bytes per node and per relationship for the engine and each secondary
+# index, on an OpenStreetMap road network. Custom `main` with a counting
+# allocator; reads the extract named by `DREVO_OSM_JSON`, no-ops without it.
+[[bench]]
+name = "memory_footprint_bench"
+harness = false
+
+# What encryption at rest costs (issue #645): durable writes and reopening a
+# store with the log in the clear and encrypted.
+[[bench]]
+name = "encryption_bench"
+harness = false
+required-features = ["encryption"]
+
+# Routing on a real road network: weighted path search over an
+# OpenStreetMap extract. Custom `main`; reads the extract named by
+# `DREVO_OSM_JSON` and no-ops without it.
+[[bench]]
+name = "sofia_routing_bench"
+harness = false
+
+# Public-transport routing (`drevo.path.timetable`) on a synthetic timetable
+# the size of Sofia's weekday GTFS feed. Custom `main`; no external data.
+[[bench]]
+name = "timetable_bench"
+harness = false
+
+# Walking isochrones (`drevo.path.reachable`) on a synthetic road grid the
+# size of Sofia's OpenStreetMap road graph. Custom `main`; no external data.
+[[bench]]
+name = "reachable_bench"
+harness = false
+
+# `drevo.similarity.neighbours` / `drevo.linkprediction.*` latency on a
+# languages graph of 1 000 nodes and about 2 400 relationships (issue #906).
+[[bench]]
+name = "node_similarity_bench"
+harness = false
+
+# FastRP structural embeddings (#907): 10k nodes / 50k relationships at
+# dimension 128, stream and write.
+[[bench]]
+name = "fastrp_bench"
+harness = false
+
+# `drevo.spatial.nearest` latency: snapping points to the nearest of 243k
+# junctions and to stops, through a point index, on a synthetic city the size
+# of Sofia's OpenStreetMap road graph. Custom `main`; no external data.
+[[bench]]
+name = "spatial_nearest_bench"
+harness = false
+
+
+# The Pokec social network (#994): property-index memory and build time,
+# load and open time, and read latencies on SNAP's 1.6M users / 30.6M
+# friendships. Env-gated on `DREVO_POKEC_DIR`; no-ops without the download.
+[[bench]]
+name = "pokec_bench"
+harness = false
