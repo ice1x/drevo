@@ -1869,6 +1869,13 @@ pub struct NativeGraph {
     ///
     /// [`set_tombstone_retention`]: Self::set_tombstone_retention
     tombstone_retention: TombstoneRetention,
+    /// Held by [`apply_delta`](Self::apply_delta) from start to end, before any
+    /// other lock.
+    merging: std::sync::Mutex<()>,
+    /// Held while the tombstone table is written to its file. Taken after the
+    /// graph's lock and before the log's.
+    #[cfg(not(target_arch = "wasm32"))]
+    tombstone_file: std::sync::Mutex<()>,
     /// The stamp log of a durable store: `stamps.jsonl` next to the WAL, one
     /// `[target, stamp]` line per stamp set, appended as stamps are set and
     /// rewritten to one line per live entity on open, on WAL compaction and
@@ -2829,6 +2836,18 @@ struct PendingCommit {
     format: crate::wal_format::WalFormat,
 }
 
+/// The place a change got in the log ([`NativeGraph::queue`]), to be waited for
+/// with [`NativeGraph::wait_durable`].
+#[must_use = "the change is not durable until it has been waited for"]
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+struct Queued(u64);
+
+impl Queued {
+    /// Nothing to wait for: no log, or no change. Sequences start at 1.
+    const DONE: Self = Self(0);
+}
+
 /// Group-commit queue. Concurrent durable writers enqueue here; one elected
 /// leader flushes the whole pending batch with a **single** `fsync`, so N
 /// concurrent acknowledged writes cost far fewer than N fsyncs. Ordering is by
@@ -2930,28 +2949,37 @@ impl NativeGraph {
             .get(&target)
     }
 
-    /// Record `target`'s causal version after a create/update: it becomes live,
-    /// clearing any tombstone (a fresh write resurrects a previously-deleted id).
-    fn stamp_write(&self, target: StampTarget) {
-        let stamp = {
-            // Taken under the table's lock: a delta never holds a stamp
-            // while an earlier one is still on its way into the table, which
-            // the peer would take for one it has seen.
-            let mut stamps = self.stamps.write().unwrap_or_else(|e| e.into_inner());
-            let stamp = self.next_stamp();
-            stamps.insert(target, stamp);
-            stamp
-        };
-        self.persist_stamps(&[(target, stamp)]);
-        self.tombstones
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&target);
+    /// Record the causal versions of `targets` after a create/update: they
+    /// become live, clearing any tombstone (a fresh write resurrects a
+    /// previously-deleted id). Returns the stamps, for
+    /// [`persist_stamps`](Self::persist_stamps).
+    ///
+    /// Called with the graph locked, so stamps follow the order of the writes:
+    /// an update overtaken by a delete must not mark the record live again.
+    fn stamp_write(
+        &self,
+        targets: impl IntoIterator<Item = StampTarget>,
+    ) -> Vec<(StampTarget, Stamp)> {
+        // The clock is read under the table's lock: a delta never holds a
+        // stamp while an earlier one is still on its way into the table,
+        // which the peer would take for one it has seen.
+        let mut stamps = self.stamps.write().unwrap_or_else(|e| e.into_inner());
+        let mut tombstones = self.tombstones.write().unwrap_or_else(|e| e.into_inner());
+        targets
+            .into_iter()
+            .map(|target| {
+                let stamp = self.next_stamp();
+                stamps.insert(target, stamp);
+                tombstones.remove(&target);
+                (target, stamp)
+            })
+            .collect()
     }
 
     /// Record `target`'s causal version after a delete: it moves from live into
     /// the tombstone table (tagged with the deleted entity's `uuid`), so a
     /// [`Delta`] can carry the deletion to a peer and the peer can remap it.
+    /// Called with the graph locked, as [`stamp_write`](Self::stamp_write) is.
     fn stamp_tombstone(&self, target: StampTarget, uuid: [u8; 16]) {
         let mut stamps = self.stamps.write().unwrap_or_else(|e| e.into_inner());
         let stamp = self.next_stamp();
@@ -3017,13 +3045,13 @@ impl NativeGraph {
     }
 
     /// Mark `target` live at `stamp` (an applied upsert): set its live stamp and
-    /// clear any tombstone, keeping the two tables disjoint.
+    /// clear any tombstone, keeping the two tables disjoint. Called with the
+    /// graph locked; the caller persists the stamp.
     fn mark_live(&self, target: StampTarget, stamp: Stamp) {
         self.stamps
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(target, stamp);
-        self.persist_stamps(&[(target, stamp)]);
         self.tombstones
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -3031,7 +3059,7 @@ impl NativeGraph {
     }
 
     /// Mark `target` deleted at `stamp` (an applied tombstone): set its tombstone
-    /// and clear any live stamp.
+    /// and clear any live stamp. Called with the graph locked.
     fn mark_tombstoned(&self, target: StampTarget, stamp: Stamp, uuid: [u8; 16]) {
         self.tombstones
             .write()
@@ -3059,8 +3087,9 @@ impl NativeGraph {
     /// and never beats a real edit. Rewrites the log to one line per live
     /// entity once it holds more than twice that many lines (at least 1024).
     ///
-    /// Takes the log lock and then, when rewriting, the stamp table's read
-    /// lock; callers must not hold the stamp table lock.
+    /// Calls may come in any order: a reopen takes the greatest stamp per
+    /// entity. Takes the log lock and then, when rewriting, the stamp table's
+    /// read lock; callers must not hold the stamp table lock.
     #[cfg(not(target_arch = "wasm32"))]
     fn persist_stamps(&self, written: &[(StampTarget, Stamp)]) {
         if written.is_empty() {
@@ -3101,6 +3130,12 @@ impl NativeGraph {
         if self.is_read_only() {
             return;
         }
+        // Held from reading the table to the file being in place: a slower
+        // writer must not put an older table over a newer one.
+        let _one_writer = self
+            .tombstone_file
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let Some(path) = self
             .wal
             .as_ref()
@@ -3188,7 +3223,7 @@ impl NativeGraph {
     pub fn delta_since(&self, remote: &VersionVector) -> Delta {
         // Snapshot the missing targets under the stamp locks, then resolve
         // records under the graph lock - never hold both at once (the write path
-        // takes them separately, so this keeps a single, consistent lock order).
+        // takes the graph lock first).
         // Both tables are read at one moment: a delete stamped after a write
         // must not be sent without it, or the peer takes the write as seen.
         let stamps = self.stamps.read().unwrap_or_else(|e| e.into_inner());
@@ -3266,6 +3301,9 @@ impl NativeGraph {
     ///
     /// [module docs]: crate::delta
     pub fn apply_delta(&self, delta: &Delta) -> Result<ApplyStats> {
+        // One merge at a time: two that bring the same new `uuid` would both
+        // find it unknown and each make a record of it.
+        let _one_merge = self.merging.lock().unwrap_or_else(|e| e.into_inner());
         let mut stats = ApplyStats::default();
         let mut ordered: Vec<&StampedChange> = delta.changes.iter().collect();
         ordered.sort_by_key(|c| c.apply_phase());
@@ -3341,16 +3379,18 @@ impl NativeGraph {
                     .copied()
                     .filter(|t| matches!(t, StampTarget::Node(_)))
             });
-        if let Some(t) = cur_target {
-            if self.current_stamp(t).is_some_and(|local| local >= incoming) {
-                return Ok(false);
-            }
-        }
         // Reuse the resolved local id, else mint a fresh one; rewrite the record
         // to our id space before applying.
         let mut record = node.clone();
-        let local_id = {
+        let (local_id, queued) = {
             let mut guard = self.write_for_commit()?;
+            // Compared with the graph locked: a local write that comes in
+            // between would be newer than the change applied over it.
+            if let Some(t) = cur_target {
+                if self.current_stamp(t).is_some_and(|local| local >= incoming) {
+                    return Ok(false);
+                }
+            }
             let inner = Arc::make_mut(&mut guard);
             let id = match cur_target {
                 Some(StampTarget::Node(id)) => id,
@@ -3359,10 +3399,12 @@ impl NativeGraph {
             record.id = id;
             inner.apply_wal_op(WalOp::UpsertNode(record.clone()));
             self.note_commit(inner, ConflictSet::node(id));
-            id
+            let queued = self.queue(&[WalOp::UpsertNode(record)])?;
+            self.mark_live(StampTarget::Node(id), incoming);
+            (id, queued)
         };
-        self.record(&[WalOp::UpsertNode(record)])?;
-        self.mark_live(StampTarget::Node(local_id), incoming);
+        self.wait_durable(queued)?;
+        self.persist_stamps(&[(StampTarget::Node(local_id), incoming)]);
         remap.node.insert(uuid, local_id);
         remap.tomb.remove(&uuid);
         self.observe(incoming);
@@ -3391,16 +3433,20 @@ impl NativeGraph {
                     .copied()
                     .filter(|t| matches!(t, StampTarget::Edge(_)))
             });
-        if let Some(t) = cur_target {
-            if self.current_stamp(t).is_some_and(|local| local >= se.stamp) {
-                return Ok(false);
-            }
-        }
         let mut record = se.edge.clone();
         record.from_id = from_local;
         record.to_id = to_local;
-        let local_id = {
+        let (local_id, queued) = {
             let mut guard = self.write_for_commit()?;
+            if let Some(t) = cur_target {
+                if self.current_stamp(t).is_some_and(|local| local >= se.stamp) {
+                    return Ok(false);
+                }
+            }
+            // An endpoint deleted since the merge began.
+            if !guard.nodes.contains_key(&from_local) || !guard.nodes.contains_key(&to_local) {
+                return Ok(false);
+            }
             let inner = Arc::make_mut(&mut guard);
             let id = match cur_target {
                 Some(StampTarget::Edge(id)) => id,
@@ -3409,10 +3455,12 @@ impl NativeGraph {
             record.id = id;
             inner.apply_wal_op(WalOp::UpsertEdge(record.clone()));
             self.note_commit(inner, ConflictSet::edge(id, record.from_id, record.to_id));
-            id
+            let queued = self.queue(&[WalOp::UpsertEdge(record)])?;
+            self.mark_live(StampTarget::Edge(id), se.stamp);
+            (id, queued)
         };
-        self.record(&[WalOp::UpsertEdge(record)])?;
-        self.mark_live(StampTarget::Edge(local_id), se.stamp);
+        self.wait_durable(queued)?;
+        self.persist_stamps(&[(StampTarget::Edge(local_id), se.stamp)]);
         remap.edge.insert(uuid, local_id);
         remap.tomb.remove(&uuid);
         self.observe(se.stamp);
@@ -3450,54 +3498,44 @@ impl NativeGraph {
             }
         });
         let cur_target = live.map(as_target).or(tomb_target);
-        if let Some(t) = cur_target {
-            if self.current_stamp(t).is_some_and(|local| local >= incoming) {
-                return Ok(false);
-            }
-        }
-        let target = match cur_target {
-            Some(t) => {
-                // A live entity is removed (nodes cascade to incident edges); a
-                // known-but-already-tombstoned target only bumps its stamp.
-                if let Some(id) = live {
-                    let ops = {
-                        let mut guard = self.write_for_commit()?;
-                        let inner = Arc::make_mut(&mut guard);
-                        let ops = if is_node {
-                            inner.delete_node_ops(id)
-                        } else {
-                            vec![WalOp::DeleteEdge(id)]
-                        };
-                        for op in &ops {
-                            inner.apply_wal_op(op.clone());
-                        }
-                        self.note_commit(inner, ConflictSet::from_ops(&ops));
-                        ops
-                    };
-                    self.record(&ops)?;
+        let (target, queued) = {
+            let mut guard = self.write_for_commit()?;
+            if let Some(t) = cur_target {
+                if self.current_stamp(t).is_some_and(|local| local >= incoming) {
+                    return Ok(false);
                 }
-                t
             }
-            None => {
+            let inner = Arc::make_mut(&mut guard);
+            let (target, ops) = match (cur_target, live) {
+                // A live entity is removed (nodes cascade to incident edges).
+                (Some(t), Some(id)) if is_node => (t, inner.delete_node_ops(id)),
+                (Some(t), Some(id)) => (t, vec![WalOp::DeleteEdge(id)]),
+                // Known but already tombstoned: only its stamp is bumped.
+                (Some(t), None) => (t, Vec::new()),
                 // Never seen: mint an anchor id so a later upsert of this uuid
                 // LWW-compares against the tombstone. Nothing to remove.
-                let id = {
-                    let mut guard = self.write_for_commit()?;
-                    let inner = Arc::make_mut(&mut guard);
+                (None, _) => {
                     let id = if is_node {
                         inner.ids.next_node()
                     } else {
                         inner.ids.next_edge()
                     };
-                    // No record changes, but the state did: a commit that
-                    // touched nothing.
-                    self.note_commit(inner, ConflictSet::default());
-                    id
-                };
-                as_target(id)
+                    (as_target(id), Vec::new())
+                }
+            };
+            for op in &ops {
+                inner.apply_wal_op(op.clone());
             }
+            if !ops.is_empty() || cur_target.is_none() {
+                // A minted anchor changes no record, but the state did: a
+                // commit that touched nothing.
+                self.note_commit(inner, ConflictSet::from_ops(&ops));
+            }
+            let queued = self.queue(&ops)?;
+            self.mark_tombstoned(target, incoming, uuid);
+            (target, queued)
         };
-        self.mark_tombstoned(target, incoming, uuid);
+        self.wait_durable(queued)?;
         if is_node {
             remap.node.remove(&uuid);
         } else {
@@ -3590,7 +3628,7 @@ impl NativeGraph {
     /// [`CoreError::NodeNotFound`] if `node_id` is absent; propagates a WAL
     /// append/fsync failure.
     pub fn set_embedding(&self, node_id: u64, vector: Vec<f32>) -> Result<()> {
-        {
+        let queued = {
             let mut guard = self.write_for_commit()?;
             let inner = Arc::make_mut(&mut guard);
             if !inner.nodes.contains_key(&node_id) {
@@ -3598,8 +3636,9 @@ impl NativeGraph {
             }
             inner.apply_wal_op(WalOp::SetEmbedding(node_id, vector.clone()));
             self.note_commit(inner, ConflictSet::node(node_id));
-        }
-        self.record(&[WalOp::SetEmbedding(node_id, vector)])
+            self.queue(&[WalOp::SetEmbedding(node_id, vector)])?
+        };
+        self.wait_durable(queued)
     }
 
     /// Store many embeddings in one durable batch (one fsync). Validates every
@@ -3612,7 +3651,7 @@ impl NativeGraph {
         if embeddings.is_empty() {
             return Ok(());
         }
-        let ops: Vec<WalOp> = {
+        let queued = {
             let mut guard = self.write_for_commit()?;
             let inner = Arc::make_mut(&mut guard);
             for (id, _) in embeddings {
@@ -3626,9 +3665,9 @@ impl NativeGraph {
                 ops.push(WalOp::SetEmbedding(*id, vector.clone()));
             }
             self.note_commit(inner, ConflictSet::from_ops(&ops));
-            ops
+            self.queue(&ops)?
         };
-        self.record(&ops)
+        self.wait_durable(queued)
     }
 
     /// Fetch `node_id`'s embedding, or `None`.
@@ -3645,13 +3684,14 @@ impl NativeGraph {
     /// # Errors
     /// Propagates a WAL append/fsync failure.
     pub fn delete_embedding(&self, node_id: u64) -> Result<()> {
-        {
+        let queued = {
             let mut guard = self.write_for_commit()?;
             let inner = Arc::make_mut(&mut guard);
             inner.apply_wal_op(WalOp::DeleteEmbedding(node_id));
             self.note_commit(inner, ConflictSet::node(node_id));
-        }
-        self.record(&[WalOp::DeleteEmbedding(node_id)])
+            self.queue(&[WalOp::DeleteEmbedding(node_id)])?
+        };
+        self.wait_durable(queued)
     }
 
     /// The number of stored embeddings.
@@ -3700,10 +3740,9 @@ impl NativeGraph {
         self.record(&ops)?;
         self.note_commit(Arc::make_mut(&mut working), ConflictSet::from_ops(&ops));
         *live = working;
+        let written = self.stamp_write(nodes.iter().map(|n| StampTarget::Node(n.id)));
         drop(live);
-        for n in &nodes {
-            self.stamp_write(StampTarget::Node(n.id));
-        }
+        self.persist_stamps(&written);
         Ok(nodes)
     }
 
@@ -3730,10 +3769,9 @@ impl NativeGraph {
         self.record(&ops)?;
         self.note_commit(Arc::make_mut(&mut working), ConflictSet::from_ops(&ops));
         *live = working;
+        let written = self.stamp_write(edges.iter().map(|e| StampTarget::Edge(e.id)));
         drop(live);
-        for e in &edges {
-            self.stamp_write(StampTarget::Edge(e.id));
-        }
+        self.persist_stamps(&written);
         Ok(edges)
     }
 
@@ -3828,8 +3866,22 @@ impl NativeGraph {
     ///
     /// The WAL append happens **first**: if it fails the feed is left untouched,
     /// so the feed never advertises a change the WAL did not persist.
+    ///
+    /// Waits for the disk, so only a caller that keeps the graph locked until
+    /// the change is durable (a transaction, a batch) uses this one; a single
+    /// write calls [`queue`](Self::queue) and [`wait_durable`](Self::wait_durable).
     fn record(&self, ops: &[WalOp]) -> Result<()> {
         self.record_split(ops, ops)
+    }
+
+    /// Give `ops` their place in the log and the change-feed. Called with the
+    /// graph still locked by the write that made them: a write that took its
+    /// place after releasing the graph could be overtaken by a later one, and
+    /// a reopened store would hold the older value. The caller releases the
+    /// graph and then passes the result to [`wait_durable`](Self::wait_durable),
+    /// so concurrent writers still share one fsync.
+    fn queue(&self, ops: &[WalOp]) -> Result<Queued> {
+        self.queue_split(ops, ops)
     }
 
     /// Persist `wal_ops` as one WAL record and publish `feed_ops` on the
@@ -3839,8 +3891,15 @@ impl NativeGraph {
     /// nothing (prepared state is invisible) or, on commit, the expanded write
     /// set, so indexes and in-process replicas see ordinary upserts/deletes.
     fn record_split(&self, wal_ops: &[WalOp], feed_ops: &[WalOp]) -> Result<()> {
+        let queued = self.queue_split(wal_ops, feed_ops)?;
+        self.wait_durable(queued)
+    }
+
+    /// [`queue`](Self::queue) with separate ops for the log and the feed, as
+    /// in [`record_split`](Self::record_split).
+    fn queue_split(&self, wal_ops: &[WalOp], feed_ops: &[WalOp]) -> Result<Queued> {
         if wal_ops.is_empty() && feed_ops.is_empty() {
-            return Ok(());
+            return Ok(Queued::DONE);
         }
         // Durable: the WAL append + feed extend go through group commit, so
         // concurrent writers share a single fsync. The feed is extended by the
@@ -3849,23 +3908,19 @@ impl NativeGraph {
         // persist.
         #[cfg(not(target_arch = "wasm32"))]
         if self.wal.is_some() {
-            return self.group_commit(wal_ops, feed_ops);
+            return self.queue_for_log(wal_ops, feed_ops);
         }
         // In-memory (or wasm): no WAL to flush, just the change-feed.
         #[cfg(target_arch = "wasm32")]
         let _ = wal_ops;
         let mut feed = self.feed.lock().unwrap_or_else(|e| e.into_inner());
         feed.ops.extend_from_slice(feed_ops);
-        Ok(())
+        Ok(Queued::DONE)
     }
 
-    /// Enqueue `ops` for durable commit and block until they are fsynced. One
-    /// elected leader flushes the whole pending batch with a single fsync
-    /// (see [`flush_group`](Self::flush_group)); everyone else waits and returns
-    /// once the leader has made their sequence durable. This is what turns N
-    /// concurrent autocommit writes into far fewer than N fsyncs.
+    /// Encode one log record and put it at the end of the commit queue.
     #[cfg(not(target_arch = "wasm32"))]
-    fn group_commit(&self, wal_ops: &[WalOp], feed_ops: &[WalOp]) -> Result<()> {
+    fn queue_for_log(&self, wal_ops: &[WalOp], feed_ops: &[WalOp]) -> Result<Queued> {
         // Encode the WAL record up front, off the queue lock, in the log's
         // current format. One record holds the whole batch (a transaction), so
         // it still recovers all-or-nothing.
@@ -3875,23 +3930,38 @@ impl NativeGraph {
         );
         let line =
             crate::wal_format::encode_record_with(format, self.seal_key.as_deref(), wal_ops)?;
+        let mut q = self.group.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if q.broken {
+            return Err(wal_broken_err());
+        }
+        let seq = q.next_seq;
+        q.next_seq += 1;
+        q.pending.push(PendingCommit {
+            seq,
+            ops: feed_ops.to_vec(),
+            line,
+            format,
+        });
+        Ok(Queued(seq))
+    }
 
-        let my_seq = {
-            let mut q = self.group.queue.lock().unwrap_or_else(|e| e.into_inner());
-            if q.broken {
-                return Err(wal_broken_err());
-            }
-            let seq = q.next_seq;
-            q.next_seq += 1;
-            q.pending.push(PendingCommit {
-                seq,
-                ops: feed_ops.to_vec(),
-                line,
-                format,
-            });
-            seq
-        };
+    /// An in-memory engine on wasm has nothing to wait for.
+    #[cfg(target_arch = "wasm32")]
+    fn wait_durable(&self, _queued: Queued) -> Result<()> {
+        Ok(())
+    }
 
+    /// Block until a queued change is fsynced. One
+    /// elected leader flushes the whole pending batch with a single fsync
+    /// (see [`flush_group`](Self::flush_group)); everyone else waits and returns
+    /// once the leader has made their sequence durable. This is what turns N
+    /// concurrent autocommit writes into far fewer than N fsyncs.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wait_durable(&self, queued: Queued) -> Result<()> {
+        let Queued(my_seq) = queued;
+        if queued == Queued::DONE {
+            return Ok(());
+        }
         let mut q = self.group.queue.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if q.durable_seq >= my_seq {
@@ -4782,16 +4852,16 @@ impl NativeGraph {
         if ops.is_empty() {
             return Ok(());
         }
-        {
+        let queued = {
             let mut guard = self.write_unless_read_only()?;
             let inner = Arc::make_mut(&mut guard);
             for op in ops {
                 inner.apply_wal_op(op.clone());
             }
             self.note_commit(inner, ConflictSet::from_ops(ops));
-        }
-        self.record(ops)?;
-        Ok(())
+            self.queue(ops)?
+        };
+        self.wait_durable(queued)
     }
 
     /// Rebuild an engine by replaying a [`WalOp`] sequence in order - the
@@ -4827,6 +4897,9 @@ impl NativeGraph {
             stamps: RwLock::new(StampTable::default()),
             tombstones: RwLock::new(HashMap::new()),
             tombstone_retention: TombstoneRetention::default(),
+            merging: std::sync::Mutex::new(()),
+            #[cfg(not(target_arch = "wasm32"))]
+            tombstone_file: std::sync::Mutex::new(()),
             #[cfg(not(target_arch = "wasm32"))]
             stamp_log: std::sync::Mutex::new(None),
             #[cfg(not(target_arch = "wasm32"))]
@@ -5643,6 +5716,15 @@ impl NativeGraph {
         } else {
             StampLog::rewrite(stamps_path, &stamps, seal_key.clone()).ok()
         };
+        // Tombstones from their checkpoint, so deletes survive a restart and a
+        // peer cannot resurrect a deleted entity on the next sync. The file may
+        // be ahead of the log after a crash: a record the log still has was
+        // not deleted.
+        let mut tombstones = load_tombstones(&tombstones_path, seal_key.as_deref());
+        tombstones.retain(|target, _| match target {
+            StampTarget::Node(id) => !inner.nodes.contains_key(id),
+            StampTarget::Edge(id) => !inner.edges.contains_key(id),
+        });
         let mut clock = HlcClock::new();
         if let Some(latest) = stamps.values().max() {
             // Never issue a stamp below one already handed out.
@@ -5671,10 +5753,11 @@ impl NativeGraph {
             origin,
             clock: std::sync::Mutex::new(clock),
             stamps: RwLock::new(stamps),
-            // Restore the tombstone checkpoint so deletes survive a restart and a
-            // peer cannot resurrect a deleted entity on the next sync (issue #389).
-            tombstones: RwLock::new(load_tombstones(&tombstones_path, seal_key.as_deref())),
+            tombstones: RwLock::new(tombstones),
             tombstone_retention: TombstoneRetention::default(),
+            merging: std::sync::Mutex::new(()),
+            #[cfg(not(target_arch = "wasm32"))]
+            tombstone_file: std::sync::Mutex::new(()),
             stamp_log: std::sync::Mutex::new(stamp_log),
             // Hold the exclusive-open lock for this handle's lifetime (#455).
             _lock: lock,
@@ -6055,6 +6138,14 @@ impl NativeGraph {
         // The same order as compaction: no mutation is half-applied while
         // both are held, so the log and the in-memory sidecars agree.
         let inner = write(&self.inner);
+        // Writes that are queued but not yet in the log have their stamps
+        // already: let them reach it, no new one comes in meanwhile. When the
+        // log cannot be written, the backup takes what it has.
+        let last = {
+            let queue = self.group.queue.lock().unwrap_or_else(|e| e.into_inner());
+            Queued(queue.next_seq - 1)
+        };
+        let _ = self.wait_durable(last);
         let sink = wal.lock().unwrap_or_else(|e| e.into_inner());
         let file = std::fs::File::open(&sink.path)?;
         let len = file.metadata()?.len();
@@ -7079,15 +7170,17 @@ impl NativeGraph {
 
 impl GraphEngine for NativeGraph {
     fn create_node(&self, new_node: NewNode) -> Result<Node> {
-        let node = {
+        let (node, queued, stamped) = {
             let mut guard = self.write_for_commit()?;
             let inner = Arc::make_mut(&mut guard);
             let node = inner.create_node_checked(new_node, true)?;
             self.note_commit(inner, ConflictSet::node(node.id));
-            node
+            let queued = self.queue(&[WalOp::UpsertNode(node.clone())])?;
+            let stamped = self.stamp_write([StampTarget::Node(node.id)]);
+            (node, queued, stamped)
         };
-        self.record(&[WalOp::UpsertNode(node.clone())])?;
-        self.stamp_write(StampTarget::Node(node.id));
+        self.wait_durable(queued)?;
+        self.persist_stamps(&stamped);
         Ok(node)
     }
 
@@ -7097,35 +7190,38 @@ impl GraphEngine for NativeGraph {
     }
 
     fn update_node(&self, id: u64, patch: NodePatch) -> Result<Node> {
-        let node = {
+        let (node, queued, stamped) = {
             let mut guard = self.write_for_commit()?;
             let inner = Arc::make_mut(&mut guard);
             let node = inner.update_node_checked(id, patch, true)?;
             self.note_commit(inner, ConflictSet::node(node.id));
-            node
+            let queued = self.queue(&[WalOp::UpsertNode(node.clone())])?;
+            let stamped = self.stamp_write([StampTarget::Node(node.id)]);
+            (node, queued, stamped)
         };
-        self.record(&[WalOp::UpsertNode(node.clone())])?;
-        self.stamp_write(StampTarget::Node(node.id));
+        self.wait_durable(queued)?;
+        self.persist_stamps(&stamped);
         Ok(node)
     }
 
     fn delete_node(&self, id: u64) -> Result<()> {
-        // Capture the uuid before removal so the tombstone can be remapped by a
-        // peer (issue #389).
-        let uuid = read(&self.inner).get_node_arc(id).map(|n| n.uuid);
-        let ops = {
+        let queued = {
             let mut guard = self.write_for_commit()?;
             let inner = Arc::make_mut(&mut guard);
+            // Capture the uuid before removal so the tombstone can be remapped
+            // by a peer.
+            let uuid = inner.get_node_arc(id).map(|n| n.uuid);
             let ops = inner.delete_node_ops(id);
             inner.delete_node(id)?;
             self.note_commit(inner, ConflictSet::deleted_node(id));
-            ops
+            let queued = self.queue(&ops)?;
+            if let Some(uuid) = uuid {
+                self.stamp_tombstone(StampTarget::Node(id), uuid);
+            }
+            queued
         };
-        self.record(&ops)?;
-        if let Some(uuid) = uuid {
-            self.stamp_tombstone(StampTarget::Node(id), uuid);
-            self.checkpoint_tombstones();
-        }
+        self.wait_durable(queued)?;
+        self.checkpoint_tombstones();
         Ok(())
     }
 
@@ -7160,24 +7256,26 @@ impl GraphEngine for NativeGraph {
         self.record(&ops)?;
         self.note_commit(Arc::make_mut(&mut working), ConflictSet::from_ops(&ops));
         *live = working;
-        drop(live);
         for (target, uuid) in &tombs {
             self.stamp_tombstone(*target, *uuid);
         }
+        drop(live);
         self.checkpoint_tombstones();
         Ok(tombs.len())
     }
 
     fn create_edge(&self, new_edge: NewEdge) -> Result<Edge> {
-        let edge = {
+        let (edge, queued, stamped) = {
             let mut guard = self.write_for_commit()?;
             let inner = Arc::make_mut(&mut guard);
             let edge = inner.create_edge(new_edge)?;
             self.note_commit(inner, ConflictSet::edge(edge.id, edge.from_id, edge.to_id));
-            edge
+            let queued = self.queue(&[WalOp::UpsertEdge(edge.clone())])?;
+            let stamped = self.stamp_write([StampTarget::Edge(edge.id)]);
+            (edge, queued, stamped)
         };
-        self.record(&[WalOp::UpsertEdge(edge.clone())])?;
-        self.stamp_write(StampTarget::Edge(edge.id));
+        self.wait_durable(queued)?;
+        self.persist_stamps(&stamped);
         Ok(edge)
     }
 
@@ -7186,31 +7284,35 @@ impl GraphEngine for NativeGraph {
     }
 
     fn update_edge(&self, id: u64, patch: EdgePatch) -> Result<Edge> {
-        let edge = {
+        let (edge, queued, stamped) = {
             let mut guard = self.write_for_commit()?;
             let inner = Arc::make_mut(&mut guard);
             let edge = inner.update_edge(id, patch)?;
             self.note_commit(inner, ConflictSet::edge(edge.id, edge.from_id, edge.to_id));
-            edge
+            let queued = self.queue(&[WalOp::UpsertEdge(edge.clone())])?;
+            let stamped = self.stamp_write([StampTarget::Edge(edge.id)]);
+            (edge, queued, stamped)
         };
-        self.record(&[WalOp::UpsertEdge(edge.clone())])?;
-        self.stamp_write(StampTarget::Edge(edge.id));
+        self.wait_durable(queued)?;
+        self.persist_stamps(&stamped);
         Ok(edge)
     }
 
     fn delete_edge(&self, id: u64) -> Result<()> {
-        let uuid = read(&self.inner).get_edge_arc(id).map(|e| e.uuid);
-        {
+        let queued = {
             let mut guard = self.write_for_commit()?;
             let inner = Arc::make_mut(&mut guard);
+            let uuid = inner.get_edge_arc(id).map(|e| e.uuid);
             inner.delete_edge(id)?;
             self.note_commit(inner, ConflictSet::deleted_edge(id));
-        }
-        self.record(&[WalOp::DeleteEdge(id)])?;
-        if let Some(uuid) = uuid {
-            self.stamp_tombstone(StampTarget::Edge(id), uuid);
-            self.checkpoint_tombstones();
-        }
+            let queued = self.queue(&[WalOp::DeleteEdge(id)])?;
+            if let Some(uuid) = uuid {
+                self.stamp_tombstone(StampTarget::Edge(id), uuid);
+            }
+            queued
+        };
+        self.wait_durable(queued)?;
+        self.checkpoint_tombstones();
         Ok(())
     }
 
@@ -7313,7 +7415,7 @@ impl GraphEngine for NativeGraph {
         // fsync after the in-memory apply succeeds (durability parity with the
         // live write paths).
         let mut applied: Vec<WalOp> = Vec::with_capacity(dump.nodes.len() + dump.edges.len());
-        {
+        let queued = {
             let mut guard = self.write_for_commit()?;
             let g = Arc::make_mut(&mut guard);
 
@@ -7376,11 +7478,9 @@ impl GraphEngine for NativeGraph {
                 // before the import it deletes from.
                 self.stamp_commit(g, &applied);
             }
-        }
-
-        if !applied.is_empty() {
-            self.record(&applied)?;
-        }
+            self.queue(&applied)?
+        };
+        self.wait_durable(queued)?;
 
         Ok(report)
     }
